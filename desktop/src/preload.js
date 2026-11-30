@@ -27,6 +27,8 @@ contextBridge.exposeInMainWorld('gahDesktop', Object.freeze({
     check: () => ipcRenderer.invoke('gah:update-check'),
     install: () => ipcRenderer.invoke('gah:update-install'),
     installShell: () => ipcRenderer.invoke('gah:update-install-shell'),
+    exportMigration: () => ipcRenderer.invoke('gah:migration-export'),
+    prepareMigration: () => ipcRenderer.invoke('gah:migration-prepare'),
     cancel: () => ipcRenderer.invoke('gah:update-cancel'),
     restart: () => ipcRenderer.invoke('gah:update-restart'),
     configure: (patch) => ipcRenderer.invoke('gah:update-config', patch || {}),

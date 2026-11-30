@@ -1,0 +1,12 @@
+:root {
+  font-family: system-ui, sans-serif;
+  color-scheme: light dark;
+  background: light-dark(#f8fafc, #111827);
+  color: light-dark(#111827, #e5e7eb);
+}
+body { margin: 0; min-height: 100vh; display: grid; place-items: center; }
+main { width: min(640px, 85vw); }
+h1 { font-size: 26px; font-weight: 600; }
+p { line-height: 1.6; overflow-wrap: anywhere; }
+#detail { opacity: .7; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; color: light-dark(#b91c1c, #fca5a5); }

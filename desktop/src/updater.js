@@ -160,6 +160,7 @@ class Updater {
       codeVersion: code.version,
       codeSource: code.source,
       packaged: app.isPackaged,
+      migrationEnabled: !!this.opts.migrationEnabled,
       releasesPage: RELEASES_PAGE,
       settingsFile: this.settingsFile,
       ...this.config(),
@@ -217,7 +218,7 @@ class Updater {
   // silent: background check, only speaks up when something new is available.
   // ui: called from the settings page, which shows state itself, so no dialogs at all.
   async check({ silent = false, ui = false } = {}) {
-    if (this.busy || this.ready) return this.snapshot();
+    if (this.opts.isPreparingMigration?.() || this.busy || this.ready) return this.snapshot();
     this.busy = true;
     try {
       await this.checkInner(silent, ui);
@@ -319,7 +320,7 @@ class Updater {
 
   // Download + install what the last check found, reporting progress.
   async install({ shell = false } = {}) {
-    if (this.busy || this.ready) return this.snapshot();
+    if (this.opts.isPreparingMigration?.() || this.busy || this.ready) return this.snapshot();
     let p = this.pending;
     if (!p) throw new Error('no update available; check first');
     if (shell) {

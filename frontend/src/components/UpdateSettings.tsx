@@ -15,13 +15,15 @@ type UpdateState = {
   phase: string; kind: string | null; shellHint?: string | null; version: string | null; received: number; total: number;
   error: string | null; checkedAt: number | null; busy: boolean;
   shellUpdate?: { version: string; kind: 'shell' | 'manual'; required: boolean } | null;
-  cancellable?: boolean; log: LogLine[];
+  migrationEnabled?: boolean; cancellable?: boolean; log: LogLine[];
 };
 type UpdatesApi = {
   state(): Promise<UpdateState>;
   check(): Promise<unknown>;
   install(): Promise<unknown>;
   installShell?(): Promise<unknown>;
+  prepareMigration?(): Promise<void>;
+  exportMigration?(): Promise<{ saved: boolean }>;
   cancel?(): Promise<unknown>;
   restart(): Promise<unknown>;
   configure(patch: Partial<Pick<UpdateState, 'autoCheck' | 'mirror'>>): Promise<unknown>;
@@ -63,6 +65,8 @@ export function UpdateSettings() {
   const visible = open && active === ID;
   const [state, setState] = useState<UpdateState | null>(null);
   const [failure, setFailure] = useState('');
+  const [migrationSaved, setMigrationSaved] = useState(false);
+  const [exportingMigration, setExportingMigration] = useState(false);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
   const [mirrorError, setMirrorError] = useState('');
@@ -166,6 +170,22 @@ export function UpdateSettings() {
                 {T('下载桌面安装包', 'Download desktop installer')}</button>}
             </div>
           </div>
+
+          {api.prepareMigration && s.migrationEnabled && <div className="gah-setting-row">
+            <div className="gah-setting-text"><strong>{T('准备迁移到 Tauri', 'Prepare to migrate to Tauri')}</strong>
+              <span>{T('导出当前数据目录和 GenericAgent 目录的位置。请保留旧安装和原目录，直到在 Tauri 中完成导入。',
+                'Export the locations of the current data and GenericAgent folders. Keep the old installation and folders until import finishes in Tauri.')}</span>
+              {migrationSaved && <span role="status">{T('迁移清单已保存。', 'Migration manifest saved.')}</span>}</div>
+            {api.exportMigration && <button type="button" className="gah-update-btn" disabled={working || staged || exportingMigration} onClick={() => {
+              setMigrationSaved(false);
+              setExportingMigration(true);
+              run(api.exportMigration!().then(result => setMigrationSaved(result.saved)).finally(() => setExportingMigration(false)));
+            }}>{T('仅导出清单', 'Export manifest only')}</button>}
+            <button type="button" className="gah-update-btn" disabled={working || staged || exportingMigration} onClick={() => {
+              setExportingMigration(true);
+              run(api.prepareMigration!().finally(() => setExportingMigration(false)));
+            }}>{T('退出并准备迁移…', 'Quit and prepare migration…')}</button>
+          </div>}
 
           <div className="gah-setting-row">
             <div className="gah-setting-text"><strong>{T('自动检查', 'Check automatically')}</strong>

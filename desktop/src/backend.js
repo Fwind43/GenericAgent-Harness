@@ -635,6 +635,23 @@ class Backend {
     }
   }
 
+  // A handoff is only safe after the backend has finished its normal shutdown.
+  async stopForMigration(graceMs = 15000) {
+    const child = this.child;
+    if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return false;
+    let timer;
+    try {
+      child.stdin.end();
+      const code = await Promise.race([
+        this.exited,
+        new Promise((resolve) => { timer = setTimeout(() => resolve(null), graceMs); }),
+      ]);
+      return code === 0;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   // Graceful first (stdin EOF -> backend aborts the run and stops), then kill the whole tree.
   async stop(graceMs = 5000) {
     const child = this.child;

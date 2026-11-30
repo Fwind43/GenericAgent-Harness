@@ -124,6 +124,28 @@ stamps that version into `desktop/package.json`, `pyproject.toml` and `ga_harnes
 (`scripts/set-version.mjs`) and creates a **draft** GitHub release with all installers plus the
 update files below. Publish the draft to make it visible to the updater.
 
+## Tauri migration handoff
+
+Launch the packaged Electron transition build with `--enable-tauri-migration` or
+`GAH_ENABLE_TAURI_MIGRATION=1`. Finish active tasks, then open Settings > Updates >
+Prepare to migrate to Tauri and choose **Quit and prepare migration**. Once Electron
+exits, open the packaged Tauri build. Keep the old installation and folders until you
+have verified the import.
+
+Electron writes `~/.ga-harness-migration/electron-to-tauri.json` after a clean backend
+exit. The schema 1 manifest records the absolute Harness and GenericAgent directories.
+**Export manifest only** saves a separate manifest for inspection without preparing
+an automatic handoff.
+
+Tauri copies Harness data into its app data directory. It reuses an independent
+GenericAgent checkout and copies a checkout shipped with or located under Electron,
+excluding `mykey.py`, `.git`, `__pycache__`, and `temp` from that checkout copy. Set up
+any required credentials in the copied checkout through your usual configuration
+workflow. Tauri stages the copy before committing it and refuses to overwrite an
+existing Tauri data directory. For a trial, keep Electron closed until Tauri finishes.
+If you return to Electron, quit Tauri first. Electron opens its original Harness data.
+Changes made to Harness data in Tauri stay with Tauri.
+
 ## Updates
 
 Two kinds, both checked from the tray menu (Updates > Check for updates) and automatically

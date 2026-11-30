@@ -2,7 +2,7 @@
 // Python backend; plugins, sessions and settings all stay in the backend (same as the browser).
 'use strict';
 
-const { app, BrowserWindow, Menu, Notification, Tray, clipboard, dialog, ipcMain, nativeImage, shell } = require('electron');
+const { app, BrowserWindow, Menu, Notification, Tray, net, clipboard, dialog, ipcMain, nativeImage, shell } = require('electron');
 const path = require('node:path');
 const { Backend, isGaRoot } = require('./backend');
 const { Updater } = require('./updater');
@@ -10,6 +10,7 @@ const { t, setLanguage, initLanguage } = require('./i18n');
 const autostart = require('./autostart');
 const { openExternal, openExternalQuiet } = require('./external');
 const { PluginWindows } = require('./plugin-windows');
+const { migrationManifest, writeMigrationManifest, publishMigrationManifest } = require('./migration');
 
 let backend = null;
 let win = null;
@@ -21,6 +22,14 @@ let tray = null;
 let booting = true;
 let updater = null;
 let pluginWindows = null;
+let exportingMigration = false;
+let preparingMigration = false;
+const migrationEnabled = app.isPackaged && (process.argv.includes('--enable-tauri-migration') || process.env.GAH_ENABLE_TAURI_MIGRATION === '1');
+
+function electronInstallDir() {
+  return process.platform === 'darwin'
+    ? path.resolve(process.resourcesPath, '..', '..') : path.dirname(process.resourcesPath);
+}
 // Started by the login item: stay in the tray until the user opens the window.
 const startHidden = autostart.launchedHidden();
 // Windows picks the matching frame from a multi-size .ico; downscaling the 512px PNG blurs it.
@@ -51,13 +60,16 @@ function fromBackend(event) {
   try { return new URL(event.senderFrame.url).origin === origin; } catch { return false; }
 }
 
+function fromMain(event) {
+  return win && !win.isDestroyed() && event.sender === win.webContents && fromBackend(event);
+}
+
 function registerBridge() {
   // The page reports its UI language on every load; tray and dialogs follow it.
   ipcMain.on('gah:set-lang', (event, lang) => {
     if (fromBackend(event) && setLanguage(lang)) refreshTrayMenu();
   });
   // Desktop windows declared by web plugins: the main page forwards the declarations.
-  const fromMain = (event) => win && !win.isDestroyed() && event.sender === win.webContents && fromBackend(event);
   const fromPlugin = (event) => pluginWindows && fromBackend(event) && pluginWindows.entryFor(event.sender);
   ipcMain.on('gah:plugin-windows', (event, list) => { if (fromMain(event) && pluginWindows) pluginWindows.sync(list); });
   ipcMain.on('gah:plugin-open', (event, key) => { if (fromMain(event) && pluginWindows) pluginWindows.open(String(key || '')); });
@@ -125,6 +137,33 @@ function registerBridge() {
   ipcMain.handle('gah:update-install-shell', (event) => {
     if (!fromBackend(event) || !updater) throw new Error('forbidden');
     return updater.installShell();
+  });
+  ipcMain.handle('gah:migration-prepare', (event) => {
+    if (!fromMain(event) || event.senderFrame.parent !== null || !migrationEnabled) throw new Error('forbidden');
+    return prepareMigration();
+  });
+  ipcMain.handle('gah:migration-export', async (event) => {
+    if (!fromMain(event) || event.senderFrame.parent !== null || !migrationEnabled || !backend || quitting || preparingMigration) throw new Error('forbidden');
+    if (exportingMigration) return { saved: false };
+    exportingMigration = true;
+    try {
+      const result = await dialog.showSaveDialog(win, {
+        title: t('保存 Tauri 迁移清单', 'Save Tauri migration manifest'),
+        defaultPath: path.join(app.getPath('documents'), 'ga-harness-migration.json'),
+        filters: [{ name: 'JSON', extensions: ['json'] }],
+      });
+      if (result.canceled || !result.filePath || quitting) return { saved: false };
+      const manifest = await migrationManifest(backend, app.getVersion(), electronInstallDir());
+      try {
+        await writeMigrationManifest(result.filePath, manifest);
+      } catch (err) {
+        if (err.code === 'EEXIST') throw new Error(t('文件已存在，请使用另一个文件名。', 'That file already exists. Choose another name.'));
+        throw err;
+      }
+      return { saved: true };
+    } finally {
+      exportingMigration = false;
+    }
   });
   ipcMain.handle('gah:update-cancel', (event) => {
     if (!fromBackend(event) || !updater) throw new Error('forbidden');
@@ -236,7 +275,47 @@ function openMirrorSettings() {
   if (win && !win.isDestroyed()) win.webContents.send('gah:update-open', { custom: true });
 }
 
-// Stop the backend and mark the app as quitting (used before installers take over).
+// Publish the automatic handoff only after the backend exits normally.
+async function prepareMigration() {
+  if (!backend?.url || !updater || quitting || preparingMigration || exportingMigration || updater.busy || updater.ready) {
+    throw new Error(t('当前无法迁移，请等待正在进行的操作完成。', 'Wait for the current operation to finish before migrating.'));
+  }
+  preparingMigration = true;
+  let stopping = false;
+  try {
+    const { response } = await dialog.showMessageBox(win, {
+      type: 'warning',
+      message: t('退出 Electron 并准备迁移？', 'Quit Electron and prepare to migrate?'),
+      detail: t('请先结束所有任务。退出后打开 Tauri，并在确认数据完整前保留 Electron 和原目录。',
+        'Finish all tasks first. Open Tauri after Electron exits and keep the old app and folders until you verify the import.'),
+      buttons: [t('取消', 'Cancel'), t('退出并准备迁移', 'Quit and prepare migration')],
+      defaultId: 0, cancelId: 0, noLink: true,
+    });
+    if (response !== 1 || quitting) return;
+    const manifest = await migrationManifest(backend, app.getVersion(), electronInstallDir());
+    const state = await net.fetch(new URL('/api/state', backend.url).href, {
+      headers: { 'X-GAH-Token': backend.token }, cache: 'no-store', signal: AbortSignal.timeout(5000),
+    });
+    if (!state.ok) throw new Error(`Backend state unavailable (${state.status})`);
+    const snapshot = await state.json();
+    if (snapshot.running !== false || snapshot.runs?.some(run => ['running', 'cancelling'].includes(run.status))) {
+      throw new Error(t('请确认所有任务已结束，再重试。', 'Verify that all tasks have finished and try again.'));
+    }
+    stopping = true;
+    if (!await backend.stopForMigration()) throw new Error(t('后端未正常退出。', 'The backend did not shut down cleanly.'));
+    await publishMigrationManifest(manifest);
+    quitting = true;
+    app.quit();
+  } catch (err) {
+    if (!stopping) throw err;
+    await dialog.showMessageBox(win, { type: 'error', message: t('迁移准备失败，将重新打开 Electron。', 'Migration preparation failed. Electron will reopen.'), detail: err.message });
+    await prepareQuit();
+    relaunch();
+  } finally {
+    preparingMigration = false;
+  }
+}
+
 async function prepareQuit() {
   quitting = true;
   if (tray) { tray.destroy(); tray = null; }
@@ -628,7 +707,7 @@ async function boot() {
     splash = startupSplash();
     const url = await backend.waitReady({ onProgress: (info) => splash.update(info) });
     origin = new URL(url).origin;
-    updater = new Updater({ getBackend: () => backend, getWindow: () => win, relaunch, prepareQuit, onState: sendUpdateState, openSettings: openMirrorSettings });
+    updater = new Updater({ migrationEnabled, isPreparingMigration: () => preparingMigration, getBackend: () => backend, getWindow: () => win, relaunch, prepareQuit, onState: sendUpdateState, openSettings: openMirrorSettings });
     pluginWindows = new PluginWindows({ dataDir: app.getPath('userData'), preload: path.join(__dirname, 'preload.js'), icon: ICON, onChange: () => refreshTrayMenu() });
     registerBridge();
     createTray();
@@ -686,6 +765,7 @@ app.on('session-end', () => { quitting = true; });
 app.on('window-all-closed', () => { if (!tray && !booting) app.quit(); });
 
 app.on('before-quit', (event) => {
+  if (preparingMigration && !quitting) { event.preventDefault(); return; }
   if (quitting || !backend) return;
   quitting = true;
   event.preventDefault();

@@ -1,0 +1,508 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod backend;
+mod bridge;
+mod install;
+mod migration;
+mod updates;
+mod windows;
+
+use backend::{Backend, StartupStatus};
+use std::{
+    fs,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+};
+
+#[derive(Default)]
+struct Runtime {
+    backend_url: Mutex<Option<tauri::Url>>,
+    backend_token: Mutex<Option<String>>,
+    worker: Mutex<Option<thread::JoinHandle<()>>>,
+    status: Mutex<StartupStatus>,
+    quitting: AtomicBool,
+    ready_to_exit: AtomicBool,
+}
+
+#[tauri::command]
+fn startup_status(state: tauri::State<'_, Arc<Runtime>>) -> StartupStatus {
+    state.status.lock().unwrap().clone()
+}
+
+fn show_main(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+fn tray_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let english = app
+        .state::<install::Paths>()
+        .settings
+        .lock()
+        .unwrap()
+        .language
+        == "en";
+    let show = MenuItem::with_id(
+        app,
+        "show",
+        if english {
+            "Show GA Harness"
+        } else {
+            "显示 GA Harness"
+        },
+        true,
+        None::<&str>,
+    )?;
+    let update = MenuItem::with_id(
+        app,
+        "updates",
+        if english { "Updates" } else { "更新" },
+        true,
+        None::<&str>,
+    )?;
+    let quit = MenuItem::with_id(
+        app,
+        "quit",
+        if english { "Quit" } else { "退出" },
+        true,
+        None::<&str>,
+    )?;
+    let menu = Menu::with_items(app, &[&show, &update])?;
+    for (key, label) in windows::tray_entries(app) {
+        menu.append(&MenuItem::with_id(
+            app,
+            format!("plugin:{key}"),
+            label,
+            true,
+            None::<&str>,
+        )?)?;
+    }
+    menu.append(&quit)?;
+    Ok(menu)
+}
+
+fn refresh_tray(app: &tauri::AppHandle) -> Result<(), String> {
+    if let Some(tray) = app.tray_by_id("main") {
+        tray.set_menu(Some(tray_menu(app).map_err(|e| e.to_string())?))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn guarded_quit(app: tauri::AppHandle) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+    let state = app.state::<Arc<Runtime>>();
+    if state.quitting.load(Ordering::Acquire) {
+        return;
+    }
+    let has_backend = state.backend_url.lock().unwrap().is_some();
+    if has_backend && !matches!(bridge::running(&app), Ok(false)) {
+        let english = app
+            .state::<install::Paths>()
+            .settings
+            .lock()
+            .unwrap()
+            .language
+            == "en";
+        let text = if english {
+            "Tasks may still be running. Quit anyway?"
+        } else {
+            "可能还有运行中的任务。仍要退出吗？"
+        };
+        if !app
+            .dialog()
+            .message(text)
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::OkCancel)
+            .blocking_show()
+        {
+            return;
+        }
+    }
+    app.exit(0);
+}
+
+fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
+    let menu = tray_menu(app)?;
+    TrayIconBuilder::with_id("main")
+        .icon(tauri::image::Image::from_bytes(include_bytes!(
+            "../../desktop/resources/icon.png"
+        ))?)
+        .tooltip("GA Harness · Tauri Preview")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "show" => show_main(app),
+            "quit" => {
+                let app = app.clone();
+                tauri::async_runtime::spawn_blocking(move || guarded_quit(app));
+            }
+            "updates" => {
+                show_main(app);
+                if let Some(window) = app.get_webview_window("main") {
+                    bridge::emit(&window, "update:open", &serde_json::json!({}));
+                }
+            }
+            id if id.starts_with("plugin:") => {
+                let key = id[7..].to_string();
+                let app = app.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _ = windows::open(&app, &key);
+                });
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main(tray.app_handle());
+            }
+        })
+        .build(app)?;
+    Ok(())
+}
+
+fn open_external(url: &tauri::Url) {
+    if !matches!(url.scheme(), "http" | "https" | "mailto") {
+        return;
+    }
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = std::process::Command::new("rundll32.exe");
+        command.args(["url.dll,FileProtocolHandler", url.as_str()]);
+        command
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = std::process::Command::new("open");
+        command.arg(url.as_str());
+        command
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(url.as_str());
+        command
+    };
+    backend::hide_console(&mut command);
+    if let Ok(mut child) = command.spawn() {
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
+fn supervise(app: tauri::AppHandle, state: Arc<Runtime>, startup_url: tauri::Url) {
+    let paths = app.state::<install::Paths>();
+    let candidate = updates::code(&app);
+    let published = std::cell::Cell::new(false);
+    let attempt = |code: Option<&(semver::Version, std::path::PathBuf)>| -> Result<(), String> {
+        if state.quitting.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut backend = Backend::start(
+            &paths,
+            code.map(|(_, p)| p.clone())
+                .unwrap_or_else(|| paths.code_dir()),
+        )?;
+        state.status.lock().unwrap().log_file = backend.log_file.display().to_string();
+        let started = Instant::now();
+        let mut last_change = Instant::now();
+        let mut last_progress = String::new();
+        let mut loaded = false;
+        loop {
+            if state.quitting.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            backend.check_running()?;
+            if !loaded {
+                if let Some(ready) = backend.ready() {
+                    let mut url = tauri::Url::parse(&ready.url).map_err(|e| e.to_string())?;
+                    if url.scheme() != "http"
+                        || url.host_str() != Some("127.0.0.1")
+                        || url.port().is_none()
+                        || ready.pid == 0
+                    {
+                        return Err("后端返回了无效的本机地址。".into());
+                    }
+                    let origin = url.origin().ascii_serialization();
+                    app.add_capability(
+                        tauri::ipc::CapabilityBuilder::new("gah-backend")
+                            .local(false)
+                            .remote(format!("{origin}/*"))
+                            .window("main")
+                            .window("gah-plugin-*")
+                            .permission("allow-desktop-call"),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    *state.backend_url.lock().unwrap() = Some(url.clone());
+                    *state.backend_token.lock().unwrap() = Some(backend.token.clone());
+                    url.query_pairs_mut()
+                        .append_pair("gah_token", &backend.token);
+                    app.get_webview_window("main")
+                        .ok_or("主窗口已关闭")?
+                        .navigate(url)
+                        .map_err(|e| e.to_string())?;
+                    *paths.running.lock().unwrap() = Some(paths.next());
+                    updates::running(&app, code.map(|(version, _)| version.clone()));
+                    published.set(true);
+                    loaded = true;
+                } else {
+                    if let Ok(raw) = fs::read_to_string(&backend.progress_file) {
+                        if raw != last_progress {
+                            last_progress = raw;
+                            last_change = Instant::now();
+                            if let Ok(progress) =
+                                serde_json::from_str::<serde_json::Value>(&last_progress)
+                            {
+                                let mut status = state.status.lock().unwrap();
+                                status.stage =
+                                    progress["stage"].as_str().unwrap_or("正在启动").into();
+                                status.detail = progress["detail"].as_str().unwrap_or("").into();
+                            }
+                        }
+                    }
+                    if last_change.elapsed() > Duration::from_secs(120)
+                        || started.elapsed() > Duration::from_secs(600)
+                    {
+                        return Err("Python 后端启动超时，请查看后端日志。".into());
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+    };
+    let clear_backend = || {
+        *state.backend_url.lock().unwrap() = None;
+        *state.backend_token.lock().unwrap() = None;
+        *paths.running.lock().unwrap() = None;
+        updates::running(&app, None);
+        windows::close_all(&app);
+    };
+    let mut result = attempt(candidate.as_ref());
+    clear_backend();
+    if candidate.is_some()
+        && result.is_err()
+        && !published.get()
+        && !state.quitting.load(Ordering::Acquire)
+    {
+        if let Err(error) = updates::reject_staged(&app) {
+            eprintln!("Could not clear staged update: {error}");
+        }
+        result = attempt(None);
+        clear_backend();
+    }
+    if let Err(error) = result {
+        if state.quitting.load(Ordering::Acquire) {
+            return;
+        }
+        state.status.lock().unwrap().error = Some(error);
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.navigate(startup_url);
+        }
+    }
+}
+
+fn join_backend(state: &Runtime) {
+    let worker = state.worker.lock().unwrap().take();
+    if let Some(worker) = worker {
+        let _ = worker.join();
+    }
+}
+
+fn install_shell(
+    app: &tauri::AppHandle,
+    update: tauri_plugin_updater::Update,
+    bytes: Vec<u8>,
+) -> Result<(), String> {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+
+    let state = app.state::<Arc<Runtime>>();
+    if state.quitting.swap(true, Ordering::AcqRel) {
+        return Err("The desktop shell is already shutting down".into());
+    }
+    // Windows may exit directly from Update::install. On macOS/Linux the installer can
+    // replace the resources containing the running Python interpreter.
+    join_backend(&state);
+    let result = update.install(bytes).map_err(|e| e.to_string());
+    if let Err(error) = &result {
+        let english = app
+            .state::<install::Paths>()
+            .settings
+            .lock()
+            .unwrap()
+            .language
+            == "en";
+        let title = if english {
+            "Shell update failed"
+        } else {
+            "桌面壳更新失败"
+        };
+        app.dialog()
+            .message(error.as_str())
+            .title(title)
+            .kind(MessageDialogKind::Error)
+            .blocking_show();
+    }
+    // Re-launch even on a recoverable installer error: the Python child was already stopped.
+    state.ready_to_exit.store(true, Ordering::Release);
+    app.request_restart();
+    result
+}
+
+fn register_shortcut(app: &tauri::AppHandle) {
+    use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+    let keys = if cfg!(target_os = "macos") {
+        "Command+Shift+Space"
+    } else {
+        "Control+Shift+Space"
+    };
+    let _ = app.global_shortcut().on_shortcut(keys, |app, _, event| {
+        if event.state == ShortcutState::Pressed {
+            show_main(app);
+        }
+    });
+}
+
+fn main() {
+    let runtime = Arc::new(Runtime::default());
+    let state = runtime.clone();
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            show_main(app)
+        }))
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec!["--autostart"]),
+        ))
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(runtime)
+        .manage(windows::Windows::default())
+        .manage(updates::Updates::default())
+        .invoke_handler(tauri::generate_handler![
+            startup_status,
+            bridge::desktop_call
+        ])
+        .setup(move |app| {
+            let resources = app
+                .path()
+                .resource_dir()?
+                .join("runtime/py/ga_harness/cli.py");
+            if resources.is_file() {
+                if let Err(error) = migration::import_on_first_launch(app.handle()) {
+                    state.status.lock().unwrap().error =
+                        Some(format!("Electron migration failed: {error}"));
+                    WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                        .title("GA Harness")
+                        .build()?;
+                    return Ok(());
+                }
+            }
+            app.manage(install::Paths::new(app.handle())?);
+            setup_tray(app.handle())?;
+            register_shortcut(app.handle());
+            updates::background(app.handle().clone());
+            let navigation_state = state.clone();
+            let window =
+                WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                    .title("GA Harness · Tauri Preview")
+                    .inner_size(1280.0, 860.0)
+                    .min_inner_size(640.0, 480.0)
+                    .visible(!std::env::args().any(|arg| arg == "--autostart"))
+                    .initialization_script(bridge::script())
+                    .on_navigation(move |url| {
+                        let startup = matches!(
+                            (url.scheme(), url.host_str(), url.port()),
+                            ("tauri", Some("localhost"), None)
+                                | ("http", Some("tauri.localhost"), None)
+                        );
+                        let backend = navigation_state
+                            .backend_url
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|base| base.origin() == url.origin());
+                        if startup || backend {
+                            return true;
+                        }
+                        open_external(url);
+                        false
+                    })
+                    .on_new_window(|url, _| {
+                        open_external(&url);
+                        tauri::webview::NewWindowResponse::Deny
+                    })
+                    .build()?;
+            let close_state = state.clone();
+            let close_window = window.clone();
+            window.on_window_event(move |event| {
+                if matches!(event, WindowEvent::Focused(_)) {
+                    windows::emit_all(close_window.app_handle());
+                }
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    if !close_state.quitting.load(Ordering::Acquire) {
+                        api.prevent_close();
+                        let _ = close_window.hide();
+                    }
+                }
+            });
+            // WebView2 may still report about:blank before its initial navigation commits.
+            let startup_url = tauri::Url::parse(if cfg!(windows) {
+                "http://tauri.localhost/"
+            } else {
+                "tauri://localhost/"
+            })?;
+            let handle = app.handle().clone();
+            let worker_state = state.clone();
+            *state.worker.lock().unwrap() = Some(thread::spawn(move || {
+                supervise(handle, worker_state, startup_url)
+            }));
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("无法创建 Tauri 应用");
+    app.run(|app, event| {
+        if let RunEvent::ExitRequested { api, code, .. } = event {
+            let state = app.state::<Arc<Runtime>>().inner().clone();
+            if state.ready_to_exit.load(Ordering::Acquire) {
+                return;
+            }
+            api.prevent_exit();
+            if !state.quitting.swap(true, Ordering::AcqRel) {
+                let handle = app.clone();
+                let worker = state.worker.lock().unwrap().take();
+                thread::spawn(move || {
+                    if let Some(worker) = worker {
+                        let _ = worker.join();
+                    }
+                    state.ready_to_exit.store(true, Ordering::Release);
+                    if code == Some(tauri::RESTART_EXIT_CODE) {
+                        handle.restart();
+                    } else {
+                        handle.exit(code.unwrap_or(0));
+                    }
+                });
+            }
+        }
+    });
+}
