@@ -3,7 +3,10 @@
 ; runs when nothing is left in the old data folders.
 
 !include "StrFunc.nsh"
-${StrLoc}
+; Tauri's installer template already declares StrLoc; declaring it twice breaks makensis.
+!ifndef StrLoc_INCLUDED
+  ${StrLoc}
+!endif
 
 !define GAH_ELECTRON_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\7a4641ff-3cec-5e36-bea9-cbb40e3cae85"
 !define GAH_ELECTRON_EXE "ga-harness-desktop.exe"
