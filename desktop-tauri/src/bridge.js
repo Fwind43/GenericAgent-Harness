@@ -38,4 +38,15 @@
       onState: fn => { const off = listen('plugin:state', fn); send('plugin:state'); return off; },
     }),
   }) });
+  // WebView2 does not raise a new-window request for plain <a target="_blank"> clicks here, so route them out ourselves.
+  document.addEventListener('click', e => {
+    if (e.defaultPrevented || e.button !== 0) return;
+    const a = e.target instanceof Element ? e.target.closest('a[href]') : null;
+    if (!a || (a.target || '').toLowerCase() !== '_blank') return;
+    let url;
+    try { url = new URL(a.href, location.href); } catch { return; }
+    if (!['http:', 'https:', 'mailto:'].includes(url.protocol)) return;
+    e.preventDefault();
+    send('openExternal', url.href);
+  }, true);
 })();
