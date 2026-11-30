@@ -383,7 +383,7 @@ fn register_shortcut(app: &tauri::AppHandle) {
 fn main() {
     let runtime = Arc::new(Runtime::default());
     let state = runtime.clone();
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             show_main(app)
         }))
@@ -394,8 +394,14 @@ fn main() {
             Some(vec!["--autostart"]),
         ))
         .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build());
+    // Unsigned builds carry no `plugins.updater` config; registering the plugin there panics at startup.
+    let builder = if updates::native_enabled() {
+        builder.plugin(tauri_plugin_updater::Builder::new().build())
+    } else {
+        builder
+    };
+    let app = builder
         .manage(runtime)
         .manage(windows::Windows::default())
         .manage(updates::Updates::default())

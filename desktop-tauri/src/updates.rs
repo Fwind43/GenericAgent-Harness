@@ -19,6 +19,11 @@ const RELEASE: &str = "https://github.com/Fwind43/GenericAgent-Harness/releases/
 const LIMIT: u64 = 256 * 1024 * 1024;
 const KEY: Option<&str> = option_env!("GAH_TAURI_UPDATER_PUBKEY");
 
+/// The native updater plugin is only configured (and safe to register) in signed builds.
+pub fn native_enabled() -> bool {
+    KEY.is_some_and(|k| !k.trim().is_empty())
+}
+
 #[derive(Default)]
 pub struct Updates {
     busy: Mutex<()>,
