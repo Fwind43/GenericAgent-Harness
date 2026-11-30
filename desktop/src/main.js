@@ -24,7 +24,7 @@ let updater = null;
 let pluginWindows = null;
 let exportingMigration = false;
 let preparingMigration = false;
-const migrationEnabled = app.isPackaged && (process.argv.includes('--enable-tauri-migration') || process.env.GAH_ENABLE_TAURI_MIGRATION === '1');
+const migrationEnabled = app.isPackaged;
 
 function electronInstallDir() {
   return process.platform === 'darwin'

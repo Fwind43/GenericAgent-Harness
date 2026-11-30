@@ -126,11 +126,10 @@ update files below. Publish the draft to make it visible to the updater.
 
 ## Tauri migration handoff
 
-Launch the packaged Electron transition build with `--enable-tauri-migration` or
-`GAH_ENABLE_TAURI_MIGRATION=1`. Finish active tasks, then open Settings > Updates >
-Prepare to migrate to Tauri and choose **Quit and prepare migration**. Once Electron
-exits, open the packaged Tauri build. Keep the old installation and folders until you
-have verified the import.
+Open the packaged Electron transition build normally. Finish active tasks, then
+open Settings > Updates > Prepare to migrate to Tauri and choose
+**Quit and prepare migration**. Once Electron exits, open the packaged Tauri build.
+Keep the old installation and folders until you have verified the import.
 
 Electron writes `~/.ga-harness-migration/electron-to-tauri.json` after a clean backend
 exit. The schema 1 manifest records the absolute Harness and GenericAgent directories.
