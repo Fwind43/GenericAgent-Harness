@@ -1,0 +1,7 @@
+name = "conductor-reflect"
+category = "extension"
+entry = "main:apply"
+description = "Event reflections for conductor mode: watcher scripts that wake the conductor session when a check fires. Used only by the conductor plugin."
+description_zh = "指挥家模式的事件反射：监视脚本在检查触发时唤醒指挥家会话。仅供 conductor 插件使用。"
+inject = []
+provides = ["conductor.reflect"]

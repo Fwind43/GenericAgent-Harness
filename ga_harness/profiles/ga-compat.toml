@@ -126,6 +126,10 @@ name = "run-queue"
 [[plugins]]
 name = "session-title"
 
+# conductor event reflections (watcher scripts that wake a conductor session); required by conductor
+[[plugins]]
+name = "conductor-reflect"
+
 # conductor mode: a session plans/delegates to child task sessions (toggled per session,
 # from the web UI or a chat's /conductor command)
 [[plugins]]

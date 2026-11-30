@@ -106,6 +106,22 @@ def test_legacy_results_are_not_mistaken_for_final_deliveries(conductor, tmp_pat
     assert store.data["progress"] == {}
 
 
+def _reflections_module():
+    """Load the split-out conductor-reflect plugin's Reflections (hyphenated dir)."""
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    name = "test_conductor_reflections_mod"
+    if name not in sys.modules:
+        path = Path(__file__).resolve().parents[1] / "ga_harness" / "plugins" / "conductor-reflect" / "reflections.py"
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return sys.modules[name]
+
+
 @pytest.fixture
 def harness(conductor, tmp_path, monkeypatch):
     """Wire the real RPC/events to inert services; never start timers or workers."""
@@ -145,6 +161,7 @@ def harness(conductor, tmp_path, monkeypatch):
             active_for=lambda sid: None,
         ),
         "sessions": SimpleNamespace(path=tmp_path / "sessions.json", get=lambda sid: {"messages": []}),
+        "conductor.reflect": _reflections_module().Reflections,
     })
     ctx = SimpleNamespace(
         get=services.get, provide=services.__setitem__, on=callbacks.__setitem__,

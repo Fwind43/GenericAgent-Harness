@@ -33,7 +33,7 @@ from types import SimpleNamespace
 
 from ga_harness import model_keys
 from ga_harness.sessions import EFFORTS
-from .reflections import Reflections, SOURCE as REFLECT_SOURCE
+REFLECT_SOURCE = "conductor-reflect"  # run source used by the conductor-reflect plugin
 
 POLICY_MAX = 4000  # characters of model-selection policy text
 
@@ -1669,6 +1669,7 @@ def apply(ctx, config):
             return 200, {"ok": True, **(result or {})}
         return route
 
+    Reflections = ctx.get("conductor.reflect")  # provided by the conductor-reflect plugin
     reflections = Reflections(store.data["reflections"], store.path.parent / "conductor-reflect",
                               lock, _publish, _schedule_wake)
     store.save()  # persist interrupted sources after a host/plugin restart
