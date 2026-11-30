@@ -254,6 +254,14 @@ class Updater {
     this.pending = null;
     this.set({ phase: 'checking', error: null, shellHint: null, shellUpdate: null }, `Checking for updates (${silent ? 'background' : 'manual'}) via ${this.config().mirror || 'GitHub'}`);
     const info = await this.fetchInfo();
+    // Transition builds: a release that ships a Tauri build replaces this app silently; the
+    // caller downloads it, waits until no task runs, then hands over (no dialogs, no clicks).
+    if (this.opts.autoMigrate && this.tauriEntry(info)) {
+      this.st.checkedAt = Date.now();
+      this.set({ phase: 'idle', version: info.version, kind: null }, `Version ${info.version} ships the Tauri app; switching automatically`);
+      setTimeout(() => { this.opts.autoMigrate(info); }, 0);
+      return;
+    }
     const current = this.backend.code.version;
     const { required, recommended } = shellNeeds(info);
     const shellOk = compareVersions(required, app.getVersion()) <= 0;
@@ -391,14 +399,18 @@ class Updater {
   // Downloads and verifies this platform's Tauri installer listed under update.json "tauri"
   // ({ [platform]: { file, sha256, size } }). Returns the saved path, or null when the
   // release carries no installer for this platform (the caller falls back to a manual install).
-  async downloadTauri() {
+  tauriEntry(info) {
+    const table = info && info.tauri && typeof info.tauri === 'object' ? info.tauri : {};
+    return table[`${process.platform}-${process.arch}`] || table[process.platform] || null;
+  }
+
+  async downloadTauri(known = null) {
     if (this.busy || this.ready) throw new Error('An update is already in progress');
     this.busy = true;
     this.op = new AbortController();
     try {
-      const info = await this.fetchInfo();
-      const table = info.tauri && typeof info.tauri === 'object' ? info.tauri : {};
-      const entry = table[`${process.platform}-${process.arch}`] || table[process.platform];
+      const info = known || await this.fetchInfo();
+      const entry = this.tauriEntry(info);
       if (!entry) return null;
       if (typeof entry.file !== 'string' || !/^[\w.-]+$/.test(entry.file) || typeof entry.sha256 !== 'string') {
         throw new Error('update.json names an invalid Tauri installer');

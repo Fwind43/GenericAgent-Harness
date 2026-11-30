@@ -5,6 +5,7 @@
 const { app, BrowserWindow, Menu, Notification, Tray, net, clipboard, dialog, ipcMain, nativeImage, shell } = require('electron');
 const path = require('node:path');
 const os = require('node:os');
+const fs = require('node:fs');
 const { spawn } = require('node:child_process');
 const { Backend, isGaRoot } = require('./backend');
 const { Updater } = require('./updater');
@@ -37,7 +38,25 @@ const startHidden = autostart.launchedHidden();
 // Windows picks the matching frame from a multi-size .ico; downscaling the 512px PNG blurs it.
 const ICON = path.join(__dirname, '..', 'resources', process.platform === 'win32' ? 'icon.ico' : 'icon.png');
 
-if (!app.requestSingleInstanceLock()) {
+// After the automatic switch, old shortcuts / login items still start Electron: forward them to
+// the installed Tauri app. `--stay-electron` keeps Electron for recovery.
+const MIGRATED_MARKER = path.join(app.getPath('userData'), 'tauri-migrated.json');
+function installedTauri() {
+  try {
+    const { target } = JSON.parse(fs.readFileSync(MIGRATED_MARKER, 'utf8'));
+    if (!target || !fs.existsSync(target)) return null;
+    if (process.platform !== 'win32' || fs.statSync(target).isFile()) return target;
+    const exe = fs.readdirSync(target).find(n => /\.exe$/i.test(n) && !/uninstall/i.test(n));
+    return exe ? path.join(target, exe) : null;
+  } catch { return null; }
+}
+const forwardTo = migrationEnabled && !process.argv.includes('--stay-electron') ? installedTauri() : null;
+
+if (forwardTo) {
+  if (process.platform === 'darwin') spawn('open', [forwardTo], { detached: true, stdio: 'ignore' }).unref();
+  else spawn(forwardTo, [], { detached: true, stdio: 'ignore', windowsHide: false }).unref();
+  app.quit();
+} else if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
   app.on('second-instance', () => showWindow());
@@ -279,9 +298,12 @@ function openMirrorSettings() {
 
 // Install and open the Tauri app once this process exits. The handoff manifest is already
 // published, so Tauri imports on its first start. Windows: silent per-user NSIS install, then
-// launch the installed exe. Linux: the AppImage runs directly. macOS: open the dmg for the user.
+// launch the installed exe. Linux: copy the AppImage to ~/Applications and run it. macOS: copy
+// the .app out of the dmg next to this app (or ~/Applications) and open it. No user steps.
+// Returns the install target recorded in MIGRATED_MARKER for forwarding old shortcuts.
 const TAURI_PRODUCT = 'GA Harness Tauri Preview';
-async function launchTauriInstaller(file) {
+function launchTauriInstaller(file) {
+  const detached = { detached: true, stdio: 'ignore' };
   if (process.platform === 'win32') {
     const q = (v) => `'${String(v).replace(/'/g, "''")}'`;
     const dir = path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), TAURI_PRODUCT);
@@ -294,18 +316,92 @@ async function launchTauriInstaller(file) {
     const encoded = Buffer.from(script, 'utf16le').toString('base64');
     spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
       { detached: true, stdio: 'ignore', windowsHide: true }).unref();
-  } else if (process.platform === 'linux') {
-    spawn('/bin/sh', ['-c', 'chmod +x "$1"; while kill -0 "$0" 2>/dev/null; do sleep 0.5; done; exec "$1"', String(process.pid), file],
-      { detached: true, stdio: 'ignore' }).unref();
-  } else {
-    const err = await shell.openPath(file);
-    if (err) throw new Error(err);
+    return dir;
+  }
+  if (process.platform === 'linux') {
+    const target = path.join(os.homedir(), 'Applications', 'GA-Harness-Tauri.AppImage');
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.copyFileSync(file, target);
+    fs.chmodSync(target, 0o755);
+    spawn('/bin/sh', ['-c', 'while kill -0 "$0" 2>/dev/null; do sleep 0.5; done; exec "$1"', String(process.pid), target], detached).unref();
+    return target;
+  }
+  // macOS: prefer the folder holding this app (usually /Applications); fall back to ~/Applications.
+  let destDir = path.dirname(electronInstallDir());
+  try { fs.accessSync(destDir, fs.constants.W_OK); } catch { destDir = path.join(os.homedir(), 'Applications'); }
+  const target = path.join(destDir, `${TAURI_PRODUCT}.app`);
+  const script = [
+    'set -e',
+    'mnt=$(mktemp -d /tmp/gah-tauri.XXXXXX)',
+    'hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$1" >/dev/null',
+    'src=$(ls -d "$mnt"/*.app | head -n 1)',
+    'mkdir -p "$(dirname "$2")"; rm -rf "$2"; ditto "$src" "$2"',
+    'hdiutil detach "$mnt" -quiet || true',
+    'xattr -dr com.apple.quarantine "$2" 2>/dev/null || true',
+    'while kill -0 "$0" 2>/dev/null; do sleep 0.5; done',
+    'open "$2"',
+  ].join('\n');
+  spawn('/bin/sh', ['-c', script, String(process.pid), file, target], detached).unref();
+  return target;
+}
+
+async function backendIdle() {
+  const state = await net.fetch(new URL('/api/state', backend.url).href, {
+    headers: { 'X-GAH-Token': backend.token }, cache: 'no-store', signal: AbortSignal.timeout(5000),
+  });
+  if (!state.ok) throw new Error(`Backend state unavailable (${state.status})`);
+  const snapshot = await state.json();
+  return snapshot.running === false && !snapshot.runs?.some(run => ['running', 'cancelling'].includes(run.status));
+}
+
+// Stop the backend, publish the handoff, install + open Tauri and quit. Only call when idle.
+async function handOverToTauri(installer, manifest) {
+  if (!await backend.stopForMigration()) throw new Error(t('后端未正常退出。', 'The backend did not shut down cleanly.'));
+  await publishMigrationManifest(manifest);
+  if (installer) {
+    const target = launchTauriInstaller(installer);
+    fs.writeFileSync(MIGRATED_MARKER, JSON.stringify({ target, at: new Date().toISOString(), from: app.getVersion() }));
+  }
+  quitting = true;
+  app.quit();
+}
+
+// Automatic switch, triggered by the update check when the release ships a Tauri build:
+// download + verify in the background, wait until no task runs, then hand over. No dialogs;
+// any failure before the backend stops leaves Electron untouched and retries on the next check.
+let autoMigrating = false;
+async function autoMigrate(info) {
+  if (!migrationEnabled || autoMigrating || quitting || preparingMigration || exportingMigration || !backend?.url) return;
+  autoMigrating = true;
+  let stopping = false;
+  try {
+    const installer = await updater.downloadTauri(info);
+    if (!installer) return;
+    while (!quitting) {
+      if (!preparingMigration && !exportingMigration && await backendIdle().catch(() => false)) break;
+      await new Promise(r => setTimeout(r, 15000));
+    }
+    if (quitting) return;
+    preparingMigration = true;
+    if (!await backendIdle()) return;   // a task started in between; next check retries
+    const manifest = await migrationManifest(backend, app.getVersion(), electronInstallDir());
+    if (Notification.isSupported()) {
+      new Notification({ title: 'GenericAgent-Harness', body: t('正在切换到新版桌面端，稍后自动打开。', 'Switching to the new desktop app; it opens automatically.') }).show();
+    }
+    stopping = true;
+    await handOverToTauri(installer, manifest);
+  } catch (err) {
+    console.error('[migration] automatic switch failed:', err);
+    if (stopping) { await prepareQuit(); relaunch(); }
+  } finally {
+    autoMigrating = false;
+    preparingMigration = false;
   }
 }
 
 // Publish the automatic handoff only after the backend exits normally.
 async function prepareMigration() {
-  if (!backend?.url || !updater || quitting || preparingMigration || exportingMigration || updater.busy || updater.ready) {
+  if (!backend?.url || !updater || quitting || autoMigrating || preparingMigration || exportingMigration || updater.busy || updater.ready) {
     throw new Error(t('当前无法迁移，请等待正在进行的操作完成。', 'Wait for the current operation to finish before migrating.'));
   }
   preparingMigration = true;
@@ -333,20 +429,11 @@ async function prepareMigration() {
       });
       if (manual !== 1 || quitting) return;
     }
-    const state = await net.fetch(new URL('/api/state', backend.url).href, {
-      headers: { 'X-GAH-Token': backend.token }, cache: 'no-store', signal: AbortSignal.timeout(5000),
-    });
-    if (!state.ok) throw new Error(`Backend state unavailable (${state.status})`);
-    const snapshot = await state.json();
-    if (snapshot.running !== false || snapshot.runs?.some(run => ['running', 'cancelling'].includes(run.status))) {
+    if (!await backendIdle()) {
       throw new Error(t('请确认所有任务已结束，再重试。', 'Verify that all tasks have finished and try again.'));
     }
     stopping = true;
-    if (!await backend.stopForMigration()) throw new Error(t('后端未正常退出。', 'The backend did not shut down cleanly.'));
-    await publishMigrationManifest(manifest);
-    if (installer) await launchTauriInstaller(installer);
-    quitting = true;
-    app.quit();
+    await handOverToTauri(installer, manifest);
   } catch (err) {
     if (!stopping) throw err;
     await dialog.showMessageBox(win, { type: 'error', message: t('迁移准备失败，将重新打开 Electron。', 'Migration preparation failed. Electron will reopen.'), detail: err.message });
@@ -748,7 +835,7 @@ async function boot() {
     splash = startupSplash();
     const url = await backend.waitReady({ onProgress: (info) => splash.update(info) });
     origin = new URL(url).origin;
-    updater = new Updater({ migrationEnabled, isPreparingMigration: () => preparingMigration, getBackend: () => backend, getWindow: () => win, relaunch, prepareQuit, onState: sendUpdateState, openSettings: openMirrorSettings });
+    updater = new Updater({ migrationEnabled, autoMigrate: migrationEnabled ? autoMigrate : null, isPreparingMigration: () => preparingMigration, getBackend: () => backend, getWindow: () => win, relaunch, prepareQuit, onState: sendUpdateState, openSettings: openMirrorSettings });
     pluginWindows = new PluginWindows({ dataDir: app.getPath('userData'), preload: path.join(__dirname, 'preload.js'), icon: ICON, onChange: () => refreshTrayMenu() });
     registerBridge();
     createTray();
