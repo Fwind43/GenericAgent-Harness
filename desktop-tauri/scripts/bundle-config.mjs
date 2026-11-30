@@ -23,6 +23,7 @@ const config = {
     active: true,
     createUpdaterArtifacts: signing,
     resources: { '../desktop/stage/python/': 'runtime/python/', '../desktop/stage/py/': 'runtime/py/' },
+    windows: { nsis: { template: 'windows/installer.nsi', installerHooks: 'windows/hooks.nsh' } },
   },
 };
 fs.writeFileSync(path.join(shell, '.bundle-config.json'), JSON.stringify(config, null, 2) + '\n');

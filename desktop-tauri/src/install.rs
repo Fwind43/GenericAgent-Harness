@@ -56,6 +56,34 @@ fn copy_source(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// First launch after replacing the Electron build: carry over its GA root and mirror.
+fn electron_settings() -> Settings {
+    let mut settings = Settings::default();
+    let Some(appdata) = env::var_os("APPDATA") else {
+        return settings;
+    };
+    let file = PathBuf::from(appdata).join("@ga-harness/desktop/desktop.json");
+    let Some(old) = fs::read(file)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+    else {
+        return settings;
+    };
+    if let Some(root) = old.get("ga_root").and_then(|v| v.as_str()).map(PathBuf::from) {
+        // Electron's bundled copy lives in its install dir, which the installer removes.
+        let bundled = root
+            .components()
+            .any(|c| c.as_os_str().eq_ignore_ascii_case("ga-harness-desktop"));
+        if valid(&root) && !bundled {
+            settings.custom = Some(root);
+        }
+    }
+    if let Some(mirror) = old.pointer("/update/mirror").and_then(|v| v.as_str()) {
+        settings.mirror = mirror.to_owned();
+    }
+    settings
+}
+
 impl Paths {
     pub fn new(app: &tauri::AppHandle) -> Result<Self, Box<dyn std::error::Error>> {
         let data = app.path().app_local_data_dir()?;
@@ -63,7 +91,7 @@ impl Paths {
         let config = data.join("desktop.json");
         let settings = match fs::read(&config) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => electron_settings(),
             Err(err) => return Err(err.into()),
         };
         Ok(Self {
