@@ -30,7 +30,20 @@ jobs:
           $app = @(Get-ChildItem $dir -Filter '*.exe' | Where-Object Name -notmatch 'uninstall')
           if ($app.Count -ne 1) { throw "Unexpected executables: $app" }
           $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--remote-debugging-port=9222 --remote-debugging-address=127.0.0.1'
-          Start-Process $app[0].FullName
+          $wv = Join-Path ${env:ProgramFiles(x86)} 'Microsoft/EdgeWebView/Application'
+          $runtime = @(Get-ChildItem $wv -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Path (Join-Path $_.FullName 'msedgewebview2.exe') })
+          if (!$runtime.Count) {
+            $bootstrap = Join-Path $env:RUNNER_TEMP 'WebView2Setup.exe'
+            Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $bootstrap
+            $sig = Get-AuthenticodeSignature $bootstrap
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation,') { throw 'Unexpected WebView2 installer signature' }
+            $inst = Start-Process $bootstrap -ArgumentList '/silent /install' -Wait -PassThru
+            Write-Host "WebView2 installer exit: $($inst.ExitCode)"
+          } else { Write-Host "WebView2 runtime: $($runtime.Name)" }
+          $shell = Start-Process $app[0].FullName -PassThru
+          Start-Sleep 8
+          Get-Process -Name ga-harness-tauri,msedgewebview2,python -ErrorAction SilentlyContinue | Select-Object ProcessName,Id,SessionId,MainWindowTitle | Format-Table
+          Write-Host "Shell exited: $($shell.HasExited)"
           python -m pip install playwright
           if ($LASTEXITCODE) {exit $LASTEXITCODE}
           python desktop-tauri/scripts/verify-upgrade.py
