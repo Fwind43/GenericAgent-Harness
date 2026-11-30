@@ -149,12 +149,8 @@ fn sanitize(name: &str, raw: &Value) -> Option<Spec> {
 }
 fn backend_url(app: &AppHandle) -> Result<tauri::Url, String> {
     let state = app.state::<Arc<Runtime>>();
-    state
-        .backend_url
-        .lock()
-        .unwrap()
-        .clone()
-        .ok_or_else(|| "Backend is unavailable".into())
+    let url = state.backend_url.lock().unwrap().clone();
+    url.ok_or_else(|| "Backend is unavailable".into())
 }
 fn create(app: &AppHandle, spec: &Spec) -> Result<WebviewWindow, String> {
     let url = backend_url(app)?

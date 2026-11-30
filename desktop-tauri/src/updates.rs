@@ -355,7 +355,14 @@ fn install(app: &AppHandle) -> Result<(), String> {
         app,
         json!({"phase":"verifying","received":received,"cancellable":false}),
     );
-    if received != size || format!("{:x}", hash.finalize()) != sha.to_ascii_lowercase() {
+    if received != size
+        || hash
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+            != sha.to_ascii_lowercase()
+    {
         return Err("Update SHA-256 or size mismatch".into());
     }
     if u.cancel.load(Ordering::Acquire) {
