@@ -386,6 +386,44 @@ class Updater {
     return true;
   }
 
+  // ---- Electron -> Tauri handoff ------------------------------------------------------------
+
+  // Downloads and verifies this platform's Tauri installer listed under update.json "tauri"
+  // ({ [platform]: { file, sha256, size } }). Returns the saved path, or null when the
+  // release carries no installer for this platform (the caller falls back to a manual install).
+  async downloadTauri() {
+    if (this.busy || this.ready) throw new Error('An update is already in progress');
+    this.busy = true;
+    this.op = new AbortController();
+    try {
+      const info = await this.fetchInfo();
+      const table = info.tauri && typeof info.tauri === 'object' ? info.tauri : {};
+      const entry = table[`${process.platform}-${process.arch}`] || table[process.platform];
+      if (!entry) return null;
+      if (typeof entry.file !== 'string' || !/^[\w.-]+$/.test(entry.file) || typeof entry.sha256 !== 'string') {
+        throw new Error('update.json names an invalid Tauri installer');
+      }
+      const buf = await this.download(this.url(entry.file), entry.size);
+      this.set({ phase: 'verifying' }, `Downloaded ${mb(buf.length)}; verifying SHA-256`);
+      const digest = sha256(buf);
+      if (digest !== entry.sha256.toLowerCase()) throw new Error(`checksum mismatch for ${entry.file} (got ${digest})`);
+      const dir = path.join(this.backend.userData, 'tauri-installer');
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, entry.file);
+      fs.writeFileSync(file, buf);
+      if (process.platform !== 'win32') fs.chmodSync(file, 0o755);
+      this.set({ phase: 'idle', received: 0, total: 0, error: null }, `Tauri installer saved to ${file}`);
+      return file;
+    } catch (err) {
+      this.set({ phase: 'idle', received: 0, total: 0 }, `Tauri installer unavailable: ${err.message}`, 'warn');
+      throw err;
+    } finally {
+      this.op = null;
+      this.busy = false;
+    }
+  }
+
   // ---- code-only update -------------------------------------------------------------------
 
   // Fails after CONNECT_TIMEOUT without a response or STALL_TIMEOUT without any data, and

@@ -4,6 +4,8 @@
 
 const { app, BrowserWindow, Menu, Notification, Tray, net, clipboard, dialog, ipcMain, nativeImage, shell } = require('electron');
 const path = require('node:path');
+const os = require('node:os');
+const { spawn } = require('node:child_process');
 const { Backend, isGaRoot } = require('./backend');
 const { Updater } = require('./updater');
 const { t, setLanguage, initLanguage } = require('./i18n');
@@ -275,6 +277,32 @@ function openMirrorSettings() {
   if (win && !win.isDestroyed()) win.webContents.send('gah:update-open', { custom: true });
 }
 
+// Install and open the Tauri app once this process exits. The handoff manifest is already
+// published, so Tauri imports on its first start. Windows: silent per-user NSIS install, then
+// launch the installed exe. Linux: the AppImage runs directly. macOS: open the dmg for the user.
+const TAURI_PRODUCT = 'GA Harness Tauri Preview';
+async function launchTauriInstaller(file) {
+  if (process.platform === 'win32') {
+    const q = (v) => `'${String(v).replace(/'/g, "''")}'`;
+    const dir = path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), TAURI_PRODUCT);
+    const script = [
+      `Wait-Process -Id ${process.pid} -Timeout 120 -ErrorAction SilentlyContinue`,
+      `Start-Process -FilePath ${q(file)} -ArgumentList '/S' -Wait`,
+      `$exe = Get-ChildItem -LiteralPath ${q(dir)} -Filter *.exe -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch 'uninstall' } | Select-Object -First 1`,
+      'if ($exe) { Start-Process -FilePath $exe.FullName }',
+    ].join('; ');
+    const encoded = Buffer.from(script, 'utf16le').toString('base64');
+    spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+      { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+  } else if (process.platform === 'linux') {
+    spawn('/bin/sh', ['-c', 'chmod +x "$1"; while kill -0 "$0" 2>/dev/null; do sleep 0.5; done; exec "$1"', String(process.pid), file],
+      { detached: true, stdio: 'ignore' }).unref();
+  } else {
+    const err = await shell.openPath(file);
+    if (err) throw new Error(err);
+  }
+}
+
 // Publish the automatic handoff only after the backend exits normally.
 async function prepareMigration() {
   if (!backend?.url || !updater || quitting || preparingMigration || exportingMigration || updater.busy || updater.ready) {
@@ -286,13 +314,25 @@ async function prepareMigration() {
     const { response } = await dialog.showMessageBox(win, {
       type: 'warning',
       message: t('退出 Electron 并准备迁移？', 'Quit Electron and prepare to migrate?'),
-      detail: t('请先结束所有任务。退出后打开 Tauri，并在确认数据完整前保留 Electron 和原目录。',
-        'Finish all tasks first. Open Tauri after Electron exits and keep the old app and folders until you verify the import.'),
+      detail: t('请先结束所有任务。将自动下载并安装 Tauri 版，Electron 退出后自动打开并导入数据；确认数据完整前请保留 Electron 和原目录。',
+        'Finish all tasks first. The Tauri app is downloaded and installed automatically, then opens and imports your data after Electron exits. Keep the old app and folders until you verify the import.'),
       buttons: [t('取消', 'Cancel'), t('退出并准备迁移', 'Quit and prepare migration')],
       defaultId: 0, cancelId: 0, noLink: true,
     });
     if (response !== 1 || quitting) return;
     const manifest = await migrationManifest(backend, app.getVersion(), electronInstallDir());
+    // Fetch and verify the installer while the backend still runs; any failure leaves Electron untouched.
+    const installer = await updater.downloadTauri();
+    if (!installer) {
+      const { response: manual } = await dialog.showMessageBox(win, {
+        type: 'question',
+        message: t('此版本未提供 Tauri 自动安装包。', 'This release has no automatic Tauri installer.'),
+        detail: t('仍可退出并准备迁移，之后请手动安装并打开 Tauri。', 'You can still quit and prepare migration, then install and open Tauri yourself.'),
+        buttons: [t('取消', 'Cancel'), t('仍然继续', 'Continue anyway')],
+        defaultId: 0, cancelId: 0, noLink: true,
+      });
+      if (manual !== 1 || quitting) return;
+    }
     const state = await net.fetch(new URL('/api/state', backend.url).href, {
       headers: { 'X-GAH-Token': backend.token }, cache: 'no-store', signal: AbortSignal.timeout(5000),
     });
@@ -304,6 +344,7 @@ async function prepareMigration() {
     stopping = true;
     if (!await backend.stopForMigration()) throw new Error(t('后端未正常退出。', 'The backend did not shut down cleanly.'));
     await publishMigrationManifest(manifest);
+    if (installer) await launchTauriInstaller(installer);
     quitting = true;
     app.quit();
   } catch (err) {
