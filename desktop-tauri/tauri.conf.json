@@ -15,6 +15,6 @@
   },
   "bundle": {
     "active": false,
-    "icon": ["../desktop/resources/icon.png", "../desktop/resources/icon.ico"]
+    "icon": ["../desktop/resources/icon.png", "icons/icon.icns", "../desktop/resources/icon.ico"]
   }
 }
