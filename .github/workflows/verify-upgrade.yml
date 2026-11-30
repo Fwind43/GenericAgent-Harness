@@ -1,0 +1,36 @@
+name: Verify packaged Windows shell upgrade
+on:
+  push:
+    branches: [verify/tauri-beta6-to-beta7]
+permissions:
+  contents: read
+jobs:
+  upgrade:
+    runs-on: windows-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - name: Wait for public beta.7 feed
+        shell: pwsh
+        run: |
+          $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/v0.1.0-beta.7/tauri-latest.json"
+          for ($i=0; $i -lt 90; $i++) {
+            try { if ((Invoke-RestMethod $url).version -eq 'v0.1.0-beta.7') { exit 0 } } catch {}
+            Start-Sleep 20
+          }
+          throw 'Public feed not found'
+      - name: Install beta.6 and launch its packaged shell
+        shell: pwsh
+        run: |
+          $setup = "$env:RUNNER_TEMP/setup.exe"
+          Invoke-WebRequest "https://github.com/$env:GITHUB_REPOSITORY/releases/download/v0.1.0-beta.6/ga-harness-tauri-windows-x64-setup.exe" -OutFile $setup
+          $dir = "$env:RUNNER_TEMP\GAHarnessSmoke"
+          $p = Start-Process $setup -ArgumentList "/S /D=$dir" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Installer failed: $($p.ExitCode)" }
+          $app = @(Get-ChildItem $dir -Filter '*.exe' | Where-Object Name -notmatch 'uninstall')
+          if ($app.Count -ne 1) { throw "Unexpected executables: $app" }
+          $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--remote-debugging-port=9222 --remote-debugging-address=127.0.0.1'
+          Start-Process $app[0].FullName
+          python -m pip install playwright
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          python desktop-tauri/scripts/verify-upgrade.py
