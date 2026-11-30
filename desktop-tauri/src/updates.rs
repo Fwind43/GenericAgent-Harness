@@ -15,7 +15,10 @@ use std::{
 use tauri::{AppHandle, Manager};
 use tauri_plugin_updater::UpdaterExt;
 
+const REPO: &str = "https://github.com/Fwind43/GenericAgent-Harness";
 const RELEASE: &str = "https://github.com/Fwind43/GenericAgent-Harness/releases/latest";
+const RELEASES_API: &str =
+    "https://api.github.com/repos/Fwind43/GenericAgent-Harness/releases?per_page=15";
 const LIMIT: u64 = 256 * 1024 * 1024;
 const KEY: Option<&str> = option_env!("GAH_TAURI_UPDATER_PUBKEY");
 
@@ -156,6 +159,50 @@ fn fetch(
         .map_err(|e| e.without_url().to_string())
 }
 
+/// Stable shells read the feed of the release GitHub marks latest. Prerelease shells (betas)
+/// follow the newest published release with a signed feed, prereleases included, so a beta can
+/// update to the next beta without that beta becoming "latest" for everyone else.
+fn native_feed(client: &reqwest::blocking::Client, shell: &Version) -> tauri::Url {
+    let stable = || asset("", "tauri-latest.json").expect("static feed URL");
+    if shell.pre.is_empty() {
+        return stable();
+    }
+    let newest = client
+        .get(RELEASES_API)
+        .header(reqwest::header::USER_AGENT, "ga-harness-desktop")
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.json::<Value>())
+        .ok()
+        .and_then(|list| {
+            list.as_array()?
+                .iter()
+                .filter(|r| r["draft"] != true)
+                .filter(|r| {
+                    r["assets"].as_array().is_some_and(|a| {
+                        a.iter().any(|x| x["name"] == "tauri-latest.json")
+                    })
+                })
+                .filter_map(|r| {
+                    let tag = r["tag_name"].as_str()?;
+                    Some((version(tag)?, tag.to_string()))
+                })
+                .max_by(|a, b| a.0.cmp(&b.0))
+        });
+    match newest {
+        Some((_, tag))
+            if tag
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) =>
+        {
+            tauri::Url::parse(&format!("{REPO}/releases/download/{tag}/tauri-latest.json"))
+                .unwrap_or_else(|_| stable())
+        }
+        _ => stable(),
+    }
+}
+
 fn check(app: &AppHandle) -> Result<(), String> {
     let p = app.state::<Paths>();
     let u = app.state::<Updates>();
@@ -196,7 +243,7 @@ fn check(app: &AppHandle) -> Result<(), String> {
         .is_some_and(|v| &v > shell(app));
     let native = if let Some(key) = KEY.filter(|k| !k.trim().is_empty()) {
         // Keep shell updates on the official signed feed, independent of the code mirror.
-        let endpoint = asset("", "tauri-latest.json")?;
+        let endpoint = native_feed(&client, shell(app));
         let updater = app
             .updater_builder()
             .pubkey(key)

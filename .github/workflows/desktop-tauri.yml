@@ -107,5 +107,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: tauri-update-feed
-          path: packages/tauri-latest.json
+          path: |
+            packages/tauri-latest.json
+            packages/ga-harness-tauri-*
           if-no-files-found: error

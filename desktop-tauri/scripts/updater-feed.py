@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import re
+import shutil
 import sys
 from urllib.parse import quote
 
@@ -32,6 +33,7 @@ def main(tag: str, artifacts: Path) -> None:
         if not signature or release_name in names:
             raise ValueError(f'Invalid signature or duplicate: {archive}')
         names.add(release_name)
+        shutil.copyfile(archive, artifacts / release_name)
         platforms[target] = {'signature': signature, 'url': f'{BASE}/{quote(tag)}/{release_name}'}
         print(f'Attach {archive} as {release_name}')
     (artifacts / 'tauri-latest.json').write_text(
