@@ -20,6 +20,8 @@
       set: mode => call('ga:set', mode), restart: force => call('ga:restart', !!force),
     }),
     setLanguage: lang => send('language', lang),
+    // The web host hands over the windows active plugins declare (the Electron preload's name for it).
+    setPluginWindows: list => send('plugin:sync', Array.isArray(list) ? list : []),
     autostart: Object.freeze({ get: () => call('autostart:get'), set: on => call('autostart:set', !!on) }),
     updates: Object.freeze({
       status: () => call('update:status'), state: () => call('update:state'), check: () => call('update:check'),
