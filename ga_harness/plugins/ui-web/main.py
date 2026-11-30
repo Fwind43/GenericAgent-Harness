@@ -42,6 +42,7 @@ import os
 import sys
 import html
 import json
+import logging
 import queue
 import re
 import threading
@@ -554,6 +555,9 @@ class WebFrontend:
         self.persistence_error = None
         self.running = False
         self.aborting = False
+        # session id -> {"model": catalog id, "effort": value} picked while that session ran;
+        # applied when its run ends, so the change takes effect from the next message.
+        self.queued = {}
         self.clients = set()
         self._clients_lock = threading.Lock()
         # Recent SSE events, so a reconnecting page replays what it missed instead of
@@ -571,6 +575,7 @@ class WebFrontend:
         if self.runs:
             for kind in ("run.started", "run.event", "run.cancelling", "run.finished"):
                 ctx.on(kind, lambda data, kind=kind: self.broadcast(kind, _slim_event(data)))
+            ctx.on("run.finished", lambda data: self._apply_queued((data or {}).get("session_id")))
 
     def broadcast(self, kind, data):
         self._broadcast(kind, data)
@@ -675,6 +680,9 @@ class WebFrontend:
         agent = self.ctx.get("ga.agent")
         if self.sessions and agent is not None:
             data["effort"] = {"current": getattr(agent, "gah_reasoning_effort", None), "options": list(EFFORTS)}
+        pending = self.queued.get(data.get("session_id", ""))
+        if pending:
+            data["queued"] = dict(pending)
         if self.sessions and self.runs:
             data["presets"] = presets.catalog(((selected_state if self.runs else None) or {}).get("preset"))
         # Messages decoded from the DB or copied from the live run are already private to this
@@ -863,8 +871,9 @@ class WebFrontend:
         if value is not None and value not in EFFORTS:
             return 400, {"error": "unknown reasoning effort"}
         with self.lock:
-            if self.running:
-                return 409, {"error": "wait for the running task to finish"}
+            busy = self._busy_session()
+            if busy is not None:
+                return self._queue(busy, "effort", value, getattr(agent, "gah_reasoning_effort", None))
             old = getattr(agent, "gah_reasoning_effort", None)
             agent.gah_reasoning_effort = value
             try:
@@ -878,6 +887,61 @@ class WebFrontend:
             snap = self.snapshot()
             self._broadcast("snapshot", snap)
             return 200, snap
+
+    def _busy_session(self):
+        """Key of the selected session while its run blocks model/effort changes, else None."""
+        if self.running:
+            return self.sessions.current(light=True)["id"] if self.sessions else ""
+        if self.sessions:
+            sid = self.sessions.current(light=True)["id"]
+            if sid in self.sessions.active:
+                return sid
+        return None
+
+    def _queue(self, sid, key, value, current):
+        """Hold a model/effort pick made during a run; picking the current value cancels it."""
+        pending = self.queued.setdefault(sid, {})
+        if value == current:
+            pending.pop(key, None)
+        else:
+            pending[key] = value
+        if not pending:
+            self.queued.pop(sid, None)
+        snap = self.snapshot()
+        self._broadcast("snapshot", snap)
+        return 200, snap
+
+    def _apply_queued(self, sid):
+        """Apply picks queued for ``sid`` once its run has ended."""
+        if sid is None:
+            return
+        with self.lock:
+            pending = self.queued.pop(sid, None)
+            if not pending:
+                return
+            try:
+                current = self.sessions.current(light=True)["id"] if self.sessions else ""
+                if sid == current:
+                    # Same paths as a manual pick; they queue again if another run already started.
+                    if "model" in pending:
+                        self.model_action({"id": pending["model"]})
+                    if "effort" in pending:
+                        self.effort_action({"effort": pending["effort"]})
+                    return
+                values = {}
+                if "model" in pending:
+                    agent = self.ctx.get("ga.agent")
+                    clients = getattr(agent, "llmclients", None) or []
+                    i = pending["model"]
+                    if 0 <= i < len(clients) and hasattr(clients[i], "backend"):
+                        values.update(model=model_keys.name_of(clients[i]), model_key=model_keys.key_of(clients[i]))
+                if "effort" in pending:
+                    values["effort"] = pending["effort"]
+                if values:
+                    self.sessions.remember_for(sid, **values)
+                    self._broadcast("snapshot", self.snapshot())
+            except Exception:
+                logging.getLogger(__name__).exception("applying queued model/effort failed")
 
     def preset_action(self, body):
         if not self.sessions or not self.runs:
@@ -938,8 +1002,18 @@ class WebFrontend:
         if not self.models:
             return 404, {"error": "model-store is not enabled"}
         with self.lock:
-            if self.running:
-                return 409, {"error": "wait for the running task to finish"}
+            busy = self._busy_session()
+            if busy is not None:
+                if configure:
+                    return 409, {"error": "wait for the running task to finish"}
+                index = body.get("id")
+                try:
+                    catalog = self.models.catalog()
+                except Exception:
+                    return 503, {"error": "model configuration could not be read"}
+                if type(index) is not int or index not in [x["id"] for x in catalog.get("items", [])]:
+                    return 400, {"error": "unknown model"}
+                return self._queue(busy, "model", index, catalog.get("current"))
             try:
                 settings = self.models.change(body) if configure else None
                 if not configure:
@@ -1336,6 +1410,7 @@ class WebFrontend:
             self._broadcast("done", {"status": status, "error": error})
             if self.sessions:
                 self._broadcast("snapshot", self.snapshot())
+            self._apply_queued(self.sessions.current(light=True)["id"] if self.sessions else "")
 
     def abort(self, body=None):
         if self.runs:

@@ -61,6 +61,8 @@ export interface HostState {
   running: boolean; messages: Message[]; session_id?: string; sessions?: Session[];
   web_plugins?: WebManifest[]; scope?: Scope; plugins_enabled?: boolean;
   models?: RuntimeCatalog; effort?: Effort; presets?: PresetCatalog; parallel_runs?: boolean; run_id?: string | null; runs?: Run[];
+  /** Model/effort picked during this chat's run; applied when the run ends. */
+  queued?: { model?: RuntimeModel['id']; effort?: string | null };
   local?: { url: string; host: string; port: number }; [key: string]: unknown;
 }
 export interface HostSnapshot { state: HostState; connected: boolean; changing: boolean; notice: string; switchingSession?: Pick<Session, 'id' | 'title'> }
