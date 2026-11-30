@@ -14,13 +14,21 @@
     });
     return b;
   }
+  const pending = /* @__PURE__ */ new Set();
   async function act(api, path, body) {
+    const sid = body.session_id;
+    if (typeof sid !== "string" || pending.has(sid)) return false;
+    pending.add(sid);
+    repaint();
     try {
       await api.post(path, body);
       return true;
     } catch (error) {
       sdk.host.report(error);
       return false;
+    } finally {
+      pending.delete(sid);
+      repaint();
     }
   }
   let editing = null;
@@ -150,6 +158,7 @@
       const paint = () => {
         var _a;
         observer.disconnect();
+        const busy = state.running || pending.has(sid);
         const nodes = Array.from(thread.children).filter((node) => node.classList.contains("msg"));
         const offset = Math.max(0, state.messages.length - nodes.length);
         let lastUser = -1;
@@ -168,19 +177,19 @@
           if (!mine && open) open.remove();
           node.classList.toggle("gah-wl-editing", mine);
           if (mine && editing) {
-            if (open) (_c = open.gahSync) == null ? void 0 : _c.call(open, state.running);
-            else node.append(editor(api, editing, state.running));
+            if (open) (_c = open.gahSync) == null ? void 0 : _c.call(open, busy);
+            else node.append(editor(api, editing, busy));
           }
           if ((message == null ? void 0 : message.role) === "assistant" && lastUser >= 0 && !state.running) {
             const actions = node.querySelector(".message-actions");
-            if (actions) actions.append(branchButton(api, sid, lastUser, state.running));
+            if (actions) actions.append(branchButton(api, sid, lastUser, busy));
             return;
           }
           if ((message == null ? void 0 : message.role) !== "user") return;
           lastUser = index;
           if (!node.classList.contains("user")) return;
           node.classList.add(MARK);
-          node.append(bar(api, sid, index, textOf(message), variants[String(index)], state.running));
+          node.append(bar(api, sid, index, textOf(message), variants[String(index)], busy));
         });
         observer.observe(thread, { childList: true, subtree: !state.running });
       };

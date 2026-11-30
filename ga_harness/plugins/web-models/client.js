@@ -2,12 +2,14 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
   "use strict";
   const providerId$1 = (model) => model.provider_id || model.provider || "__standalone";
   function ModelPicker({ api }) {
-    const { state } = sdk.useHost(), { busy, run } = sdk.useOperation(api);
+    const { state } = sdk.useHost(), { busy, run } = sdk.useOperation(api, true);
     const [open, setOpen] = react.useState(false), [query, setQuery] = react.useState(""), [provider, setProvider] = react.useState("");
     const trigger = react.useRef(null), popup = react.useRef(null), search = react.useRef(null);
     const [pending, setPending] = react.useState(null);
-    const catalog = state.models, effort = state.effort;
-    const shown = (pending == null ? void 0 : pending.model) ?? (catalog == null ? void 0 : catalog.current), shownEffort = (pending == null ? void 0 : pending.effort) ?? ((effort == null ? void 0 : effort.current) || "");
+    const catalog = state.models, effort = state.effort, queued = state.queued;
+    const shown = (pending == null ? void 0 : pending.model) ?? (queued && "model" in queued ? queued.model : catalog == null ? void 0 : catalog.current);
+    const shownEffort = (pending == null ? void 0 : pending.effort) ?? (queued && "effort" in queued ? queued.effort || "" : (effort == null ? void 0 : effort.current) || "");
+    const queuedText = sdk.T("下一条消息起生效", "Applies from the next message");
     const current = catalog == null ? void 0 : catalog.items.find((item) => item.id === shown);
     const groups = /* @__PURE__ */ new Map();
     for (const item of (catalog == null ? void 0 : catalog.items) || []) {
@@ -61,6 +63,7 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
       }, children: [
         /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-model-name", children: (current == null ? void 0 : current.name) || (current == null ? void 0 : current.model) || sdk.T("选择模型", "Choose model") }),
         effort && /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-model-effort", children: shownEffort || "default" }),
+        queued && /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-model-queued", title: queuedText, children: sdk.T("待生效", "next") }),
         /* @__PURE__ */ jsxRuntime.jsx("svg", { className: "gah-model-caret", viewBox: "0 0 10 10", width: "10", height: "10", "aria-hidden": "true", children: /* @__PURE__ */ jsxRuntime.jsx("path", { d: "M2 3.5l3 3 3-3", fill: "none", stroke: "currentColor", strokeWidth: "1.4", strokeLinecap: "round", strokeLinejoin: "round" }) })
       ] }) }) }),
       open && reactDom.createPortal(/* @__PURE__ */ jsxRuntime.jsxs("div", { ref: popup, popover: "auto", role: "dialog", "aria-label": sdk.T("模型与思考强度", "Model and reasoning effort"), id: "gah-model-picker", className: "gah-model-popover", onToggle: (event) => {
@@ -87,6 +90,7 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
             ] })
           ] })
         ] }),
+        state.running && /* @__PURE__ */ jsxRuntime.jsx("p", { className: "gah-picker-note", children: sdk.T("运行中的更改将从下一条消息起生效", "Changes made while running apply from the next message") }),
         /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-picker-models", children: [
           items.map((item) => /* @__PURE__ */ jsxRuntime.jsxs("button", { type: "button", className: "gah-picker-option", "data-model-id": item.id, "aria-pressed": item.id === shown, disabled: busy, onClick: () => select("/api/models/select", { id: item.id }, { model: item.id }), children: [
             /* @__PURE__ */ jsxRuntime.jsxs("span", { className: "gah-picker-option-copy", children: [
