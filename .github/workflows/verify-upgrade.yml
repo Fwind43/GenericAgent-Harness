@@ -40,6 +40,10 @@ jobs:
             $inst = Start-Process $bootstrap -ArgumentList '/silent /install' -Wait -PassThru
             Write-Host "WebView2 installer exit: $($inst.ExitCode)"
           } else { Write-Host "WebView2 runtime: $($runtime.Name)" }
+          # Scope the debugging policy to the packaged shell on this disposable runner.
+          $policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+          New-Item -Path $policy -Force | Out-Null
+          New-ItemProperty -Path $policy -Name $app[0].Name -PropertyType String -Value '--remote-debugging-address=127.0.0.1 --remote-debugging-port=9222' -Force | Out-Null
           $shell = Start-Process $app[0].FullName -PassThru
           Start-Sleep 8
           Get-Process -Name ga-harness-tauri,msedgewebview2,python -ErrorAction SilentlyContinue | Select-Object ProcessName,Id,SessionId,MainWindowTitle | Format-Table
