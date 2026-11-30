@@ -19,6 +19,7 @@ const signing = Boolean(process.env.TAURI_SIGNING_PRIVATE_KEY?.trim());
 if (pubkey !== signing) throw new Error('Configure both the Tauri updater public key and signing key, or neither');
 const config = {
   version,
+  ...(signing ? { plugins: { updater: { pubkey: process.env.GAH_TAURI_UPDATER_PUBKEY.trim() } } } : {}),
   bundle: {
     active: true,
     createUpdaterArtifacts: signing,
