@@ -1,6 +1,8 @@
-# Desktop shell (Electron)
+# Legacy Electron shell
 
-A thin window around the existing `ui-web` backend. The React host, web plugins, sessions and
+For current desktop installers, data migration and recovery, see the [Tauri desktop guide](../desktop-tauri/README.md). This directory contains the Electron transition client and the Python staging tools shared by the desktop and server builds.
+
+The Electron shell provides a thin window around the existing `ui-web` backend. The React host, web plugins, sessions and
 model settings are all served by Python exactly as in the browser; the shell adds no UI of its
 own. Targets Windows, macOS and Linux (Electron bundles Chromium, so rendering is identical).
 
@@ -117,12 +119,10 @@ bundles) into `stage/py`; electron-builder ships both as `resources/python` and 
 The packaged app runs `resources/python` with `PYTHONPATH=resources/py`; GA itself is still
 resolved by `--ga-root` / `$GA_ROOT` / `<data folder>/config.toml` and its own interpreter.
 
-CI: `.github/workflows/desktop.yml` builds windows-x64, macos-arm64, macos-x64 and linux-x64 on
-pushes to `main`/`desktop` and on PRs touching desktop/frontend/ga_harness, uploading unsigned
-installers as artifacts. Pushing a `v<semver>` tag (one tag for the whole project, e.g. `v0.2.0`)
-stamps that version into `desktop/package.json`, `pyproject.toml` and `ga_harness/__init__.py`
-(`scripts/set-version.mjs`) and creates a **draft** GitHub release with all installers plus the
-update files below. Publish the draft to make it visible to the updater.
+These commands package the legacy Electron client locally. The `desktop` workflow builds Tauri
+installers, the shared Harness code update and the headless server packages. On a release tag it
+also attaches the signed Tauri updater feed and the digest-pinned Electron v0.1.5 bridge assets
+to the draft release. Older Electron clients use those assets to reach the handoff client.
 
 ## Tauri migration handoff
 

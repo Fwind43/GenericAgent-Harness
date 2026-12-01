@@ -1,4 +1,4 @@
-"""Attach Tauri installers to an Electron release for the automatic handoff.
+"""Publish Tauri installers and describe them to the Electron handoff client.
 
 usage: migration_assets.py <update.json> <tauri-artifacts-dir> <release-out-dir>
 

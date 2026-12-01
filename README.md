@@ -35,7 +35,7 @@ gah.cmd run --ui web --ga-root D:\path\to\GenericAgent
 
 GA 目录查找顺序：`--ga-root` → 环境变量 `GA_ROOT` → `$GAH_HOME/config.toml` 中的 `ga_root`。
 
-ga-harness 自身的数据（配置、插件设置、上传文件、聊天记录）放在 `$GAH_HOME`，未设置时为 `~/.ga-harness`。桌面版会把它设为程序所在目录下的 `data` 文件夹（Windows 安装/解压目录、Linux 解压目录或 AppImage 所在目录）；macOS、源码运行或该目录不可写时仍用 `~/.ga-harness`。首次启动会把已有的 `~/.ga-harness` 复制过去，原目录保留。
+CLI 默认把配置、插件设置、上传文件和聊天记录放在 `~/.ga-harness`，可用 `GAH_HOME` 指定其他目录。Tauri 桌面版把这些数据保存在当前用户的应用数据目录下的 `data` 中。已有 Electron 用户可从旧版交接数据，导入后仍可用原安装恢复。详见[桌面版安装与迁移指南](desktop-tauri/README.md)。
 如果 GA 有自己的虚拟环境，`gah` 会自动切换到该环境运行，不用手动设置 `PYTHONPATH`。
 
 ## 命令

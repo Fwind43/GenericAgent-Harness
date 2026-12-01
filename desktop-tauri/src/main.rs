@@ -140,7 +140,7 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         .icon(tauri::image::Image::from_bytes(include_bytes!(
             "../../desktop/resources/icon.png"
         ))?)
-        .tooltip("GA Harness · Tauri Preview")
+        .tooltip("GA Harness")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
@@ -416,11 +416,24 @@ fn main() {
                 .join("runtime/py/ga_harness/cli.py");
             if resources.is_file() {
                 if let Err(error) = migration::import_on_first_launch(app.handle()) {
-                    state.status.lock().unwrap().error =
-                        Some(format!("Electron migration failed: {error}"));
-                    WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+                    // Creating even the error WebView can populate the import destination.
+                    // Keep the pending handoff intact and retry from the start of setup.
+                    let handle = app.handle().clone();
+                    app.dialog()
+                        .message(format!(
+                            "Electron 数据导入未完成。\n\n{error}\n\n处理上述问题后，选择“确定”重试，或选择“取消”退出。"
+                        ))
                         .title("GA Harness")
-                        .build()?;
+                        .kind(MessageDialogKind::Error)
+                        .buttons(MessageDialogButtons::OkCancel)
+                        .show(move |retry| {
+                            if retry {
+                                handle.request_restart();
+                            } else {
+                                handle.exit(1);
+                            }
+                        });
                     return Ok(());
                 }
             }
@@ -431,7 +444,7 @@ fn main() {
             let navigation_state = state.clone();
             let window =
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-                    .title("GA Harness · Tauri Preview")
+                    .title("GA Harness")
                     .inner_size(1280.0, 860.0)
                     .min_inner_size(640.0, 480.0)
                     .visible(!std::env::args().any(|arg| arg == "--autostart"))

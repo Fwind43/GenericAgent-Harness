@@ -56,7 +56,7 @@ fn copy_source(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// First launch after replacing the Electron build: carry over its GA root and mirror.
+/// On Windows, seed a fresh profile from the legacy Electron preferences.
 fn electron_settings() -> Settings {
     let mut settings = Settings::default();
     let Some(appdata) = env::var_os("APPDATA") else {

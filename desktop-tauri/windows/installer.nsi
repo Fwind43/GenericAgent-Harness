@@ -307,13 +307,7 @@ LangString choowHowToInstall 0 ""
   !include "{{this}}"
 {{/each}}
 
-Var GahHandoff
 Function .onInit
-  ${GetOptions} $CMDLINE "/GAHHandoff" $GahHandoff
-  ${IfNot} ${Errors}
-    StrCpy $GahHandoff 1
-  ${EndIf}
-
   ${GetOptions} $CMDLINE "/P" $PassiveMode
   ${IfNot} ${Errors}
     StrCpy $PassiveMode 1
@@ -363,19 +357,6 @@ Function .onInit
 
   !if "${INSTALLMODE}" == "both"
     !insertmacro MULTIUSER_INIT
-    ; GA Harness: preselect "all users" when replacing an all-users Electron build.
-    ReadRegStr $PreviousInstallDir HKLM "${MANUPRODUCTKEY}" ""
-    ReadRegStr $R0 HKCU "${MANUPRODUCTKEY}" ""
-    ${If} $PreviousInstallDir == ""
-    ${AndIf} $R0 == ""
-    ${AndIf} $CmdLineInstallDir == ""
-    ${AndIf} $MultiUser.Privileges == "Admin"
-    ${AndIf} $GahHandoff != 1
-      !insertmacro GAH_ELECTRON_DIR HKLM $R0
-      ${If} $R0 != ""
-        Call MultiUser.InstallMode.AllUsers
-      ${EndIf}
-    ${EndIf}
   !endif
 
   ; Abort downgrades if they are disabled, in the modes that skip the reinstall page choice:
@@ -716,13 +697,6 @@ Function RestorePreviousInstallLocation
   ReadRegStr $PreviousInstallDir SHCTX "${MANUPRODUCTKEY}" ""
   StrCmp $PreviousInstallDir "" +2 0
     StrCpy $INSTDIR $PreviousInstallDir
-  ; Interactive legacy replacement only. An Electron-initiated handoff installs beside it.
-  ${If} $PreviousInstallDir == ""
-  ${AndIf} $GahHandoff != 1
-    !insertmacro GAH_ELECTRON_DIR SHCTX $PreviousInstallDir
-    StrCmp $PreviousInstallDir "" +2 0
-      StrCpy $INSTDIR $PreviousInstallDir
-  ${EndIf}
 FunctionEnd
 
 Function Skip

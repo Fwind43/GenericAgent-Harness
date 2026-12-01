@@ -1,0 +1,50 @@
+"""Publish the last migration-capable Electron shell for older desktop updaters."""
+import hashlib
+import json
+import re
+import sys
+import tempfile
+from pathlib import Path
+from urllib.request import urlopen
+
+BRIDGE = "0.1.5"
+BASE = f"https://github.com/Fwind43/GenericAgent-Harness/releases/download/v{BRIDGE}"
+PREFIX = f"GenericAgent-Harness-{BRIDGE}-"
+# The original electron-updater manifests contain the version, filenames and SHA-512s.
+# The macOS and Linux archive updaters instead build their URL from update.json.version.
+ASSETS = {
+    "latest.yml": "bf176cb1650b6e217e5335e86b5cc2ce69e116b5347963b0b01d754df375cec2",
+    PREFIX + "win-x64.exe": "0d096afe8604421ac8bdb3df3ec4361dfaabcd4c1aff3b51852256a3793de93a",
+    "latest-linux.yml": "97a8e513c263fab37cfdd7734bd00c35d75a4b2d36da2d58aed0b6dd75da3389",
+    PREFIX + "linux-x86_64.AppImage": "6eaa472dab0ef0ac2107eefb8094121b7a0f35f390f5e3ee542664c95166b37c",
+    PREFIX + "mac-arm64.zip": "6eebfb6e6cee243d2f05f216ba79229b94d7e1b185ba101b07e4cb972e2271cd",
+    PREFIX + "mac-x64.zip": "c3bd50097c5b7000bff75b9ba17596cc0c9d3f13d8351a98b8818ea4220cea40",
+    PREFIX + "linux-x64.tar.gz": "86debbc4ae43a9da873bbec27e414d7f12f9a677f39c16addf0dae11b9205c41",
+}
+
+
+def main(manifest: Path, out: Path) -> None:
+    version = json.loads(manifest.read_text(encoding="utf-8"))["version"]
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?", version):
+        sys.exit(f"Invalid desktop release version: {version!r}")
+    with tempfile.TemporaryDirectory(dir=out) as directory:
+        staging = Path(directory)
+        for name, expected in ASSETS.items():
+            dest = name.replace(PREFIX, f"GenericAgent-Harness-{version}-", 1) if name.endswith((".zip", ".tar.gz")) else name
+            target = staging / dest
+            digest = hashlib.sha256()
+            with urlopen(f"{BASE}/{name}", timeout=90) as source, target.open("xb") as output:
+                while chunk := source.read(1024 * 1024):
+                    digest.update(chunk)
+                    output.write(chunk)
+            if digest.hexdigest() != expected:
+                sys.exit(f"Digest mismatch for v{BRIDGE}/{name}")
+            print(f"Verified v{BRIDGE}/{name} for {dest}")
+        for asset in staging.iterdir():
+            asset.replace(out / asset.name)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        sys.exit("usage: electron-bridge.py <update.json> <release-out-dir>")
+    main(Path(sys.argv[1]), Path(sys.argv[2]))

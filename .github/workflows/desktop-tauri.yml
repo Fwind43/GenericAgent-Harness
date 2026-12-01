@@ -1,7 +1,6 @@
-name: Desktop (Tauri Preview)
+name: Desktop (Tauri)
 
-# Separate from Electron; no job here modifies any GitHub Release. Tag builds of desktop.yml
-# call it so the Electron release can attach the installers for the automatic handoff.
+# Called by the desktop release workflow. Can also build standalone CI artifacts.
 on:
   workflow_call:
     inputs:

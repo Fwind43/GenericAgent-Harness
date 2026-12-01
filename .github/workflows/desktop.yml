@@ -1,21 +1,15 @@
 name: desktop
 
-# Builds the Electron desktop app for Windows, macOS (arm64 + x64) and Linux.
-# Every run uploads unsigned installers as artifacts; a "v*" tag (e.g. v0.2.0) also creates a
-# draft release. The release carries, besides the installers:
-#   update.json + ga-harness-app-<version>.zip   code-only update read by desktop/src/updater.js
-#   latest.yml / latest-linux.yml + *.blockmap   installer update (electron-updater, generic feed)
-# Also built: headless Linux server packages (x64 + arm64 tar.gz, see server/) and a multi-arch
-# Docker image pushed to ghcr.io/<owner>/<repo> on pushes (not pull requests).
-# desktop/shell.json sets, per platform, the shell a release requires (raise only when the code
-# cannot run on older shells) and recommends (optional hint); otherwise desktop users only
-# download the small code package.
+# Tauri desktop installers, the shared Python code update, and headless Linux packages.
+# A version tag also assembles the signed native feed and the Electron migration bridge.
 on:
   push:
     branches: [main, desktop]
     tags: ["v*"]
     paths:
       - "desktop/**"
+      - "desktop-tauri/**"
+      - ".github/workflows/desktop-tauri.yml"
       - "frontend/**"
       - "ga_harness/**"
       - "server/**"
@@ -23,6 +17,8 @@ on:
   pull_request:
     paths:
       - "desktop/**"
+      - "desktop-tauri/**"
+      - ".github/workflows/desktop-tauri.yml"
       - "frontend/**"
       - "ga_harness/**"
       - "server/**"
@@ -37,75 +33,6 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    name: ${{ matrix.name }}
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: windows-x64, runner: windows-latest, target: --win, arch: --x64 }
-          - { name: macos-arm64, runner: macos-15, target: --mac, arch: --arm64 }
-          - { name: macos-x64, runner: macos-15-intel, target: --mac, arch: --x64 }
-          - { name: linux-x64, runner: ubuntu-22.04, target: --linux, arch: --x64 }
-    env:
-      CSC_IDENTITY_AUTO_DISCOVERY: "false"   # unsigned until signing secrets exist
-      GAH_DESKTOP_PYTHON_VERSION: "3.12"
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: |
-            frontend/package-lock.json
-            desktop/package-lock.json
-
-      - uses: astral-sh/setup-uv@v6
-
-      - name: Build web frontend
-        working-directory: frontend
-        run: |
-          npm ci
-          npm run build
-
-      - name: Install desktop dependencies
-        working-directory: desktop
-        run: npm ci
-
-      - name: Set version from tag
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: node desktop/scripts/set-version.mjs "${{ github.ref_name }}"
-
-      - name: Check shell sources
-        working-directory: desktop
-        run: npm run check
-
-      - name: Stage Python runtime and backend
-        working-directory: desktop
-        run: node scripts/prepare.mjs
-
-      - name: Package
-        working-directory: desktop
-        run: npx electron-builder ${{ matrix.target }} ${{ matrix.arch }} --publish never
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: desktop-${{ matrix.name }}
-          if-no-files-found: error
-          path: |
-            desktop/dist/*.exe
-            desktop/dist/*.zip
-            desktop/dist/*.dmg
-            desktop/dist/*.AppImage
-            desktop/dist/*.tar.gz
-            desktop/dist/*.blockmap
-            desktop/dist/latest.yml
-            desktop/dist/latest-linux.yml
-
   # Code-only update package (platform independent: ga_harness incl. ui-web dist and plugins).
   app:
     name: app-bundle
@@ -250,8 +177,6 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
 
   tauri:
-    # Also on manual runs, so a branch can be checked end to end before tagging.
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     uses: ./.github/workflows/desktop-tauri.yml
     secrets: inherit
     with:
@@ -259,7 +184,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, app, server, tauri]
+    needs: [app, server, tauri]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -278,8 +203,10 @@ jobs:
         with:
           name: tauri-update-feed
           path: tauri-feed
-      - name: Attach Tauri installers for the Electron handoff
+      - name: Publish Tauri installers and handoff checksums
         run: python3 desktop-tauri/scripts/migration_assets.py out/update.json tauri out
+      - name: Keep the last Electron handoff client reachable by pre-migration updaters
+        run: python3 desktop-tauri/scripts/electron-bridge.py out/update.json out
       - name: Add signed Tauri updater feed and payloads
         run: |
           cp tauri-feed/tauri-latest.json out/tauri-latest.json

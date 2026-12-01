@@ -9,8 +9,6 @@ use tauri::Manager;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const RECEIPT: &str = ".electron-handoff";
-/// Written by windows/hooks.nsh after it moves the Electron data in place.
-const INSTALLER_MOVE: &str = ".electron-installer-move";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -144,12 +142,14 @@ pub fn import_on_first_launch(app: &tauri::AppHandle) -> Result<()> {
             // A previous launch committed this handoff and stopped before consuming it.
             return consume(&handoff, &raw);
         }
-        Ok(meta) if meta.file_type().is_dir() && data.join(INSTALLER_MOVE).is_file() => {
-            // The Tauri installer already moved the Electron data here and removed Electron.
-            fs::remove_file(&handoff)?;
-            return Ok(());
+        Ok(_) => {
+            // This includes profiles moved by an older installer. Only a matching receipt
+            // above proves this particular handoff was imported.
+            return Err(format!(
+                "Tauri 数据目录已存在：{}\n要使用现有 Tauri 数据，请将交接清单 {} 改名备份。\n要导入 Electron 数据，请先退出 Tauri，将现有 Tauri 数据目录改名备份，再启动 Tauri。",
+                data.display(), handoff.display()
+            ).into());
         }
-        Ok(_) => return Err(format!("Tauri data already exists at {}", data.display()).into()),
         Err(err) if err.kind() == ErrorKind::NotFound => (),
         Err(err) => return Err(err.into()),
     }
