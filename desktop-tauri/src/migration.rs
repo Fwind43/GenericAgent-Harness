@@ -199,6 +199,48 @@ pub fn import_on_first_launch(app: &tauri::AppHandle) -> Result<()> {
     consume(&handoff, &raw)
 }
 
+/// Only the committed import can acknowledge this attempt. Call after the main WebView
+/// finishes loading the authenticated backend (never on the startup or error page).
+/// The import receipt survives a crash between committing the copied data and first load.
+pub fn confirm_ready(app: &tauri::AppHandle) -> Result<()> {
+    let imported = app.path().app_local_data_dir()?.join(RECEIPT);
+    let raw = match fs::read(imported) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let manifest: Manifest = serde_json::from_slice(&raw)?;
+    if manifest.schema != 1 || manifest.source != "gah-electron" || manifest.id.is_empty() {
+        return Err("Invalid committed Electron receipt".into());
+    }
+    #[cfg(target_os = "linux")]
+    let target = PathBuf::from(env::var_os("APPIMAGE").ok_or("Not running from an AppImage")?);
+    #[cfg(target_os = "macos")]
+    let target = env::current_exe()?
+        .ancestors()
+        .find(|p| p.extension().is_some_and(|s| s == "app"))
+        .ok_or("Not running from an app bundle")?
+        .to_path_buf();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let target = env::current_exe()?;
+    if !target.is_absolute() || !target.exists() {
+        return Err("Missing installed Tauri app".into());
+    }
+    let receipt = app
+        .path()
+        .home_dir()?
+        .join(".ga-harness-migration/tauri-ready.json");
+    let bytes = serde_json::to_vec(&serde_json::json!({"id": manifest.id, "target": target}))?;
+    if fs::read(&receipt).ok().as_deref() != Some(bytes.as_slice()) {
+        let mut pending =
+            tempfile::NamedTempFile::new_in(receipt.parent().ok_or("Invalid receipt directory")?)?;
+        pending.write_all(&bytes)?;
+        pending.as_file().sync_all()?;
+        pending.persist(&receipt)?;
+    }
+    Ok(())
+}
+
 fn consume(handoff: &Path, imported: &[u8]) -> Result<()> {
     if fs::read(handoff)? == imported {
         fs::remove_file(handoff)?;

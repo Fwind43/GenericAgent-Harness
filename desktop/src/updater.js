@@ -161,6 +161,7 @@ class Updater {
       codeSource: code.source,
       packaged: app.isPackaged,
       migrationEnabled: !!this.opts.migrationEnabled,
+      migrationPaused: !!this.opts.isMigrationPaused?.(),
       releasesPage: RELEASES_PAGE,
       settingsFile: this.settingsFile,
       ...this.config(),
@@ -256,7 +257,7 @@ class Updater {
     const info = await this.fetchInfo();
     // Transition builds: a release that ships a Tauri build replaces this app silently; the
     // caller downloads it, waits until no task runs, then hands over (no dialogs, no clicks).
-    if (this.opts.autoMigrate && this.tauriEntry(info)) {
+    if (this.opts.autoMigrate && !this.opts.isMigrationPaused?.() && this.tauriEntry(info)) {
       this.st.checkedAt = Date.now();
       this.set({ phase: 'idle', version: info.version, kind: null }, `Version ${info.version} ships the Tauri app; switching automatically`);
       setTimeout(() => { this.opts.autoMigrate(info); }, 0);
@@ -396,11 +397,11 @@ class Updater {
 
   // ---- Electron -> Tauri handoff ------------------------------------------------------------
 
-  // Downloads and verifies this platform's Tauri installer listed under update.json "tauri"
+  // Downloads and verifies this platform's Tauri installer listed under update.json "tauriMigrationV2"
   // ({ [platform]: { file, sha256, size } }). Returns the saved path, or null when the
   // release carries no installer for this platform (the caller falls back to a manual install).
   tauriEntry(info) {
-    const table = info && info.tauri && typeof info.tauri === 'object' ? info.tauri : {};
+    const table = info?.tauriMigrationV2 || {};
     return table[`${process.platform}-${process.arch}`] || table[process.platform] || null;
   }
 

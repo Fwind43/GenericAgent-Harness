@@ -12,6 +12,7 @@
   Object.defineProperty(window, 'gahDesktop', { value: Object.freeze({
     version: 1,
     platform: '__GAH_PLATFORM__',
+    confirmMigrationReady: () => call('migration:ready'),
     pickDirectory: opts => call('directory', opts || {}),
     openPath: path => call('openPath', path),
     openExternal: url => call('openExternal', url),

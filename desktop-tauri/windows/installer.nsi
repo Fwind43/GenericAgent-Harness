@@ -307,7 +307,13 @@ LangString choowHowToInstall 0 ""
   !include "{{this}}"
 {{/each}}
 
+Var GahHandoff
 Function .onInit
+  ${GetOptions} $CMDLINE "/GAHHandoff" $GahHandoff
+  ${IfNot} ${Errors}
+    StrCpy $GahHandoff 1
+  ${EndIf}
+
   ${GetOptions} $CMDLINE "/P" $PassiveMode
   ${IfNot} ${Errors}
     StrCpy $PassiveMode 1
@@ -364,6 +370,7 @@ Function .onInit
     ${AndIf} $R0 == ""
     ${AndIf} $CmdLineInstallDir == ""
     ${AndIf} $MultiUser.Privileges == "Admin"
+    ${AndIf} $GahHandoff != 1
       !insertmacro GAH_ELECTRON_DIR HKLM $R0
       ${If} $R0 != ""
         Call MultiUser.InstallMode.AllUsers
@@ -709,8 +716,9 @@ Function RestorePreviousInstallLocation
   ReadRegStr $PreviousInstallDir SHCTX "${MANUPRODUCTKEY}" ""
   StrCmp $PreviousInstallDir "" +2 0
     StrCpy $INSTDIR $PreviousInstallDir
-  ; GA Harness: first Tauri install replaces the Electron build in place.
+  ; Interactive legacy replacement only. An Electron-initiated handoff installs beside it.
   ${If} $PreviousInstallDir == ""
+  ${AndIf} $GahHandoff != 1
     !insertmacro GAH_ELECTRON_DIR SHCTX $PreviousInstallDir
     StrCmp $PreviousInstallDir "" +2 0
       StrCpy $INSTDIR $PreviousInstallDir

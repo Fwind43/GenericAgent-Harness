@@ -3,8 +3,9 @@
 usage: migration_assets.py <update.json> <tauri-artifacts-dir> <release-out-dir>
 
 Copies one installer per platform into the release directory under a stable name and adds
-update.json "tauri": {"<platform>-<arch>": {"file", "sha256", "size"}}, which the Electron
-shell (desktop/src/updater.js downloadTauri) reads before it hands off to Tauri.
+update.json "tauriMigrationV2": {"<platform>-<arch>": {"file", "sha256", "size"}}.
+Do not emit the old "tauri" key: unpatched Electron shells would migrate before they
+could offer the replacement shell.
 """
 import hashlib
 import json
@@ -32,7 +33,8 @@ def main(update_json: Path, artifacts: Path, out: Path) -> None:
         shutil.copyfile(found[0], target)
         data = target.read_bytes()
         table[key] = {"file": name, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
-    info["tauri"] = table
+    info.pop("tauri", None)
+    info["tauriMigrationV2"] = table
     update_json.write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(table, indent=2))
 

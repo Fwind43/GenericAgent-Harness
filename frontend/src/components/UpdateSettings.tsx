@@ -15,7 +15,7 @@ type UpdateState = {
   phase: string; kind: string | null; shellHint?: string | null; version: string | null; received: number; total: number;
   error: string | null; checkedAt: number | null; busy: boolean;
   shellUpdate?: { version: string; kind: 'shell' | 'manual'; required: boolean } | null;
-  migrationEnabled?: boolean; cancellable?: boolean; log: LogLine[];
+  migrationEnabled?: boolean; migrationPaused?: boolean; cancellable?: boolean; log: LogLine[];
 };
 type UpdatesApi = {
   state(): Promise<UpdateState>;
@@ -175,6 +175,7 @@ export function UpdateSettings() {
             <div className="gah-setting-text"><strong>{T('准备迁移到 Tauri', 'Prepare to migrate to Tauri')}</strong>
               <span>{T('导出当前数据目录和 GenericAgent 目录的位置。请保留旧安装和原目录，直到在 Tauri 中完成导入。',
                 'Export the locations of the current data and GenericAgent folders. Keep the old installation and folders until import finishes in Tauri.')}</span>
+              {s.migrationPaused && <span role="status">{T('自动迁移已暂停。可以继续使用 Electron，或在准备好后手动重试。', 'Automatic migration is paused. Keep using Electron or retry when ready.')}</span>}
               {migrationSaved && <span role="status">{T('迁移清单已保存。', 'Migration manifest saved.')}</span>}</div>
             {api.exportMigration && <button type="button" className="gah-update-btn" disabled={working || staged || exportingMigration} onClick={() => {
               setMigrationSaved(false);
@@ -184,7 +185,7 @@ export function UpdateSettings() {
             <button type="button" className="gah-update-btn" disabled={working || staged || exportingMigration} onClick={() => {
               setExportingMigration(true);
               run(api.prepareMigration!().finally(() => setExportingMigration(false)));
-            }}>{T('退出并准备迁移…', 'Quit and prepare migration…')}</button>
+            }}>{s.migrationPaused ? T('重试迁移…', 'Retry migration…') : T('退出并准备迁移…', 'Quit and prepare migration…')}</button>
           </div>}
 
           <div className="gah-setting-row">

@@ -24,7 +24,10 @@ import { pages, usePages } from './pages';
 import { PageNav } from './plugin-kit';
 import { Slot as TypedSlot } from './slots';
 // Desktop shell bridge (preload); absent in a normal browser.
-const desktopShell = (window as unknown as { gahDesktop?: { setPluginWindows?: (list: Pick<WebManifest, 'name' | 'desktop'>[]) => void } }).gahDesktop;
+const desktopShell = (window as unknown as { gahDesktop?: {
+  setPluginWindows?: (list: Pick<WebManifest, 'name' | 'desktop'>[]) => void;
+  confirmMigrationReady?: () => Promise<void>;
+} }).gahDesktop;
 
 // React never reconciles the children owned by a plugin.
 const Slot = memo(function Slot({ name }: { name: SlotName }) {
@@ -119,6 +122,9 @@ export function App() {
     if (from >= 0) host.loadMessages(from, Math.min(to, from + 200));
   }, [state.messages, first]);
   useEffect(() => host.connect(), []);
+  useEffect(() => {
+    if (connected) desktopShell?.confirmMigrationReady?.().catch(error => console.warn('[migration] ready receipt:', error));
+  }, [connected]);
   useEffect(() => {
     plugins.sync(state.web_plugins ?? []);
     // Desktop shell: hand over the windows active web plugins declare; it opens/closes them to match.

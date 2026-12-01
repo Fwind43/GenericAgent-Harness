@@ -117,6 +117,10 @@ fn dispatch(window: WebviewWindow, action: &str, payload: Value) -> Result<Value
     }
     let paths = app.state::<Paths>();
     match action {
+        "migration:ready" => {
+            crate::migration::confirm_ready(app).map_err(|e| e.to_string())?;
+            Ok(Value::Null)
+        }
         "directory" => Ok(json!(folder(
             app,
             payload["title"].as_str(),

@@ -90,7 +90,15 @@ FunctionEnd
 !macroend
 
 !macro NSIS_HOOK_PREINSTALL
-  !insertmacro GAH_ELECTRON_DIR SHCTX $R8
+  StrCpy $R8 ""
+  ${If} $GahHandoff == 1
+    ; An automatic handoff must leave the old executable and its data usable on failure.
+    ${If} ${FileExists} "$INSTDIR\${GAH_ELECTRON_EXE}"
+      Abort "Cannot install the migration build over the Electron recovery installation"
+    ${EndIf}
+  ${Else}
+    !insertmacro GAH_ELECTRON_DIR SHCTX $R8
+  ${EndIf}
   ${If} $R8 != ""
     ; Tauri app data always lives in the installing user's local app data.
     SetShellVarContext current
