@@ -199,18 +199,12 @@ jobs:
         with:
           path: tauri
           pattern: tauri-*
-      - uses: actions/download-artifact@v4
-        with:
-          name: tauri-update-feed
-          path: tauri-feed
+      - name: Stage signed Tauri updater feed and payloads
+        run: cp tauri/tauri-update-feed/tauri-latest.json tauri/tauri-update-feed/GenericAgent-Harness-* out/
       - name: Publish Tauri installers and handoff checksums
         run: python3 desktop-tauri/scripts/migration_assets.py out/update.json tauri out
       - name: Keep the last Electron handoff client reachable by pre-migration updaters
         run: python3 desktop-tauri/scripts/electron-bridge.py out/update.json out
-      - name: Add signed Tauri updater feed and payloads
-        run: |
-          cp tauri-feed/tauri-latest.json out/tauri-latest.json
-          cp tauri-feed/ga-harness-tauri-* out/
       - uses: softprops/action-gh-release@v2
         with:
           files: out/*

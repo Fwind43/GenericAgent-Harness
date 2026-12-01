@@ -4,14 +4,14 @@
 
 ## 安装
 
-从相应版本的 [GitHub Release](https://github.com/Fwind43/GenericAgent-Harness/releases) 选择安装包。已有 Electron 用户请先看下方的迁移步骤。
+在 [GitHub Releases](https://github.com/Fwind43/GenericAgent-Harness/releases) 中，选择文件名与当前 Release 版本相符的安装包。下表中的 `<版本>` 省略标签开头的 `v`。同页的 `0.1.5` 版 Electron 安装包供旧客户端过渡使用。已有 Electron 用户请先看下方的迁移步骤。
 
 | 平台 | 安装包 | 打开方式 |
 | --- | --- | --- |
-| Windows x64 | `ga-harness-tauri-windows-x64-setup.exe` | 运行安装器，选择独立于 Electron 的目录。需要 WebView2。 |
-| macOS Apple Silicon | `ga-harness-tauri-macos-arm64.dmg` | 打开磁盘映像，将 `.app` 拖入 Applications。 |
-| macOS Intel | `ga-harness-tauri-macos-x64.dmg` | 同上。 |
-| Linux x64 | `ga-harness-tauri-linux-x64.AppImage` | 为 AppImage 添加执行权限后运行。 |
+| Windows x64 | `GenericAgent-Harness-<版本>-win-x64.exe` | 运行安装器，选择独立于 Electron 的目录。需要 WebView2。 |
+| macOS Apple Silicon | `GenericAgent-Harness-<版本>-mac-arm64.dmg` | 打开磁盘映像，将 `.app` 拖入 Applications。 |
+| macOS Intel | `GenericAgent-Harness-<版本>-mac-x64.dmg` | 同上。 |
+| Linux x64 | `GenericAgent-Harness-<版本>-linux-x86_64.AppImage` | 为 AppImage 添加执行权限后运行。 |
 
 全新安装可选择已有的 GenericAgent 目录，或使用随包附带的版本。Harness 数据位于当前用户的 Tauri 应用数据目录下的 `data` 中。Windows 默认应用数据目录为 `%LOCALAPPDATA%\io.github.fwind43.ga-harness.tauri-preview`。安装器、快捷方式或 macOS 应用文件名中仍可能出现历史名称 `GA Harness Tauri Preview`，以便已安装版本继续就地更新。
 

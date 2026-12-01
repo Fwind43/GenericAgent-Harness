@@ -108,5 +108,5 @@ jobs:
           name: tauri-update-feed
           path: |
             packages/tauri-latest.json
-            packages/ga-harness-tauri-*
+            packages/GenericAgent-Harness-*
           if-no-files-found: error

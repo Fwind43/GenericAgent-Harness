@@ -1,4 +1,5 @@
 """Publish the last migration-capable Electron shell for older desktop updaters."""
+import filecmp
 import hashlib
 import json
 import re
@@ -39,6 +40,9 @@ def main(manifest: Path, out: Path) -> None:
                     output.write(chunk)
             if digest.hexdigest() != expected:
                 sys.exit(f"Digest mismatch for v{BRIDGE}/{name}")
+            existing = out / dest
+            if existing.exists() and not filecmp.cmp(target, existing, shallow=False):
+                sys.exit(f"Conflicting release assets named {dest}")
             print(f"Verified v{BRIDGE}/{name} for {dest}")
         for asset in staging.iterdir():
             asset.replace(out / asset.name)

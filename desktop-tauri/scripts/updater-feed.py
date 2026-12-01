@@ -6,27 +6,23 @@ import shutil
 import sys
 from urllib.parse import quote
 
+from migration_assets import TARGETS
+
 BASE = 'https://github.com/Fwind43/GenericAgent-Harness/releases/download'
-TARGETS = {
-    'tauri-windows-x64': ('windows-x86_64', '.exe'),
-    'tauri-macos-arm64': ('darwin-aarch64', '.app.tar.gz'),
-    'tauri-macos-x64': ('darwin-x86_64', '.app.tar.gz'),
-    'tauri-linux-x64': ('linux-x86_64', '.AppImage'),
-}
 
 
 def main(tag: str, artifacts: Path) -> None:
     if not re.fullmatch(r'v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?', tag):
         raise ValueError('Expected a vX.Y.Z[-pre] release tag')
     platforms, names = {}, set()
-    for artifact, (target, suffix) in TARGETS.items():
+    for artifact, target in TARGETS.items():
+        suffix = target.updater_suffix or Path(target.installer_glob).suffix
         files = sorted((artifacts / artifact).rglob(f'*{suffix}.sig'))
         if len(files) != 1:
             raise ValueError(f'{artifact}: expected one signed {suffix}, got {len(files)}')
         sig, = files
         archive = sig.with_suffix('')
-        # GitHub normalizes some uploaded names. Publish stable release names instead.
-        release_name = f'ga-harness-tauri-{tag}-{target}{suffix}'
+        release_name = target.filename(tag[1:], suffix)
         if not archive.is_file():
             raise ValueError(f'Missing signed payload: {archive}')
         signature = sig.read_text(encoding='utf-8').strip()
@@ -34,7 +30,7 @@ def main(tag: str, artifacts: Path) -> None:
             raise ValueError(f'Invalid signature or duplicate: {archive}')
         names.add(release_name)
         shutil.copyfile(archive, artifacts / release_name)
-        platforms[target] = {'signature': signature, 'url': f'{BASE}/{quote(tag)}/{release_name}'}
+        platforms[target.updater_key] = {'signature': signature, 'url': f'{BASE}/{quote(tag)}/{release_name}'}
         print(f'Attach {archive} as {release_name}')
     (artifacts / 'tauri-latest.json').write_text(
         json.dumps({'version': tag, 'platforms': platforms}, indent=2) + '\n', encoding='utf-8',
