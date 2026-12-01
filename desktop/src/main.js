@@ -308,7 +308,8 @@ function openMirrorSettings() {
 // published, so Tauri imports on its first start. Windows: silent per-user NSIS install, then
 // launch the installed exe. Linux: copy the AppImage to ~/Applications and run it. macOS: copy
 // the .app out of the dmg next to this app (or ~/Applications) and open it. No user steps.
-const TAURI_PRODUCT = 'GA Harness Tauri Preview';
+const TAURI_PRODUCT = 'GenericAgent-Harness';
+const TAURI_BUNDLE_ID = 'io.github.fwind43.ga-harness.tauri-preview';
 function launchTauriInstaller(file) {
   const detached = { detached: true, stdio: 'ignore' };
   if (process.platform === 'win32') {
@@ -334,19 +335,51 @@ function launchTauriInstaller(file) {
   // macOS: prefer the folder holding this app (usually /Applications); fall back to ~/Applications.
   let destDir = path.dirname(electronInstallDir());
   try { fs.accessSync(destDir, fs.constants.W_OK); } catch { destDir = path.join(os.homedir(), 'Applications'); }
-  const target = path.join(destDir, `${TAURI_PRODUCT}.app`);
-  const script = [
-    'set -e',
-    'mnt=$(mktemp -d /tmp/gah-tauri.XXXXXX)',
-    'hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$1" >/dev/null',
-    'src=$(ls -d "$mnt"/*.app | head -n 1)',
-    'mkdir -p "$(dirname "$2")"; rm -rf "$2"; ditto "$src" "$2"',
-    'hdiutil detach "$mnt" -quiet || true',
-    'xattr -dr com.apple.quarantine "$2" 2>/dev/null || true',
-    'while kill -0 "$0" 2>/dev/null; do sleep 0.5; done',
-    'open "$2"',
-  ].join('\n');
-  spawn('/bin/sh', ['-c', script, String(process.pid), file, target], detached).unref();
+  const script = `
+    set -eu
+    bundle_id=$4
+    is_tauri() {
+      [ -d "$1" ] && [ ! -L "$1" ] &&
+        [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$1/Contents/Info.plist" 2>/dev/null)" = "$bundle_id" ]
+    }
+    occupied() { [ -e "$1" ] || [ -L "$1" ]; }
+
+    mkdir -p "$2"
+    stage=$(mktemp -d "$2/.gah-tauri.XXXXXX")
+    mnt="$stage/image"
+    mounted=0
+    cleanup() {
+      if [ "$mounted" = 1 ]; then hdiutil detach "$mnt" -quiet || return; fi
+      # Keep the previous installation available for recovery if restoring it failed.
+      if [ ! -e "$stage/previous.app" ]; then rm -rf "$stage"; fi
+    }
+    trap cleanup EXIT
+    mkdir "$mnt"
+    hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$1" >/dev/null
+    mounted=1
+    for src in "$mnt"/*.app; do
+      if is_tauri "$src"; then break; fi
+    done
+    is_tauri "$src" || exit 1
+    ditto "$src" "$stage/incoming.app"
+    hdiutil detach "$mnt" -quiet
+    mounted=0
+
+    target="$2/$3.app"
+    if occupied "$target" && ! is_tauri "$target"; then target="$2/$3 (Tauri).app"; fi
+    if occupied "$target"; then
+      is_tauri "$target" || exit 1
+      mv "$target" "$stage/previous.app"
+    fi
+    if ! mv "$stage/incoming.app" "$target"; then
+      if ! occupied "$target" && [ -d "$stage/previous.app" ]; then mv "$stage/previous.app" "$target"; fi
+      exit 1
+    fi
+    rm -rf "$stage/previous.app"
+    while kill -0 "$0" 2>/dev/null; do sleep 0.5; done
+    open "$target"
+  `;
+  spawn('/bin/sh', ['-c', script, String(process.pid), file, destDir, TAURI_PRODUCT, TAURI_BUNDLE_ID], detached).unref();
 }
 
 async function backendIdle() {

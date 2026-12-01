@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "GA Harness Tauri Preview",
+  "productName": "GenericAgent-Harness",
   "version": "0.1.0",
   "identifier": "io.github.fwind43.ga-harness.tauri-preview",
   "build": {

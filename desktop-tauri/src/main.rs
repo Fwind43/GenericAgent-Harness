@@ -389,10 +389,13 @@ fn main() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_autostart::init(
-            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            Some(vec!["--autostart"]),
-        ))
+        // Keep the existing login-item identity; Electron already uses the public product name.
+        .plugin(
+            tauri_plugin_autostart::Builder::new()
+                .app_name("GA Harness Tauri Preview")
+                .arg("--autostart")
+                .build(),
+        )
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build());
     // Unsigned builds carry no `plugins.updater` config; registering the plugin there panics at startup.

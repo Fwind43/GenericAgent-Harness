@@ -75,9 +75,12 @@ ${StrLoc}
 !define WEBVIEW2INSTALLERPATH "{{webview2_installer_path}}"
 !define MINIMUMWEBVIEW2VERSION "{{minimum_webview2_version}}"
 !define WINDOWSUNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall"
-!define UNINSTKEY "${WINDOWSUNINSTKEY}\${PRODUCTNAME}"
+; These keys identify existing Tauri installations independently of the public name.
+!define LEGACY_TAURI_NAME "GA Harness Tauri Preview"
+!define COEXIST_NAME "${PRODUCTNAME} (Tauri)"
+!define UNINSTKEY "${WINDOWSUNINSTKEY}\${LEGACY_TAURI_NAME}"
 !define MANUKEY "Software\${MANUFACTURER}"
-!define MANUPRODUCTKEY "${MANUKEY}\${PRODUCTNAME}"
+!define MANUPRODUCTKEY "${MANUKEY}\${LEGACY_TAURI_NAME}"
 !define UNINSTALLERSIGNCOMMAND "{{uninstaller_sign_cmd}}"
 !define ESTIMATEDSIZE "{{estimated_size}}"
 !define STARTMENUFOLDER "{{start_menu_folder}}"
@@ -127,8 +130,99 @@ Var VersionCompareResult
 !include "process.nsh"
 !include "shell.nsh"
 
-; Functions built on top of the macros above
-!include "shortcuts.nsh"
+; The public name is shared with Electron. Only edit links to this Tauri installation.
+Var ShortcutDir
+Var ShortcutPath
+Var ShortcutTargetMatches
+Var AllowNewShortcut
+
+!macro CheckTauriShortcut link
+  !insertmacro IsShortcutTarget "${link}" "$INSTDIR\${MAINBINARYNAME}.exe"
+  Pop $ShortcutTargetMatches
+  ${If} $ShortcutTargetMatches != 1
+  ${AndIf} $OldMainBinaryName != ""
+  ${AndIf} $OldMainBinaryName != "${MAINBINARYNAME}.exe"
+    !insertmacro IsShortcutTarget "${link}" "$INSTDIR\$OldMainBinaryName"
+    Pop $ShortcutTargetMatches
+  ${EndIf}
+!macroend
+
+!macro RemoveTauriShortcut link
+  !insertmacro CheckTauriShortcut "${link}"
+  ${If} $ShortcutTargetMatches = 1
+    !insertmacro UnpinShortcut "${link}"
+    Delete "${link}"
+  ${EndIf}
+!macroend
+
+Function EnsureBrandedShortcut
+  StrCpy $ShortcutPath "$ShortcutDir\${PRODUCTNAME}.lnk"
+  !insertmacro CheckTauriShortcut "$ShortcutPath"
+  ${If} $ShortcutTargetMatches != 1
+    ; Respect an occupied name, and reuse a previously chosen alternate on updates.
+    !insertmacro CheckTauriShortcut "$ShortcutDir\${COEXIST_NAME}.lnk"
+    ${If} $ShortcutTargetMatches = 1
+    ${OrIf} ${FileExists} "$ShortcutPath"
+      StrCpy $ShortcutPath "$ShortcutDir\${COEXIST_NAME}.lnk"
+      ${If} $ShortcutTargetMatches != 1
+      ${AndIf} ${FileExists} "$ShortcutPath"
+        Return ; neither name is ours
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+
+  ${If} $ShortcutTargetMatches = 1
+    !insertmacro SetShortcutTarget "$ShortcutPath" "$INSTDIR\${MAINBINARYNAME}.exe"
+    !insertmacro RemoveTauriShortcut "$ShortcutDir\${LEGACY_TAURI_NAME}.lnk"
+    Return
+  ${EndIf}
+
+  ; Rename rather than recreate: keep arguments, working directory and AppUserModelID.
+  !insertmacro CheckTauriShortcut "$ShortcutDir\${LEGACY_TAURI_NAME}.lnk"
+  ${If} $ShortcutTargetMatches = 1
+    ClearErrors
+    Rename "$ShortcutDir\${LEGACY_TAURI_NAME}.lnk" "$ShortcutPath"
+    ${IfNot} ${Errors}
+      !insertmacro SetShortcutTarget "$ShortcutPath" "$INSTDIR\${MAINBINARYNAME}.exe"
+    ${EndIf}
+    Return
+  ${EndIf}
+
+  ${If} $AllowNewShortcut = 0
+    Return
+  ${EndIf}
+  ${If} $WixUninstallKey == ""
+    ${If} $UpdateMode = 1
+    ${OrIf} $NoShortcutMode = 1
+      Return
+    ${EndIf}
+  ${EndIf}
+  CreateDirectory "$ShortcutDir"
+  CreateShortcut "$ShortcutPath" "$INSTDIR\${MAINBINARYNAME}.exe"
+  !insertmacro SetLnkAppUserModelId "$ShortcutPath"
+FunctionEnd
+
+Function un.RemoveTauriShortcuts
+  !insertmacro RemoveTauriShortcut "$ShortcutDir\${PRODUCTNAME}.lnk"
+  !insertmacro RemoveTauriShortcut "$ShortcutDir\${COEXIST_NAME}.lnk"
+  !insertmacro RemoveTauriShortcut "$ShortcutDir\${LEGACY_TAURI_NAME}.lnk"
+FunctionEnd
+
+Function CreateOrUpdateStartMenuShortcut
+  !if "${STARTMENUFOLDER}" != ""
+    StrCpy $ShortcutDir "$SMPROGRAMS\$AppStartMenuFolder"
+  !else
+    StrCpy $ShortcutDir "$SMPROGRAMS"
+  !endif
+  StrCpy $AllowNewShortcut 1
+  Call EnsureBrandedShortcut
+FunctionEnd
+
+Function CreateOrUpdateDesktopShortcut
+  StrCpy $ShortcutDir "$DESKTOP"
+  StrCpy $AllowNewShortcut 1
+  Call EnsureBrandedShortcut
+FunctionEnd
 
 Name "${PRODUCTNAME}"
 BrandingText "${COPYRIGHT}"
@@ -163,7 +257,7 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 
 !if "${INSTALLMODE}" == "both"
   !define MULTIUSER_MUI
-  !define MULTIUSER_INSTALLMODE_INSTDIR "${PRODUCTNAME}"
+  !define MULTIUSER_INSTALLMODE_INSTDIR "${COEXIST_NAME}"
   !define MULTIUSER_INSTALLMODE_COMMANDLINE
   !if "${ARCH}" == "x64"
     !define MULTIUSER_USE_PROGRAMFILES64
@@ -338,17 +432,17 @@ Function .onInit
     !if "${INSTALLMODE}" == "perMachine"
       ${If} ${RunningX64}
         !if "${ARCH}" == "x64"
-          StrCpy $INSTDIR "$PROGRAMFILES64\${PRODUCTNAME}"
+          StrCpy $INSTDIR "$PROGRAMFILES64\${COEXIST_NAME}"
         !else if "${ARCH}" == "arm64"
-          StrCpy $INSTDIR "$PROGRAMFILES64\${PRODUCTNAME}"
+          StrCpy $INSTDIR "$PROGRAMFILES64\${COEXIST_NAME}"
         !else
-          StrCpy $INSTDIR "$PROGRAMFILES32\${PRODUCTNAME}"
+          StrCpy $INSTDIR "$PROGRAMFILES32\${COEXIST_NAME}"
         !endif
       ${Else}
-        StrCpy $INSTDIR "$PROGRAMFILES\${PRODUCTNAME}"
+        StrCpy $INSTDIR "$PROGRAMFILES\${COEXIST_NAME}"
       ${EndIf}
     !else if "${INSTALLMODE}" == "currentUser"
-      StrCpy $INSTDIR "$LOCALAPPDATA\${PRODUCTNAME}"
+      StrCpy $INSTDIR "$LOCALAPPDATA\${COEXIST_NAME}"
     !endif
 
     Call RestorePreviousInstallLocation
@@ -485,11 +579,15 @@ Section Install
     Call CreateOrUpdateStartMenuShortcut
   !insertmacro MUI_STARTMENU_WRITE_END
 
-  ; Create desktop shortcut for silent and passive installers
-  ; because finish page will be skipped
+  ; The interactive finish page offers to create a desktop link. Migrate any existing
+  ; Tauri link here as well, even if the user leaves that checkbox unchecked.
   ${If} $PassiveMode = 1
   ${OrIf} ${Silent}
     Call CreateOrUpdateDesktopShortcut
+  ${Else}
+    StrCpy $ShortcutDir "$DESKTOP"
+    StrCpy $AllowNewShortcut 0
+    Call EnsureBrandedShortcut
   ${EndIf}
 
   !ifmacrodef NSIS_HOOK_POSTINSTALL
@@ -602,29 +700,18 @@ Section Uninstall
   ${If} $UpdateMode <> 1
     !insertmacro DeleteAppUserModelId
 
-    ; Remove start menu shortcut
-    !insertmacro MUI_STARTMENU_GETFOLDER Application $AppStartMenuFolder
-    !insertmacro IsShortcutTarget "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
-    Pop $ShortcutTargetMatches
-    ${If} $ShortcutTargetMatches = 1
-      !insertmacro UnpinShortcut "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
-      Delete "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
-      RMDir "$SMPROGRAMS\$AppStartMenuFolder"
-    ${EndIf}
-    !insertmacro IsShortcutTarget "$SMPROGRAMS\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
-    Pop $ShortcutTargetMatches
-    ${If} $ShortcutTargetMatches = 1
-      !insertmacro UnpinShortcut "$SMPROGRAMS\${PRODUCTNAME}.lnk"
-      Delete "$SMPROGRAMS\${PRODUCTNAME}.lnk"
-    ${EndIf}
-
-    ; Remove desktop shortcuts
-    !insertmacro IsShortcutTarget "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
-    Pop $ShortcutTargetMatches
-    ${If} $ShortcutTargetMatches = 1
-      !insertmacro UnpinShortcut "$DESKTOP\${PRODUCTNAME}.lnk"
-      Delete "$DESKTOP\${PRODUCTNAME}.lnk"
-    ${EndIf}
+    !if "${STARTMENUFOLDER}" != ""
+      !insertmacro MUI_STARTMENU_GETFOLDER Application $AppStartMenuFolder
+      ${If} $AppStartMenuFolder != ""
+        StrCpy $ShortcutDir "$SMPROGRAMS\$AppStartMenuFolder"
+        Call un.RemoveTauriShortcuts
+        RMDir "$ShortcutDir"
+      ${EndIf}
+    !endif
+    StrCpy $ShortcutDir "$SMPROGRAMS"
+    Call un.RemoveTauriShortcuts
+    StrCpy $ShortcutDir "$DESKTOP"
+    Call un.RemoveTauriShortcuts
   ${EndIf}
 
   ; Remove registry information for add/remove programs
@@ -636,12 +723,9 @@ Section Uninstall
     DeleteRegKey HKCU "${UNINSTKEY}"
   !endif
 
-  ; Removes the Autostart entry for ${PRODUCTNAME} from the HKCU Run key if it exists.
-  ; This ensures the program does not launch automatically after uninstallation if it exists.
-  ; If it doesn't exist, it does nothing.
-  ; We do this when not updating (to preserve the registry value on updates)
+  ; Match the Tauri autostart plugin's stable login-item name.
   ${If} $UpdateMode <> 1
-    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}"
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${LEGACY_TAURI_NAME}"
   ${EndIf}
 
   ; Delete app data if the checkbox is selected
@@ -679,7 +763,7 @@ Function SetMultiUserInstallLocation
   ; architecture when a native x64 installer contains a 32-bit application.
   !if "${ARCH}" == "x86"
     ${If} $MultiUser.InstallMode == "AllUsers"
-      StrCpy $INSTDIR "$PROGRAMFILES32\${PRODUCTNAME}"
+      StrCpy $INSTDIR "$PROGRAMFILES32\${COEXIST_NAME}"
     ${EndIf}
   !endif
 
