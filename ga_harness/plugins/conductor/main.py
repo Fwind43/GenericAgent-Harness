@@ -1432,9 +1432,10 @@ def apply(ctx, config):
         awaiting = set(counts["awaiting_review"])
         if not active.get(parent):
             # Not in active mode: only remind once about results left unreviewed.
-            if not awaiting or awaiting <= state.get("nudged", set()):
+            # Stored as a list: this state is persisted as JSON (a set breaks every save).
+            if not awaiting or awaiting <= set(state.get("nudged") or ()):
                 return None
-            state["nudged"] = awaiting
+            state["nudged"] = sorted(awaiting)
             return CONTINUE_DELAY
         if ops:
             state["idle"] = 0
