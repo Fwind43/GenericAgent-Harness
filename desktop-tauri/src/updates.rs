@@ -35,7 +35,10 @@ pub struct Updates {
     native: Mutex<Option<tauri_plugin_updater::Update>>,
     cancel: AtomicBool,
     running: Mutex<Option<Version>>,
+    log: Mutex<Vec<Value>>,
 }
+
+const LOG_MAX: usize = 200;
 
 fn version(s: &str) -> Option<Version> {
     Version::parse(s.trim().trim_start_matches('v')).ok()
@@ -95,7 +98,20 @@ fn snapshot(app: &AppHandle) -> Value {
             state[k] = v.clone();
         }
     }
+    state["log"] = Value::Array(u.log.lock().unwrap().clone());
     state
+}
+
+/// Append one line to the activity log shown under Settings > Updates and push the new state.
+fn note(app: &AppHandle, level: &str, msg: impl Into<String>) {
+    {
+        let u = app.state::<Updates>();
+        let mut log = u.log.lock().unwrap();
+        log.push(json!({"t":now(),"level":level,"msg":msg.into()}));
+        let extra = log.len().saturating_sub(LOG_MAX);
+        log.drain(..extra);
+    }
+    set(app, json!({}));
 }
 
 fn set(app: &AppHandle, patch: Value) {
@@ -180,9 +196,9 @@ fn native_feed(client: &reqwest::blocking::Client, shell: &Version) -> tauri::Ur
                 .iter()
                 .filter(|r| r["draft"] != true)
                 .filter(|r| {
-                    r["assets"].as_array().is_some_and(|a| {
-                        a.iter().any(|x| x["name"] == "tauri-latest.json")
-                    })
+                    r["assets"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|x| x["name"] == "tauri-latest.json"))
                 })
                 .filter_map(|r| {
                     let tag = r["tag_name"].as_str()?;
@@ -216,6 +232,15 @@ fn check(app: &AppHandle) -> Result<(), String> {
     *u.offer.lock().unwrap() = None;
     *u.native.lock().unwrap() = None;
     let mirror = p.settings.lock().unwrap().mirror.clone();
+    note(
+        app,
+        "info",
+        if mirror.is_empty() {
+            "Checking update.json on GitHub".to_string()
+        } else {
+            format!("Checking update.json via mirror {mirror}")
+        },
+    );
     let client = client()?;
     let info: Value =
         serde_json::from_reader(fetch(&client, &mirror, "update.json")?.take(64 * 1024))
@@ -253,10 +278,7 @@ fn check(app: &AppHandle) -> Result<(), String> {
         match tauri::async_runtime::block_on(updater.check()) {
             Ok(update) => update,
             Err(e) => {
-                set(
-                    app,
-                    json!({"log":[{"t":now(),"level":"warn","msg":format!("Native update feed: {e}")}]}),
-                );
+                note(app, "warn", format!("Native update feed: {e}"));
                 None
             }
         }
@@ -283,9 +305,41 @@ fn check(app: &AppHandle) -> Result<(), String> {
     if available {
         *u.offer.lock().unwrap() = Some(info);
     }
+    let summary = if let Some((ready, _)) = &pending {
+        format!("Code {ready} is already installed; restart to apply")
+    } else if available {
+        format!(
+            "Code {v} is available (running code {current}, shell {})",
+            shell(app)
+        )
+    } else if required {
+        format!(
+            "Release {v} requires desktop shell {minimum}; current shell is {}",
+            shell(app)
+        )
+    } else {
+        format!("Code is up to date: latest release is {v}, running code {current}")
+    };
+    note(app, "info", summary);
+    if let Some(h) = &hint {
+        let how = if h["kind"] == "shell" {
+            "can be updated in place"
+        } else {
+            "needs the desktop installer"
+        };
+        note(
+            app,
+            "info",
+            format!(
+                "Desktop shell {} {how} (current {})",
+                h["version"].as_str().unwrap_or("?"),
+                shell(app)
+            ),
+        );
+    }
     set(
         app,
-        json!({"checkedAt":now(),"shellUpdate":hint,"phase":if pending.is_some() {"ready"} else if available || hint.is_some() {"available"} else {"upToDate"},
+        json!({"checkedAt":now(),"shellUpdate":hint,"phase":if pending.is_some() {"ready"} else if available || hint.is_some() {"available"} else {"latest"},
         "kind":if pending.is_some() || available {Some("app")} else {None},"version":pending.map(|(v,_)|v.to_string()).or_else(||available.then(||v.to_string()))}),
     );
     Ok(())
@@ -366,6 +420,11 @@ fn install(app: &AppHandle) -> Result<(), String> {
         app,
         json!({"phase":"downloading","kind":"app","version":v.to_string(),"received":0,"total":size,"cancellable":true}),
     );
+    note(
+        app,
+        "info",
+        format!("Downloading code {v} ({:.1} MB)", size as f64 / 1048576.0),
+    );
     let client = client()?;
     // The mirror is a transport only: trust metadata from GitHub, not the mirror.
     let official: Value =
@@ -386,6 +445,7 @@ fn install(app: &AppHandle) -> Result<(), String> {
     let mut buf = [0; 64 * 1024];
     loop {
         if u.cancel.load(Ordering::Acquire) {
+            note(app, "warn", "Download cancelled");
             return Ok(());
         }
         let n = res.read(&mut buf).map_err(|e| e.to_string())?;
@@ -437,6 +497,11 @@ fn install(app: &AppHandle) -> Result<(), String> {
         .persist(root.join("next"))
         .map_err(|e| e.to_string())?;
     *u.offer.lock().unwrap() = None;
+    note(
+        app,
+        "info",
+        format!("Code {v} verified and installed; restart to apply"),
+    );
     set(app, json!({"phase":"ready"}));
     Ok(())
 }
@@ -446,6 +511,11 @@ fn install_shell(app: &AppHandle) -> Result<(), String> {
     let u = app.state::<Updates>();
     let update = u.native.lock().unwrap().clone();
     let Some(update) = update else {
+        note(
+            app,
+            "info",
+            "Opening the release page to download the desktop installer",
+        );
         return app
             .opener()
             .open_url(RELEASE, None::<&str>)
@@ -467,6 +537,14 @@ fn install_shell(app: &AppHandle) -> Result<(), String> {
     if bridge::running(app)? {
         return Err("Wait for running tasks to finish before installing the shell".into());
     }
+    note(
+        app,
+        "info",
+        format!(
+            "Desktop shell {} downloaded and verified; installing",
+            update.version
+        ),
+    );
     set(app, json!({"phase":"installing"}));
     crate::install_shell(app, update, bytes)
 }
@@ -515,9 +593,9 @@ pub fn dispatch(app: &AppHandle, action: &str, payload: Value) -> Result<Value, 
     };
     let mut patch = json!({"busy":false,"cancellable":false});
     if let Err(e) = &result {
+        note(app, "error", e.clone());
         patch["phase"] = json!("error");
         patch["error"] = json!(e);
-        patch["log"] = json!([{"t":now(),"level":"error","msg":e}]);
     } else if u.cancel.load(Ordering::Acquire) {
         patch["phase"] = json!("available");
     }
