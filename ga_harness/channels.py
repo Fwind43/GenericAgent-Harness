@@ -35,6 +35,11 @@ BUSY = "上一个任务还在运行。发送 /stop 可以取消。"
 SESSIONS_PAGE = 10  # rows per /sessions page; numbering is global so /use <n> works from any page
 # Durable per-turn events forwarded to adapters that implement ``progress``;
 # high-frequency stream fragments (assistant.delta) are never forwarded.
+def _norm_say(text):
+    """Whitespace-insensitive key for matching a final reply to conductor_say text."""
+    return " ".join(str(text or "").split())
+
+
 PROGRESS_EVENTS = frozenset({"turn.start", "assistant.text", "tool.call", "tool.result", "turn.end"})
 # Runs not started from a chat whose replies still belong to the chats bound to their
 # session: the conductor wakes its session when delegated tasks finish, and autopilot
@@ -169,6 +174,7 @@ class Hub:
         self.conductor = conductor  # conductor mode switch, or a zero-arg callable returning it
         self.adapters = {}
         self.run_channels = {}  # run_id -> channel name or None (progress routing cache)
+        self.run_says = {}  # run_id -> normalized conductor_say texts already delivered
         self.lock = threading.RLock()
         self.outbox = queue.Queue()
         self.closed = False
@@ -746,13 +752,21 @@ class Hub:
         data = envelope.get("data") if isinstance(envelope.get("data"), dict) else {}
         # ``conductor_say`` is the conductor talking to the user mid-run: deliver it
         # as an ordinary chat message on every adapter, not only as progress.
-        say = ""
-        if name == "tool.call" and data.get("name") == "conductor_say":
+        # Its tool.call/tool.result are not forwarded as progress, so the same words
+        # do not also show up in a progress card.
+        if name in ("tool.call", "tool.result") and data.get("name") == "conductor_say":
             args = data.get("args") if isinstance(data.get("args"), dict) else {}
-            say = str(args.get("text") or "").strip()
-        for target, chat in self._targets(channel, envelope.get("session_id")):
-            if say:
+            say = str(args.get("text") or "").strip() if name == "tool.call" else ""
+            if not say:
+                return
+            with self.lock:
+                self.run_says.setdefault(run_id, set()).add(_norm_say(say))
+                while len(self.run_says) > 256:
+                    self.run_says.pop(next(iter(self.run_says)))
+            for target, chat in self._targets(channel, envelope.get("session_id")):
                 self.reply(target, chat, say)
+            return
+        for target, chat in self._targets(channel, envelope.get("session_id")):
             adapter = self.adapters.get(target)
             if adapter is not None and callable(getattr(adapter, "progress", None)):
                 self.outbox.put((target, str(chat), "progress", (run_id, name, data)))
@@ -765,9 +779,16 @@ class Hub:
             return
         with self.lock:
             self.run_channels.pop(run.get("id"), None)
+            says = self.run_says.pop(run.get("id"), None) or set()
         text, paths = extract_files(final_text(envelope.get("message")))
         status = run.get("status")
-        if not text and not paths:
+        # The closing reply often repeats the conductor's last conductor_say; that
+        # was already delivered, so rich adapters only get the status and plain
+        # adapters get nothing.
+        said = bool(text) and _norm_say(text) in says
+        if said:
+            text = ""
+        if not text and not paths and not said:
             text = "（已取消）" if status == "aborted" else "（无回复）"
         for target, chat in self._targets(channel, envelope.get("session_id")):
             adapter = self.adapters.get(target)

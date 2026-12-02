@@ -266,10 +266,13 @@ function sayText(tool: ToolCall): string {
 }
 function TalkBody({ m, turns, running, awaiting }: { m: Message; turns: Turn[]; running: boolean; awaiting: boolean }) {
   const items: { at: number; order: number; key: string; node: ReactNode }[] = [];
+  const norm = (t: string) => t.split(/\s+/).filter(Boolean).join(' ');
+  const said = new Set<string>();
   turns.forEach((turn, index) => {
     const at = turn.turn ?? index + 1;
     turn.tools.forEach((tool, i) => {
       const text = tool.name === SAY_TOOL ? sayText(tool).trim() : '';
+      if (text) said.add(norm(text));
       if (text) items.push({ at, order: 1, key: `say-${at}-${i}`, node: <Markdown text={text} className="body talk-say" /> });
     });
   });
@@ -280,7 +283,8 @@ function TalkBody({ m, turns, running, awaiting }: { m: Message; turns: Turn[]; 
       ? <div className="talk-user"><div className="body">{note.text}</div></div> : <Note note={note} /> });
   });
   const fin = turns.at(-1);
-  if (fin && !running && fin.reply?.trim()) {
+  // The closing reply often repeats the last conductor_say; skip it then.
+  if (fin && !running && fin.reply?.trim() && !said.has(norm(fin.reply))) {
     items.push({ at: fin.turn ?? turns.length, order: 2, key: 'final', node: <Markdown text={fin.reply} className="body talk-say" /> });
   }
   // A pending ask_user question needs its answer form in view, not in the log.
