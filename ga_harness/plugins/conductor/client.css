@@ -60,3 +60,10 @@
 .gah-cd-actions button.primary:hover:not(:disabled){filter:brightness(1.08)}
 @media (max-width:560px){.gah-cd-head{flex-wrap:wrap;row-gap:2px}.gah-cd-title{flex:1 1 calc(100% - 15px)}.gah-cd-dot+.gah-cd-title+.gah-cd-tag{margin-left:15px}.gah-cd-tag{white-space:nowrap}.gah-cd-body{padding-left:10px}}
 @media (max-width:760px){.gah-cd-group{flex-wrap:wrap;gap:6px}.gah-cd-chip{height:30px}.gah-cd{position:fixed;top:calc(env(safe-area-inset-top) + 56px);left:max(8px,env(safe-area-inset-left));right:max(8px,env(safe-area-inset-right));width:auto;max-height:calc(100dvh - env(safe-area-inset-top) - 72px)}.gah-cd-list{max-height:min(56dvh,480px)}}
+
+/* Conductor execution history in the session view tabs. */
+.gah-proc-view{overflow:auto}
+.gah-proc{box-sizing:border-box;width:100%;max-width:920px;margin:0 auto;padding:12px 16px 24px;font-size:13px}
+.gah-proc-run+.gah-proc-run{margin-top:14px}
+.gah-proc-head{position:sticky;top:0;z-index:1;padding:6px 0;background:var(--bg,inherit);border-bottom:1px solid var(--border);color:var(--muted,inherit);font-size:12px;margin-bottom:6px}
+.gah-proc-empty{padding:24px;text-align:center;color:var(--muted,inherit)}

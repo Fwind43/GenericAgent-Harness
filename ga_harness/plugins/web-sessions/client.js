@@ -66,42 +66,7 @@ var GAHPlugin_web_sessions = (function(exports, jsxRuntime, react, sdk) {
     return out;
   }
   const pinFirst = (items) => [...items].sort((a, b) => (b.pinned || 0) - (a.pinned || 0));
-  function ProcessPage({ messages }) {
-    var _a, _b;
-    const runs = messages.map((message, index) => ({ message, index })).filter(({ message }) => {
-      var _a2;
-      return message.role === "assistant" && (((_a2 = message.turns) == null ? void 0 : _a2.length) || message.partial);
-    });
-    const partial = runs.filter(({ message }) => message.partial).map(({ index }) => index);
-    const first = partial.length ? Math.min(...partial) : -1, last = partial.length ? Math.max(...partial) : -1;
-    react.useEffect(() => {
-      if (first >= 0) sdk.host.loadMessages(first, last + 1);
-    }, [first, last]);
-    const end = react.useRef(null);
-    const tail = (_a = runs.at(-1)) == null ? void 0 : _a.message, steps = ((_b = tail == null ? void 0 : tail.turns) == null ? void 0 : _b.length) ?? 0;
-    react.useEffect(() => {
-      var _a2;
-      (_a2 = end.current) == null ? void 0 : _a2.scrollIntoView({ block: "end" });
-    }, [runs.length, steps, tail == null ? void 0 : tail.status]);
-    if (!runs.length) return /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-proc-empty", children: sdk.T("暂无执行过程", "No execution steps yet") });
-    return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-proc", children: [
-      runs.map(({ message, index }, i) => {
-        var _a2;
-        return /* @__PURE__ */ jsxRuntime.jsxs("section", { className: "gah-proc-run", children: [
-          /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-proc-head", children: [
-            message.status === "running" ? sdk.T("后台工作中", "Working") : `${sdk.T("第 ", "Run ")}${i + 1}${sdk.T(" 轮", "")}`,
-            " \\u00b7 ",
-            ((_a2 = message.turns) == null ? void 0 : _a2.length) ?? 0,
-            sdk.T(" 步", " steps")
-          ] }),
-          /* @__PURE__ */ jsxRuntime.jsx(sdk.ProcessLog, { message })
-        ] }, index);
-      }),
-      /* @__PURE__ */ jsxRuntime.jsx("div", { ref: end })
-    ] });
-  }
   function Sessions({ api }) {
-    var _a;
     const { state } = sdk.useHost(), { busy, run } = sdk.useOperation(api, !!state.parallel_runs);
     const drafts = sdk.useDraftSessions();
     const [toggled, setToggled] = react.useState(loadToggles), [expanded, setExpanded] = react.useState({});
@@ -113,8 +78,8 @@ var GAHPlugin_web_sessions = (function(exports, jsxRuntime, react, sdk) {
     react.useEffect(() => {
       if (!menu) return;
       const close = (event) => {
-        var _a2;
-        if (!((_a2 = menuRef.current) == null ? void 0 : _a2.contains(event.target))) setMenu("");
+        var _a;
+        if (!((_a = menuRef.current) == null ? void 0 : _a.contains(event.target))) setMenu("");
       };
       const esc = (event) => {
         if (event.key === "Escape") setMenu("");
@@ -183,16 +148,16 @@ var GAHPlugin_web_sessions = (function(exports, jsxRuntime, react, sdk) {
       return { ...old, projectOrder: ids };
     });
     const dropProject = (id, target2, after) => updateLayout((old) => {
-      var _a2, _b;
-      if (id === target2 || !!((_a2 = projects.find((p) => p.id === id)) == null ? void 0 : _a2.pinned) !== !!((_b = projects.find((p) => p.id === target2)) == null ? void 0 : _b.pinned)) return old;
+      var _a, _b;
+      if (id === target2 || !!((_a = projects.find((p) => p.id === id)) == null ? void 0 : _a.pinned) !== !!((_b = projects.find((p) => p.id === target2)) == null ? void 0 : _b.pinned)) return old;
       const ids = projects.map((p) => p.id).filter((x) => x !== id), at = ids.indexOf(target2);
       if (at < 0) return old;
       ids.splice(at + (after ? 1 : 0), 0, id);
       return { ...old, projectOrder: ids };
     });
     const dragSlot = (x, y) => {
-      var _a2, _b, _c;
-      const el = (_a2 = document.elementFromPoint(x, y)) == null ? void 0 : _a2.closest(".gah-group.project"), key = el == null ? void 0 : el.dataset.key;
+      var _a, _b, _c;
+      const el = (_a = document.elementFromPoint(x, y)) == null ? void 0 : _a.closest(".gah-group.project"), key = el == null ? void 0 : el.dataset.key;
       if (!el || !(key == null ? void 0 : key.startsWith("p:"))) return null;
       if (drag && !!((_b = projects.find((p) => p.id === drag.id)) == null ? void 0 : _b.pinned) !== !!((_c = projects.find((p) => p.id === key.slice(2))) == null ? void 0 : _c.pinned)) return null;
       const box = el.getBoundingClientRect();
@@ -214,13 +179,13 @@ var GAHPlugin_web_sessions = (function(exports, jsxRuntime, react, sdk) {
     const [target, setTarget] = react.useState(""), wanted = react.useRef("");
     const endSwitch = react.useRef(void 0);
     react.useEffect(() => () => {
-      var _a2;
+      var _a;
       wanted.current = "";
-      (_a2 = endSwitch.current) == null ? void 0 : _a2.call(endSwitch);
+      (_a = endSwitch.current) == null ? void 0 : _a.call(endSwitch);
       endSwitch.current = void 0;
     }, []);
     const openChat = async (session, recent) => {
-      var _a2, _b;
+      var _a, _b;
       if (api.signal.aborted) return;
       const key = recent && session.project_id ? `p:${session.project_id}` : "";
       quiet.current = key && key !== current ? key : "";
@@ -229,7 +194,7 @@ var GAHPlugin_web_sessions = (function(exports, jsxRuntime, react, sdk) {
       wanted.current = session.id;
       setTarget(session.id);
       const finish = api.beginSessionSwitch(session);
-      (_a2 = endSwitch.current) == null ? void 0 : _a2.call(endSwitch);
+      (_a = endSwitch.current) == null ? void 0 : _a.call(endSwitch);
       endSwitch.current = finish;
       sdk.pages.home();
       if (inFlight) return;
@@ -273,11 +238,6 @@ var GAHPlugin_web_sessions = (function(exports, jsxRuntime, react, sdk) {
     const q = query.trim().toLowerCase();
     const conductorState = state.conductor;
     const conductorOn = new Set((conductorState == null ? void 0 : conductorState.enabled) ?? []);
-    const procOpen = ((_a = sdk.pages.current(sdk.usePages())) == null ? void 0 : _a.id) === api.name;
-    const hasProcess = (state.messages ?? []).some((m) => {
-      var _a2;
-      return m.role === "assistant" && (((_a2 = m.turns) == null ? void 0 : _a2.length) || m.partial);
-    });
     const known = new Set(projects.map((p) => p.id)), byProject = /* @__PURE__ */ new Map(), recentAll = [];
     const projectName = new Map(projects.map((p) => [p.id, p.name]));
     for (const s of state.sessions ?? []) {
@@ -316,7 +276,7 @@ var GAHPlugin_web_sessions = (function(exports, jsxRuntime, react, sdk) {
       }
     };
     const row = (session, depth, home, recent = false, kids = 0) => {
-      var _a2;
+      var _a;
       const kidsShown = kids > 0 && kidsOpen(session.id);
       const menuKey = `s:${session.id}:${recent ? "r" : "p"}:${home ?? ""}`, menuOpen = menu === menuKey;
       const pick = (fn) => () => {
@@ -328,104 +288,97 @@ var GAHPlugin_web_sessions = (function(exports, jsxRuntime, react, sdk) {
       const subLabel = sub && (sub.status === "cancelling" ? sdk.T(`子任务正在停止 (${sub.n})`, `Sub-chats stopping (${sub.n})`) : sdk.T(`子任务运行中 (${sub.n})`, `Sub-chats running (${sub.n})`));
       const unread = !status && !!session.unread && !session.parent_id && session.id !== state.session_id;
       const draft = session.id !== state.session_id && drafts.has(session.id);
-      const proc = session.id === state.session_id && !target && hasProcess;
-      return /* @__PURE__ */ jsxRuntime.jsxs(react.Fragment, { children: [
-        /* @__PURE__ */ jsxRuntime.jsxs("div", { className: `gah-sess-row${session.id === (target || state.session_id) ? " current" : ""}${status ? " running" : ""}${sub ? " sub-running" : ""}${unread ? " unread" : ""}${depth ? " child" : ""}${kids ? " parent" : ""}${menuOpen ? " menu-open" : ""}`, style: depth ? { "--gah-depth": depth } : void 0, role: "listitem", children: [
-          /* @__PURE__ */ jsxRuntime.jsxs("button", { type: "button", className: "gah-sess-open", disabled: busy && !target, "aria-busy": session.id === target || void 0, "data-gah-close": "", onClick: () => void openChat(session, recent), title: [label(session), project && `${sdk.T("项目", "Project")}: ${project}`, session.workspace && `${sdk.T("工作区", "Workspace")}: ${session.workspace}`, stamp(session.updated)].filter(Boolean).join("\n"), children: [
-            session.pinned ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sess-pin", "aria-label": sdk.T("已置顶", "Pinned"), children: /* @__PURE__ */ jsxRuntime.jsx(sdk.Icon, { name: "pin" }) }) : null,
-            conductorOn.has(session.id) ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sess-conductor", title: sdk.T("指挥家会话", "Conductor chat"), "aria-label": sdk.T("指挥家会话", "Conductor chat"), children: /* @__PURE__ */ jsxRuntime.jsxs("svg", { viewBox: "0 0 16 16", width: "12", height: "12", "aria-hidden": "true", children: [
-              /* @__PURE__ */ jsxRuntime.jsx("path", { d: "M3 3.5h4M3 8h10M3 12.5h6", stroke: "currentColor", strokeWidth: "1.6", strokeLinecap: "round", fill: "none" }),
-              /* @__PURE__ */ jsxRuntime.jsx("circle", { cx: "11", cy: "3.5", r: "1.6", fill: "currentColor" }),
-              /* @__PURE__ */ jsxRuntime.jsx("circle", { cx: "12", cy: "12.5", r: "1.6", fill: "currentColor" })
-            ] }) }) : null,
-            /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sess-title", children: depth ? label(session).replace(/^\u25b8\s*/, "") : label(session) }),
-            tag && /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sess-tag", children: tag }),
-            draft && /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sess-draft", title: sdk.T("有未发送的草稿", "Unsent draft"), children: sdk.T("草稿", "Draft") }),
-            unread && /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sess-unread", role: "status", title: sdk.T("未读", "Unread"), "aria-label": sdk.T("未读", "Unread") }),
-            !status && !sub && session.updated ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sess-age", children: ago(session.updated) }) : null,
-            status && /* @__PURE__ */ jsxRuntime.jsx("span", { className: `gah-sess-status ${status}`, role: "status", title: status === "cancelling" ? sdk.T("正在停止", "Stopping") : sdk.T("运行中", "Running"), "aria-label": status === "cancelling" ? sdk.T("正在停止", "Stopping") : sdk.T("运行中", "Running") }),
-            sub && /* @__PURE__ */ jsxRuntime.jsx("span", { className: `gah-sess-status sub ${sub.status}`, role: "status", title: subLabel, "aria-label": subLabel })
-          ] }),
-          kids > 0 && /* @__PURE__ */ jsxRuntime.jsxs(
-            "button",
-            {
-              type: "button",
-              className: `gah-sess-kids${kidsShown ? " open" : ""}${sub ? ` busy ${sub.status}` : ""}`,
-              "aria-expanded": kidsShown,
-              disabled: !!q,
-              title: kidsShown ? sdk.T("收起子会话", "Collapse sub-chats") : sdk.T("展开子会话", "Expand sub-chats"),
-              "aria-label": kidsShown ? sdk.T("收起子会话", "Collapse sub-chats") : sdk.T("展开子会话", "Expand sub-chats"),
-              onClick: () => toggle(`c:${session.id}`, kidsShown),
-              children: [
-                /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sess-kids-n", children: kids }),
-                /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sess-caret", "aria-hidden": "true" })
-              ]
-            }
-          ),
-          /* @__PURE__ */ jsxRuntime.jsxs("span", { className: "gah-sess-acts", ref: menuOpen ? menuRef : void 0, children: [
-            /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: `gah-sess-act gah-sess-more-btn${menuOpen ? " on" : ""}`, "aria-haspopup": "menu", "aria-expanded": menuOpen, "aria-label": sdk.T("更多操作", "More actions"), title: sdk.T("更多操作", "More actions"), onClick: () => setMenu((m) => m === menuKey ? "" : menuKey), children: /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sess-dots", "aria-hidden": "true", children: "⋯" }) }),
-            menuOpen && /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sess-menu gah-sess-row-menu", role: "menu", "aria-label": sdk.T("更多操作", "More actions"), children: [
-              /* @__PURE__ */ jsxRuntime.jsxs("button", { type: "button", role: "menuitem", className: "gah-sess-menu-item", disabled: busy, onClick: pick(() => void act(session.pinned ? "unpin" : "pin", { id: session.id })), children: [
-                /* @__PURE__ */ jsxRuntime.jsx(sdk.Icon, { name: "pin" }),
-                session.pinned ? sdk.T("取消置顶", "Unpin") : sdk.T("置顶", "Pin")
-              ] }),
-              /* @__PURE__ */ jsxRuntime.jsxs("button", { type: "button", role: "menuitem", className: "gah-sess-menu-item", disabled: busy, onClick: pick(async () => {
-                const title = await sdk.promptDialog({ title: sdk.T("重命名会话", "Rename chat"), placeholder: sdk.T("会话名称", "Chat name"), value: session.title, confirm: sdk.T("保存", "Save") });
-                if (title == null ? void 0 : title.trim()) void act("rename", { id: session.id, title: title.trim() });
-              }), children: [
-                /* @__PURE__ */ jsxRuntime.jsx(sdk.Icon, { name: "pencil" }),
-                sdk.T("重命名", "Rename")
-              ] }),
-              ((_a2 = state.web_plugins) == null ? void 0 : _a2.some((plugin) => plugin.name === "session-title")) ? /* @__PURE__ */ jsxRuntime.jsxs("button", { type: "button", role: "menuitem", className: "gah-sess-menu-item", disabled: busy || !!status, onClick: pick(() => run(async () => {
-                await api.host.post("/api/p/session-title/generate", { session_id: session.id });
-              })), children: [
-                /* @__PURE__ */ jsxRuntime.jsx(sdk.Icon, { name: "pencil" }),
-                sdk.T("AI 生成标题", "AI title")
-              ] }) : null,
-              /* @__PURE__ */ jsxRuntime.jsxs("button", { type: "button", role: "menuitem", className: "gah-sess-menu-item", disabled: busy || !!status, onClick: pick(() => setMoving(session.id)), children: [
-                /* @__PURE__ */ jsxRuntime.jsx(sdk.Icon, { name: "folder" }),
-                sdk.T("移动到项目", "Move to project")
-              ] }),
-              /* @__PURE__ */ jsxRuntime.jsxs("button", { type: "button", role: "menuitem", className: "gah-sess-menu-item", onClick: pick(() => void exportChat(session.id)), children: [
-                /* @__PURE__ */ jsxRuntime.jsx(sdk.Icon, { name: "download" }),
-                sdk.T("导出调试日志", "Export debug log")
-              ] }),
-              /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sess-menu-sep" }),
-              /* @__PURE__ */ jsxRuntime.jsxs("button", { type: "button", role: "menuitem", className: "gah-sess-menu-item danger", disabled: busy, onClick: pick(async () => {
-                if (await sdk.confirmDialog({ title: sdk.T("删除会话", "Remove chat"), danger: true, confirm: sdk.T("删除", "Remove"), message: sdk.T("从列表删除此会话？历史记录保留在本地数据库。", "Remove this chat from the list? History stays in the local database.") })) void act("delete", { id: session.id });
-              }), children: [
-                /* @__PURE__ */ jsxRuntime.jsx(sdk.Icon, { name: "trash" }),
-                sdk.T("删除", "Remove")
-              ] })
-            ] })
-          ] }),
-          moving === session.id && /* @__PURE__ */ jsxRuntime.jsxs(
-            "select",
-            {
-              className: "gah-sess-move",
-              autoFocus: true,
-              "aria-label": sdk.T("移动到项目", "Move to project"),
-              value: session.project_id && known.has(session.project_id) ? session.project_id : "",
-              onKeyDown: (event) => {
-                if (event.key === "Escape") setMoving("");
-              },
-              onBlur: () => setMoving(""),
-              onChange: (event) => {
-                const target2 = event.target.value;
-                setMoving("");
-                void scoped({ action: "move", session_id: session.id, project_id: target2 }, false);
-              },
-              children: [
-                /* @__PURE__ */ jsxRuntime.jsx("option", { value: "", children: sdk.T("无项目", "No project") }),
-                projects.map((p) => /* @__PURE__ */ jsxRuntime.jsx("option", { value: p.id, children: p.name }, p.id))
-              ]
-            }
-          )
+      return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: `gah-sess-row${session.id === (target || state.session_id) ? " current" : ""}${status ? " running" : ""}${sub ? " sub-running" : ""}${unread ? " unread" : ""}${depth ? " child" : ""}${kids ? " parent" : ""}${menuOpen ? " menu-open" : ""}`, style: depth ? { "--gah-depth": depth } : void 0, role: "listitem", children: [
+        /* @__PURE__ */ jsxRuntime.jsxs("button", { type: "button", className: "gah-sess-open", disabled: busy && !target, "aria-busy": session.id === target || void 0, "data-gah-close": "", onClick: () => void openChat(session, recent), title: [label(session), project && `${sdk.T("项目", "Project")}: ${project}`, session.workspace && `${sdk.T("工作区", "Workspace")}: ${session.workspace}`, stamp(session.updated)].filter(Boolean).join("\n"), children: [
+          session.pinned ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sess-pin", "aria-label": sdk.T("已置顶", "Pinned"), children: /* @__PURE__ */ jsxRuntime.jsx(sdk.Icon, { name: "pin" }) }) : null,
+          conductorOn.has(session.id) ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sess-conductor", title: sdk.T("指挥家会话", "Conductor chat"), "aria-label": sdk.T("指挥家会话", "Conductor chat"), children: /* @__PURE__ */ jsxRuntime.jsxs("svg", { viewBox: "0 0 16 16", width: "12", height: "12", "aria-hidden": "true", children: [
+            /* @__PURE__ */ jsxRuntime.jsx("path", { d: "M3 3.5h4M3 8h10M3 12.5h6", stroke: "currentColor", strokeWidth: "1.6", strokeLinecap: "round", fill: "none" }),
+            /* @__PURE__ */ jsxRuntime.jsx("circle", { cx: "11", cy: "3.5", r: "1.6", fill: "currentColor" }),
+            /* @__PURE__ */ jsxRuntime.jsx("circle", { cx: "12", cy: "12.5", r: "1.6", fill: "currentColor" })
+          ] }) }) : null,
+          /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sess-title", children: depth ? label(session).replace(/^\u25b8\s*/, "") : label(session) }),
+          tag && /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sess-tag", children: tag }),
+          draft && /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sess-draft", title: sdk.T("有未发送的草稿", "Unsent draft"), children: sdk.T("草稿", "Draft") }),
+          unread && /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sess-unread", role: "status", title: sdk.T("未读", "Unread"), "aria-label": sdk.T("未读", "Unread") }),
+          !status && !sub && session.updated ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sess-age", children: ago(session.updated) }) : null,
+          status && /* @__PURE__ */ jsxRuntime.jsx("span", { className: `gah-sess-status ${status}`, role: "status", title: status === "cancelling" ? sdk.T("正在停止", "Stopping") : sdk.T("运行中", "Running"), "aria-label": status === "cancelling" ? sdk.T("正在停止", "Stopping") : sdk.T("运行中", "Running") }),
+          sub && /* @__PURE__ */ jsxRuntime.jsx("span", { className: `gah-sess-status sub ${sub.status}`, role: "status", title: subLabel, "aria-label": subLabel })
         ] }),
-        proc && /* @__PURE__ */ jsxRuntime.jsx("div", { className: `gah-sess-row child gah-sess-proc${procOpen ? " current" : ""}${status ? " running" : ""}`, style: { "--gah-depth": depth + 1 }, role: "listitem", children: /* @__PURE__ */ jsxRuntime.jsxs("button", { type: "button", className: "gah-sess-open", "data-gah-close": "", "aria-current": procOpen ? "page" : void 0, onClick: () => sdk.pages.open(api.name), title: sdk.T("查看本会话的执行过程（思考、工具、子任务）", "This chat's execution process (thinking, tools, sub-tasks)"), children: [
-          /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sess-title", children: sdk.T("执行过程", "Process") }),
-          status && /* @__PURE__ */ jsxRuntime.jsx("span", { className: `gah-sess-status ${status}`, "aria-hidden": "true" })
-        ] }) })
+        kids > 0 && /* @__PURE__ */ jsxRuntime.jsxs(
+          "button",
+          {
+            type: "button",
+            className: `gah-sess-kids${kidsShown ? " open" : ""}${sub ? ` busy ${sub.status}` : ""}`,
+            "aria-expanded": kidsShown,
+            disabled: !!q,
+            title: kidsShown ? sdk.T("收起子会话", "Collapse sub-chats") : sdk.T("展开子会话", "Expand sub-chats"),
+            "aria-label": kidsShown ? sdk.T("收起子会话", "Collapse sub-chats") : sdk.T("展开子会话", "Expand sub-chats"),
+            onClick: () => toggle(`c:${session.id}`, kidsShown),
+            children: [
+              /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sess-kids-n", children: kids }),
+              /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sess-caret", "aria-hidden": "true" })
+            ]
+          }
+        ),
+        /* @__PURE__ */ jsxRuntime.jsxs("span", { className: "gah-sess-acts", ref: menuOpen ? menuRef : void 0, children: [
+          /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: `gah-sess-act gah-sess-more-btn${menuOpen ? " on" : ""}`, "aria-haspopup": "menu", "aria-expanded": menuOpen, "aria-label": sdk.T("更多操作", "More actions"), title: sdk.T("更多操作", "More actions"), onClick: () => setMenu((m) => m === menuKey ? "" : menuKey), children: /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sess-dots", "aria-hidden": "true", children: "⋯" }) }),
+          menuOpen && /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sess-menu gah-sess-row-menu", role: "menu", "aria-label": sdk.T("更多操作", "More actions"), children: [
+            /* @__PURE__ */ jsxRuntime.jsxs("button", { type: "button", role: "menuitem", className: "gah-sess-menu-item", disabled: busy, onClick: pick(() => void act(session.pinned ? "unpin" : "pin", { id: session.id })), children: [
+              /* @__PURE__ */ jsxRuntime.jsx(sdk.Icon, { name: "pin" }),
+              session.pinned ? sdk.T("取消置顶", "Unpin") : sdk.T("置顶", "Pin")
+            ] }),
+            /* @__PURE__ */ jsxRuntime.jsxs("button", { type: "button", role: "menuitem", className: "gah-sess-menu-item", disabled: busy, onClick: pick(async () => {
+              const title = await sdk.promptDialog({ title: sdk.T("重命名会话", "Rename chat"), placeholder: sdk.T("会话名称", "Chat name"), value: session.title, confirm: sdk.T("保存", "Save") });
+              if (title == null ? void 0 : title.trim()) void act("rename", { id: session.id, title: title.trim() });
+            }), children: [
+              /* @__PURE__ */ jsxRuntime.jsx(sdk.Icon, { name: "pencil" }),
+              sdk.T("重命名", "Rename")
+            ] }),
+            ((_a = state.web_plugins) == null ? void 0 : _a.some((plugin) => plugin.name === "session-title")) ? /* @__PURE__ */ jsxRuntime.jsxs("button", { type: "button", role: "menuitem", className: "gah-sess-menu-item", disabled: busy || !!status, onClick: pick(() => run(async () => {
+              await api.host.post("/api/p/session-title/generate", { session_id: session.id });
+            })), children: [
+              /* @__PURE__ */ jsxRuntime.jsx(sdk.Icon, { name: "pencil" }),
+              sdk.T("AI 生成标题", "AI title")
+            ] }) : null,
+            /* @__PURE__ */ jsxRuntime.jsxs("button", { type: "button", role: "menuitem", className: "gah-sess-menu-item", disabled: busy || !!status, onClick: pick(() => setMoving(session.id)), children: [
+              /* @__PURE__ */ jsxRuntime.jsx(sdk.Icon, { name: "folder" }),
+              sdk.T("移动到项目", "Move to project")
+            ] }),
+            /* @__PURE__ */ jsxRuntime.jsxs("button", { type: "button", role: "menuitem", className: "gah-sess-menu-item", onClick: pick(() => void exportChat(session.id)), children: [
+              /* @__PURE__ */ jsxRuntime.jsx(sdk.Icon, { name: "download" }),
+              sdk.T("导出调试日志", "Export debug log")
+            ] }),
+            /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sess-menu-sep" }),
+            /* @__PURE__ */ jsxRuntime.jsxs("button", { type: "button", role: "menuitem", className: "gah-sess-menu-item danger", disabled: busy, onClick: pick(async () => {
+              if (await sdk.confirmDialog({ title: sdk.T("删除会话", "Remove chat"), danger: true, confirm: sdk.T("删除", "Remove"), message: sdk.T("从列表删除此会话？历史记录保留在本地数据库。", "Remove this chat from the list? History stays in the local database.") })) void act("delete", { id: session.id });
+            }), children: [
+              /* @__PURE__ */ jsxRuntime.jsx(sdk.Icon, { name: "trash" }),
+              sdk.T("删除", "Remove")
+            ] })
+          ] })
+        ] }),
+        moving === session.id && /* @__PURE__ */ jsxRuntime.jsxs(
+          "select",
+          {
+            className: "gah-sess-move",
+            autoFocus: true,
+            "aria-label": sdk.T("移动到项目", "Move to project"),
+            value: session.project_id && known.has(session.project_id) ? session.project_id : "",
+            onKeyDown: (event) => {
+              if (event.key === "Escape") setMoving("");
+            },
+            onBlur: () => setMoving(""),
+            onChange: (event) => {
+              const target2 = event.target.value;
+              setMoving("");
+              void scoped({ action: "move", session_id: session.id, project_id: target2 }, false);
+            },
+            children: [
+              /* @__PURE__ */ jsxRuntime.jsx("option", { value: "", children: sdk.T("无项目", "No project") }),
+              projects.map((p) => /* @__PURE__ */ jsxRuntime.jsx("option", { value: p.id, children: p.name }, p.id))
+            ]
+          }
+        )
       ] }, session.id);
     };
     const list = (key, items, home, limit, recent = false) => {
@@ -442,7 +395,7 @@ var GAHPlugin_web_sessions = (function(exports, jsxRuntime, react, sdk) {
     const pinnedCount = matchedProjects.filter((p) => p.pinned).length;
     const cappedProjects = allProjects ? matchedProjects : matchedProjects.filter((p, i) => p.pinned || i - pinnedCount < projectCap || `p:${p.id}` === current);
     const projectGroups = cappedProjects.map((p) => {
-      var _a2, _b, _c;
+      var _a, _b, _c;
       const key = `p:${p.id}`, items = byProject.get(p.id) ?? [];
       const peers = projects.filter((item) => !!item.pinned === !!p.pinned);
       const isCurrent = key === current, open = q ? true : toggled[key] ?? isCurrent;
@@ -477,7 +430,7 @@ var GAHPlugin_web_sessions = (function(exports, jsxRuntime, react, sdk) {
             /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-group-count", children: (byProject.get(p.id) ?? []).length })
           ] }),
           sorting ? /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
-            /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-group-add gah-group-move", disabled: ((_a2 = peers[0]) == null ? void 0 : _a2.id) === p.id, "aria-label": `${sdk.T("上移", "Move up")}: ${p.name}`, title: sdk.T("上移", "Move up"), onClick: () => moveProject(p.id, -1), children: "▲" }),
+            /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-group-add gah-group-move", disabled: ((_a = peers[0]) == null ? void 0 : _a.id) === p.id, "aria-label": `${sdk.T("上移", "Move up")}: ${p.name}`, title: sdk.T("上移", "Move up"), onClick: () => moveProject(p.id, -1), children: "▲" }),
             /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-group-add gah-group-move", disabled: ((_b = peers[peers.length - 1]) == null ? void 0 : _b.id) === p.id, "aria-label": `${sdk.T("下移", "Move down")}: ${p.name}`, title: sdk.T("下移", "Move down"), onClick: () => moveProject(p.id, 1), children: "▼" })
           ] }) : /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
             ((_c = state.web_plugins) == null ? void 0 : _c.some((plugin) => plugin.name === "web-sidebar")) ? /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-group-add", title: sdk.T("打开项目目录", "Open project directory"), "aria-label": `${sdk.T("打开项目目录", "Open project directory")}: ${p.name}`, onClick: () => window.dispatchEvent(new CustomEvent("gah:sidebar-open-project", { detail: { project_id: p.id } })), children: /* @__PURE__ */ jsxRuntime.jsx(sdk.Icon, { name: "folder-open" }) }) : null,
@@ -559,27 +512,24 @@ var GAHPlugin_web_sessions = (function(exports, jsxRuntime, react, sdk) {
       }
     };
     const shownSections = layout.order.filter((key) => layout.sections[key].show);
-    return /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
-      /* @__PURE__ */ jsxRuntime.jsx(sdk.PagePanel, { api, label: sdk.T("执行过程", "Process"), icon: "cpu", hidden: true, className: "gah-proc-page", children: /* @__PURE__ */ jsxRuntime.jsx(ProcessPage, { messages: state.messages ?? [] }) }),
-      /* @__PURE__ */ jsxRuntime.jsx(sdk.PluginSlot, { api, name: "sidebar", children: /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sessions", hidden: !state.sessions, children: [
-        /* @__PURE__ */ jsxRuntime.jsxs("button", { type: "button", className: "side-item gah-sess-new", disabled: busy, title: sdk.T("新建未绑定项目的对话", "New chat without a project"), "data-gah-close": "", onClick: () => void act("new"), children: [
-          /* @__PURE__ */ jsxRuntime.jsx(sdk.Icon, { name: "pen" }),
-          sdk.T("新会话", "New chat")
-        ] }),
-        /* @__PURE__ */ jsxRuntime.jsx(sdk.PageNav, {}),
-        /* @__PURE__ */ jsxRuntime.jsx("input", { type: "search", className: "gah-sess-search", value: query, placeholder: sdk.T("搜索会话", "Search chats"), "aria-label": sdk.T("搜索会话", "Search chats"), onChange: (event) => setQuery(event.target.value), onKeyDown: (event) => {
-          if (event.key === "Escape") setQuery("");
-        } }),
-        /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sess-list", "aria-label": sdk.T("会话列表", "Chats"), children: scope ? /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
-          shownSections.map((key) => sections[key]()),
-          !shownSections.length && /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sess-empty", children: [
-            sdk.T("所有分区已隐藏", "All sections are hidden"),
-            " ",
-            /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sess-more", onClick: () => updateLayout((old) => ({ ...old, sections: Object.fromEntries(SECTION_KEYS.map((k) => [k, { ...old.sections[k], show: true }])) })), children: sdk.T("全部显示", "Show all") })
-          ] })
-        ] }) : /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sess-items flat", role: "list", children: pinFirst((state.sessions ?? []).filter((s) => !q || label(s).toLowerCase().includes(q))).map((s) => row(s, 0)) }) })
-      ] }) })
-    ] });
+    return /* @__PURE__ */ jsxRuntime.jsx(sdk.PluginSlot, { api, name: "sidebar", children: /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sessions", hidden: !state.sessions, children: [
+      /* @__PURE__ */ jsxRuntime.jsxs("button", { type: "button", className: "side-item gah-sess-new", disabled: busy, title: sdk.T("新建未绑定项目的对话", "New chat without a project"), "data-gah-close": "", onClick: () => void act("new"), children: [
+        /* @__PURE__ */ jsxRuntime.jsx(sdk.Icon, { name: "pen" }),
+        sdk.T("新会话", "New chat")
+      ] }),
+      /* @__PURE__ */ jsxRuntime.jsx(sdk.PageNav, {}),
+      /* @__PURE__ */ jsxRuntime.jsx("input", { type: "search", className: "gah-sess-search", value: query, placeholder: sdk.T("搜索会话", "Search chats"), "aria-label": sdk.T("搜索会话", "Search chats"), onChange: (event) => setQuery(event.target.value), onKeyDown: (event) => {
+        if (event.key === "Escape") setQuery("");
+      } }),
+      /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sess-list", "aria-label": sdk.T("会话列表", "Chats"), children: scope ? /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
+        shownSections.map((key) => sections[key]()),
+        !shownSections.length && /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sess-empty", children: [
+          sdk.T("所有分区已隐藏", "All sections are hidden"),
+          " ",
+          /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sess-more", onClick: () => updateLayout((old) => ({ ...old, sections: Object.fromEntries(SECTION_KEYS.map((k) => [k, { ...old.sections[k], show: true }])) })), children: sdk.T("全部显示", "Show all") })
+        ] })
+      ] }) : /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sess-items flat", role: "list", children: pinFirst((state.sessions ?? []).filter((s) => !q || label(s).toLowerCase().includes(q))).map((s) => row(s, 0)) }) })
+    ] }) });
   }
   sdk.defineReact("web-sessions", Sessions);
   exports.PROJECT_SORTS = PROJECT_SORTS;

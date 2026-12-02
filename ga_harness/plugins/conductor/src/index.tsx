@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { useHost, T, defineReact, pages, type HostState, type PluginAPI } from '@gah/sdk';
+import { host, useHost, T, defineReact, pages, ProcessLog, ViewPanel, type HostState, type Message, type PluginAPI } from '@gah/sdk';
 
 type Task = {
   id: string; title: string; status: string; review?: string | null; basis?: string | null;
@@ -492,10 +492,38 @@ function Toggle({ api }: { api: PluginAPI }) {
   );
 }
 
+function ProcessHistory({ messages }: { messages: Message[] }) {
+  const runs = messages.map((message, index) => ({ message, index })).filter(({ message }) => message.role === 'assistant' && (message.turns?.length || message.partial));
+  const partial = runs.filter(({ message }) => message.partial).map(({ index }) => index);
+  const first = partial.length ? Math.min(...partial) : -1, last = partial.length ? Math.max(...partial) : -1;
+  useEffect(() => { if (first >= 0) host.loadMessages(first, last + 1); }, [first, last]);
+  const end = useRef<HTMLDivElement>(null);
+  const tail = runs.at(-1)?.message, steps = tail?.turns?.length ?? 0;
+  useEffect(() => { end.current?.scrollIntoView({ block: 'end' }); }, [runs.length, steps, tail?.status]);
+  if (!runs.length) return <div className="gah-proc-empty">{T('\u6682\u65e0\u6267\u884c\u8fc7\u7a0b', 'No execution steps yet')}</div>;
+  return <div className="gah-proc">
+    {runs.map(({ message, index }, i) => <section key={index} className="gah-proc-run">
+      <div className="gah-proc-head">{message.status === 'running' ? T('\u540e\u53f0\u5de5\u4f5c\u4e2d', 'Working') : `${T('\u7b2c ', 'Run ')}${i + 1}${T(' \u8f6e', '')}`} \u00b7 {message.turns?.length ?? 0}{T(' \u6b65', ' steps')}</div>
+      <ProcessLog message={message} />
+    </section>)}
+    <div ref={end} />
+  </div>;
+}
+
+function ConductorProcessView({ api }: { api: PluginAPI }) {
+  const { state } = useHost();
+  const conductor = (state as unknown as { conductor?: Conductor }).conductor;
+  const sid = state.session_id;
+  if (!sid || !conductor?.enabled?.includes(sid)) return null;
+  return <ViewPanel api={api} label={T('指挥家执行过程', 'Conductor execution process')} order={5} className="gah-proc-view">
+    <ProcessHistory key={sid} messages={state.messages ?? []} />
+  </ViewPanel>;
+}
+
 function ConductorPlugin({ api }: { api: PluginAPI }) {
   useEffect(() => api.mount('composer-menu', <Toggle api={api} />), [api]);
   useEffect(() => api.mount('header', <Panel api={api} />), [api]);
-  return null;
+  return <ConductorProcessView api={api} />;
 }
 
 defineReact('conductor', ConductorPlugin);

@@ -538,10 +538,52 @@
       )
     ] });
   }
+  function ProcessHistory({ messages }) {
+    var _a, _b;
+    const runs = messages.map((message, index) => ({ message, index })).filter(({ message }) => {
+      var _a2;
+      return message.role === "assistant" && (((_a2 = message.turns) == null ? void 0 : _a2.length) || message.partial);
+    });
+    const partial = runs.filter(({ message }) => message.partial).map(({ index }) => index);
+    const first = partial.length ? Math.min(...partial) : -1, last = partial.length ? Math.max(...partial) : -1;
+    react.useEffect(() => {
+      if (first >= 0) sdk.host.loadMessages(first, last + 1);
+    }, [first, last]);
+    const end = react.useRef(null);
+    const tail = (_a = runs.at(-1)) == null ? void 0 : _a.message, steps = ((_b = tail == null ? void 0 : tail.turns) == null ? void 0 : _b.length) ?? 0;
+    react.useEffect(() => {
+      var _a2;
+      (_a2 = end.current) == null ? void 0 : _a2.scrollIntoView({ block: "end" });
+    }, [runs.length, steps, tail == null ? void 0 : tail.status]);
+    if (!runs.length) return /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-proc-empty", children: sdk.T("暂无执行过程", "No execution steps yet") });
+    return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-proc", children: [
+      runs.map(({ message, index }, i) => {
+        var _a2;
+        return /* @__PURE__ */ jsxRuntime.jsxs("section", { className: "gah-proc-run", children: [
+          /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-proc-head", children: [
+            message.status === "running" ? sdk.T("后台工作中", "Working") : `${sdk.T("第 ", "Run ")}${i + 1}${sdk.T(" 轮", "")}`,
+            " \\u00b7 ",
+            ((_a2 = message.turns) == null ? void 0 : _a2.length) ?? 0,
+            sdk.T(" 步", " steps")
+          ] }),
+          /* @__PURE__ */ jsxRuntime.jsx(sdk.ProcessLog, { message })
+        ] }, index);
+      }),
+      /* @__PURE__ */ jsxRuntime.jsx("div", { ref: end })
+    ] });
+  }
+  function ConductorProcessView({ api }) {
+    var _a;
+    const { state } = sdk.useHost();
+    const conductor = state.conductor;
+    const sid = state.session_id;
+    if (!sid || !((_a = conductor == null ? void 0 : conductor.enabled) == null ? void 0 : _a.includes(sid))) return null;
+    return /* @__PURE__ */ jsxRuntime.jsx(sdk.ViewPanel, { api, label: sdk.T("指挥家执行过程", "Conductor execution process"), order: 5, className: "gah-proc-view", children: /* @__PURE__ */ jsxRuntime.jsx(ProcessHistory, { messages: state.messages ?? [] }, sid) });
+  }
   function ConductorPlugin({ api }) {
     react.useEffect(() => api.mount("composer-menu", /* @__PURE__ */ jsxRuntime.jsx(Toggle, { api })), [api]);
     react.useEffect(() => api.mount("header", /* @__PURE__ */ jsxRuntime.jsx(Panel, { api })), [api]);
-    return null;
+    return /* @__PURE__ */ jsxRuntime.jsx(ConductorProcessView, { api });
   }
   sdk.defineReact("conductor", ConductorPlugin);
 })(GAH.jsxRuntime, GAH.React, GAH);

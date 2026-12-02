@@ -87,6 +87,21 @@ def output_app(tmp_path):
 
 
 @pytest.fixture
+def conductor_app(output_app):
+    fe, _, _ = output_app
+    plugin = PLUGINS / "conductor"
+    fe.web.register("conductor", script=plugin / "client.js", style=plugin / "client.css")
+    sid = fe.sessions.current(light=True)["id"]
+
+    def snapshot(data, nxt):
+        data["conductor"] = {"enabled": [sid], "tasks": [], "limits": {"total": 48, "running": 4}}
+        return nxt(data)
+
+    fe.ctx.on("web.snapshot", snapshot)
+    return output_app
+
+
+@pytest.fixture
 def browser():
     with pw.sync_playwright() as p:
         browser = p.chromium.launch()
@@ -118,17 +133,14 @@ def shot(page, name):
 
 
 def open_process(page):
-    sidebar = page.locator("#sideOpen")
-    if sidebar.is_visible() and sidebar.get_attribute("aria-expanded") != "true":
-        sidebar.click()
-    page.locator(".gah-sess-proc .gah-sess-open").first.click()
-    pw.expect(page.locator(".gah-proc-page")).to_be_visible()
+    page.locator("#gah-view-tab-conductor").click()
+    pw.expect(page.locator("#gah-view-conductor")).to_be_visible()
 
 
 def assert_layout(page):
     dims = page.evaluate("""() => {
         const root = document.documentElement;
-        const process = document.querySelector('.gah-proc-page:not([hidden])');
+        const process = document.querySelector('#gah-view-conductor:not([hidden])');
         const scroll = process || document.getElementById('scroll');
         return {root: root.scrollWidth - root.clientWidth, thread: scroll.scrollWidth - scroll.clientWidth,
                 visible: (process || document.querySelector('.msg.assistant')).getBoundingClientRect().width};
@@ -138,8 +150,8 @@ def assert_layout(page):
 
 @pytest.mark.parametrize("width", [1280, 390])
 @pytest.mark.parametrize("running", [False, True])
-def test_disclosure_chevrons_position(output_app, browser, width, running):
-    fe, _, base = output_app
+def test_disclosure_chevrons_position(conductor_app, browser, width, running):
+    fe, _, base = conductor_app
     fe.messages = seeded_messages()
     if running:
         message = fe.messages[-1]
@@ -176,15 +188,15 @@ def test_disclosure_chevrons_position(output_app, browser, width, running):
             summary.click()
         assert disclosure.evaluate("d => d.open")
     assert_layout(page)
-    page.locator(".gah-proc-page").evaluate("p => p.scrollTop=0")
+    page.locator("#gah-view-conductor").evaluate("p => p.scrollTop=0")
     shot(page, f"{width}-trailing-{'running' if running else 'done'}")
     page.close()
 
 
 @pytest.mark.parametrize("width", [1280, 390])
 @pytest.mark.parametrize("locale", ["zh-CN", "en-US"])
-def test_admin_style_tool_receipts(output_app, browser, width, locale):
-    fe, _, base = output_app
+def test_admin_style_tool_receipts(conductor_app, browser, width, locale):
+    fe, _, base = conductor_app
     fe.messages = seeded_messages()
     tools = [
         {"name": "functions.web_execute_js", "args": {"script": "document.title"}},
@@ -338,8 +350,8 @@ def test_markdown_cjk_strong_streaming_and_safety(output_app, browser):
     page.close()
 
 
-def test_markdown_safety_copy_and_themes(output_app, browser):
-    fe, _, base = output_app
+def test_markdown_safety_copy_and_themes(conductor_app, browser):
+    fe, _, base = conductor_app
     fe.messages = seeded_messages()
     context = browser.new_context(locale="zh-CN", permissions=["clipboard-read", "clipboard-write"])
     page = context.new_page()
@@ -363,7 +375,7 @@ def test_markdown_safety_copy_and_themes(output_app, browser):
     assert chip.locator(".tok-ico svg").count() == 4
     title = chip.get_attribute("title")
     assert "12,345" in title and "10,000" in title
-    page.locator(".gah-page-close").click()
+    page.locator("#gah-view-tab-chat").click()
     page.locator(".md-code .output-copy").click()
     page.locator(".md-code .output-copy.copied").wait_for()
     # Windows' system clipboard converts LF to CRLF; the payload is unchanged.
@@ -390,16 +402,16 @@ def test_markdown_safety_copy_and_themes(output_app, browser):
             assert page.locator(".tool[open]").count() == 1
             assert page.locator(".tool-body script").count() == 0
             assert_layout(page)
-            page.locator(".gah-proc-page").evaluate("p => p.scrollTop=0")
+            page.locator("#gah-view-conductor").evaluate("p => p.scrollTop=0")
             shot(page, f"{width}-{theme}-process")
-            page.locator(".gah-page-close").click()
+            page.locator("#gah-view-tab-chat").click()
     assert len(palette) == 3, palette
     assert not errors, errors
     context.close()
 
 
-def test_streaming_keeps_disclosure_and_final_markdown(output_app, browser):
-    fe, agent, base = output_app
+def test_streaming_keeps_disclosure_and_final_markdown(conductor_app, browser):
+    fe, agent, base = conductor_app
     context = browser.new_context(locale="zh-CN")
     page = context.new_page()
     errors = []
@@ -423,7 +435,7 @@ def test_streaming_keeps_disclosure_and_final_markdown(output_app, browser):
     assert page.locator('.tool[data-state="ok"]').count() == 1
     assert page.locator(".tool .tool-meta.ok").count() == 1
     assert page.locator(".tool > summary .tst").count() == 0
-    page.locator(".gah-page-close").click()
+    page.locator("#gah-view-tab-chat").click()
     agent.finish.set()
     page.wait_for_selector(".message-actions .output-copy")
     assert page.locator(".body.md h2").inner_text() == "\u5b8c\u6210\u9a8c\u8bc1"
