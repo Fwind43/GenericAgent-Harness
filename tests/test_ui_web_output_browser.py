@@ -12,6 +12,7 @@ import pytest
 
 pw = pytest.importorskip("playwright.sync_api")
 
+from ga_harness.sessions import Sessions
 from tests.test_frontend import PLUGINS, _mount_with
 
 
@@ -35,6 +36,7 @@ PREFIX = "## Streaming\n\n**partial** reply"
 class OutputAgent:
     def __init__(self, ctx):
         self.ctx = ctx
+        self.history = []
         self.next_turn = threading.Event()
         self.finish = threading.Event()
 
@@ -66,6 +68,10 @@ def output_app(tmp_path):
     rt = _mount_with(tmp_path, OutputAgent, "ui-web",
                      {"port": 0, "open_browser": False, "log": lambda *args: None})
     fe = rt.ctx.get("frontend")
+    sessions = Sessions(rt.ctx.get("agent"), tmp_path / "sessions.db")
+    fe.sessions = sessions
+    session_ui = PLUGINS / "web-sessions"
+    fe.web.register("web-sessions", script=session_ui / "client.js", style=session_ui / "client.css", order=20)
     theme = PLUGINS / "web-theme"
     fe.web.register("web-theme", head=theme / "head.js", style=theme / "client.css", script=theme / "client.js")
     offs = fe._subscribe()
@@ -77,6 +83,7 @@ def output_app(tmp_path):
         for off in offs:
             off()
         rt.dispose()
+        sessions.close()
 
 
 @pytest.fixture
@@ -110,11 +117,21 @@ def shot(page, name):
         page.screenshot(path=str(path / (name + ".png")))
 
 
+def open_process(page):
+    sidebar = page.locator("#sideOpen")
+    if sidebar.is_visible() and sidebar.get_attribute("aria-expanded") != "true":
+        sidebar.click()
+    page.locator(".gah-sess-proc .gah-sess-open").first.click()
+    pw.expect(page.locator(".gah-proc-page")).to_be_visible()
+
+
 def assert_layout(page):
     dims = page.evaluate("""() => {
-        const root = document.documentElement, scroll = document.getElementById('scroll');
+        const root = document.documentElement;
+        const process = document.querySelector('.gah-proc-page:not([hidden])');
+        const scroll = process || document.getElementById('scroll');
         return {root: root.scrollWidth - root.clientWidth, thread: scroll.scrollWidth - scroll.clientWidth,
-                visible: document.querySelector('.msg.assistant').getBoundingClientRect().width};
+                visible: (process || document.querySelector('.msg.assistant')).getBoundingClientRect().width};
     }""")
     assert dims["root"] <= 1 and dims["thread"] <= 1 and dims["visible"] > 200, dims
 
@@ -131,9 +148,10 @@ def test_disclosure_chevrons_position(output_app, browser, width, running):
         message["turns"][0]["tools"][0]["status"] = "running"
     page = browser.new_page(locale="zh-CN", viewport={"width": width, "height": 844})
     page.goto(base)
-    page.wait_for_selector(".steps > summary")
-    for selector in (".steps", ".step", ".tool"):
-        summary = page.locator(selector + " > summary")
+    open_process(page)
+    for selector in (".step", ".tool"):
+        disclosure = page.locator(".process-log " + selector).first
+        summary = disclosure.locator(":scope > summary")
         assert summary.evaluate("""(s, selector) => {
             const arrow = s.querySelector('.chev'), r = arrow.getBoundingClientRect();
             const content = [...s.children].filter(n => n !== arrow);
@@ -149,16 +167,16 @@ def test_disclosure_chevrons_position(output_app, browser, width, running):
                               && Math.abs(r.left - edge) < 1
                               && content.every(n => n.getBoundingClientRect().left >= r.right));
         }""", selector)
-        was_open = page.locator(selector).evaluate("d => d.open")
+        was_open = disclosure.evaluate("d => d.open")
         summary.press("Enter")
-        assert page.locator(selector).evaluate("d => d.open") is not was_open
+        assert disclosure.evaluate("d => d.open") is not was_open
         summary.press("Space")
-        assert page.locator(selector).evaluate("d => d.open") is was_open
+        assert disclosure.evaluate("d => d.open") is was_open
         if not was_open:
             summary.click()
-        assert page.locator(selector).evaluate("d => d.open")
+        assert disclosure.evaluate("d => d.open")
     assert_layout(page)
-    page.evaluate("document.getElementById('scroll').scrollTop=0")
+    page.locator(".gah-proc-page").evaluate("p => p.scrollTop=0")
     shot(page, f"{width}-trailing-{'running' if running else 'done'}")
     page.close()
 
@@ -185,8 +203,8 @@ def test_admin_style_tool_receipts(output_app, browser, width, locale):
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.goto(base)
-    page.locator(".steps > summary").click()
-    page.locator(".step > summary").click()
+    open_process(page)
+    page.locator(".step > summary").first.click()
     rows = page.locator(".tool > summary")
     assert rows.count() == 7
     expected = (["\u6d4f\u89c8", "\u8bfb\u53d6", "\u6267\u884c", "\u7f16\u8f91", "\u5199\u5165", "\u8be2\u95ee", "\u5de5\u5177"]
@@ -337,12 +355,15 @@ def test_markdown_safety_copy_and_themes(output_app, browser):
     assert page.locator('.body.md a[href^="javascript:"]').count() == 0
     assert page.locator('.body.md a[href="https://example.test/docs"]').get_attribute("rel") == "noopener noreferrer"
     assert page.locator('.body.md input:not([disabled])').count() == 0
+    open_process(page)
     chip = page.locator(".step > summary .tok")
     # Input/output/cache counts render as icon + number spans (icons are SVG, so no arrow text).
     assert chip.count() == 1
     assert chip.locator(".tok-ico").all_text_contents() == ["12k", "456", "10k", "0"]
     assert chip.locator(".tok-ico svg").count() == 4
-    assert "12,345" in chip.get_attribute("title") and "10,000" in chip.get_attribute("title")
+    title = chip.get_attribute("title")
+    assert "12,345" in title and "10,000" in title
+    page.locator(".gah-page-close").click()
     page.locator(".md-code .output-copy").click()
     page.locator(".md-code .output-copy.copied").wait_for()
     # Windows' system clipboard converts LF to CRLF; the payload is unchanged.
@@ -363,17 +384,15 @@ def test_markdown_safety_copy_and_themes(output_app, browser):
             assert_layout(page)
             page.evaluate("document.getElementById('scroll').scrollTop=0")
             shot(page, f"{width}-{theme}-reply")
-            page.locator(".steps > summary").click()
-            page.locator(".step > summary").click()
+            open_process(page)
+            page.locator(".step > summary").first.click()
             page.locator(".tool > summary").click()
             assert page.locator(".tool[open]").count() == 1
             assert page.locator(".tool-body script").count() == 0
             assert_layout(page)
-            page.evaluate("document.getElementById('scroll').scrollTop=0")
+            page.locator(".gah-proc-page").evaluate("p => p.scrollTop=0")
             shot(page, f"{width}-{theme}-process")
-            page.locator(".tool > summary").click()
-            page.locator(".step > summary").click()
-            page.locator(".steps > summary").click()
+            page.locator(".gah-page-close").click()
     assert len(palette) == 3, palette
     assert not errors, errors
     context.close()
@@ -390,21 +409,21 @@ def test_streaming_keeps_disclosure_and_final_markdown(output_app, browser):
     shot(page, "empty")
     page.locator("#input").fill("stream")
     page.locator("#send").click()
+    open_process(page)
     page.wait_for_selector(".tool .tst.run")
-    assert page.locator(".steps[open] .step[open]").count() == 1
+    step = page.locator(".process-log .step").first
+    assert step.evaluate("d => d.open")
     page.locator(".tool > summary").click()
-    page.locator(".step > summary").click()
-    page.locator(".steps > summary").click()
+    step.locator(":scope > summary").click()
     agent.next_turn.set()
-    page.wait_for_function("document.querySelector('.body.md strong')?.textContent === 'partial'")
-    assert page.locator(".steps[open]").count() == 0
-    page.locator(".steps > summary").click()
-    assert page.locator(".step[open]").count() == 0
-    page.locator(".step > summary").click()
+    pw.expect(page.locator(".process-log .step")).to_have_count(2)
+    assert not step.evaluate("d => d.open")
+    step.locator(":scope > summary").click()
     assert page.locator(".tool[open]").count() == 1
     assert page.locator('.tool[data-state="ok"]').count() == 1
     assert page.locator(".tool .tool-meta.ok").count() == 1
     assert page.locator(".tool > summary .tst").count() == 0
+    page.locator(".gah-page-close").click()
     agent.finish.set()
     page.wait_for_selector(".message-actions .output-copy")
     assert page.locator(".body.md h2").inner_text() == "\u5b8c\u6210\u9a8c\u8bc1"
@@ -414,7 +433,9 @@ def test_streaming_keeps_disclosure_and_final_markdown(output_app, browser):
     page.reload()
     page.wait_for_selector(".body.md h2")
     assert page.locator(".body.md .md-code code").inner_text() == CODE
-    assert page.locator(".steps[open]").count() == 0
+    open_process(page)
+    pw.expect(page.locator(".process-log .step")).to_have_count(2)
+    assert page.locator(".step[open]").count() == 0
     assert not errors, errors
     context.close()
 
@@ -491,11 +512,9 @@ def test_swarm_steer_note_and_reply_to_render_as_wake_card(output_app, browser):
     align = steered_card.evaluate("el => getComputedStyle(el).alignItems")
     assert align == "stretch", align
 
-    # Plain user steer note still uses the regular .note-body bubble.
-    plain_steer = page.locator(".msg-note.steer:not(.swarm-wake)")
-    assert plain_steer.count() == 1
-    assert plain_steer.locator(".note-kind").inner_text() == "\u5f15\u5bfc"
-    assert plain_steer.locator(".note-body").inner_text() == "\u7528\u6237\u624b\u52a8\u8865\u5145\u7684\u5f15\u5bfc"
+    # A manual steer appears as a user bubble interleaved with the assistant's reply.
+    plain_steer = page.locator(".talk-user .body")
+    pw.expect(plain_steer).to_have_text("用户手动补充的引导")
 
     # Regular user-role SwarmWake also parses (re #N) cleanly.
     user_wake = page.locator(".msg.conductor-wake.swarm-wake")

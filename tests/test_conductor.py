@@ -540,6 +540,9 @@ def test_monitor_hint_uses_latest_user_request(conductor):
 
 def test_role_exposes_monitor_hint(harness):
     harness.services["sessions"].get = lambda sid: {"messages": [{"role": "user", "text": "Watch this job"}]}
+    # Event reflection is opt-in per session; the hint stays off until it is switched on.
+    assert harness.call("role")["reflect_requested"] is False
+    harness.store.data["reflect"]["parent"] = True
     assert harness.call("role")["reflect_requested"] is True
 
 

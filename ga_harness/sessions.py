@@ -604,9 +604,12 @@ class Sessions:
         else:
             bodies, digests, heads = self._bodies(messages), None, None
             state_json = encoded[1] if encoded else json.dumps(state, ensure_ascii=False, allow_nan=False)
+        # If a background write shares a tick with the last read (or the clock moved
+        # back), use the same unread marker as the explicit 'unread' action.
         db.execute("UPDATE sessions SET title=COALESCE(?,title),updated=?,state=?,"
-                   "read_at=CASE WHEN id=(SELECT value FROM meta WHERE key='current') THEN ? ELSE read_at END WHERE id=?",
-                   (title, now, state_json, now, current["id"]))
+                   "read_at=CASE WHEN id=(SELECT value FROM meta WHERE key='current') THEN ? "
+                   "WHEN read_at>=? THEN 0 ELSE read_at END WHERE id=?",
+                   (title, now, state_json, now, now, current["id"]))
         self._store_messages(db, current["id"], bodies, digests, heads=heads, messages=messages)
 
     def save(self, messages):

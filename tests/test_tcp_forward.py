@@ -29,10 +29,7 @@ def _free_port():
 def _roundtrip(port):
     with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
         c.sendall(b"ping")
-        try:
-            return c.recv(1024)
-        except ConnectionResetError:  # a dropped peer may see RST instead of EOF (Windows)
-            return b""
+        return c.recv(1024)
 
 
 def test_forwarder_pipes_allowed_peers_and_drops_others():
@@ -45,8 +42,12 @@ def test_forwarder_pipes_allowed_peers_and_drops_others():
         fwd.close()
         deny = Forwarder(["127.0.0.1"], _free_port(), target, lambda ip: False, "t")
         deny.start()
-        assert _roundtrip(deny.port) == b""
-        deny.close()
+        try:
+            assert _roundtrip(deny.port) == b""
+        except (ConnectionResetError, ConnectionAbortedError):
+            pass  # A denied peer can observe a reset or abort instead of EOF.
+        finally:
+            deny.close()
     finally:
         srv.close()
 

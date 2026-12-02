@@ -1,4 +1,5 @@
 import json
+import time
 import queue
 from types import SimpleNamespace as NS
 
@@ -144,8 +145,10 @@ def test_reasoning_effort_is_per_conversation():
     assert agent.gah_reasoning_effort is None
 
 
-def test_sessions_unread_tracking(tmp_path):
+def test_sessions_unread_tracking(tmp_path, monkeypatch):
     import sqlite3
+    # Creation, selection and background writes can share a wall-clock tick.
+    monkeypatch.setattr(time, "time", lambda: 1_700_000_000.0)
     path = tmp_path / "sessions.sqlite3"
     store = Sessions(agent(), path)
     first = store.current()["id"]

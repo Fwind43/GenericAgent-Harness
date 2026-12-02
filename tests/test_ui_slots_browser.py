@@ -6,7 +6,7 @@ import pytest
 
 pw = pytest.importorskip("playwright.sync_api")
 
-from tests.test_ui_web_output_browser import browser, output_app, seeded_messages  # noqa: F401
+from tests.test_ui_web_output_browser import browser, open_process, output_app, seeded_messages  # noqa: F401
 
 PRELUDE = """
 const h = GAH.React.createElement;
@@ -30,8 +30,8 @@ def open_page(browser, base):
 
 
 def expand(page):
-    page.locator(".steps > summary").click()
-    page.locator(".step > summary").click()
+    open_process(page)
+    page.locator(".process-log .step > summary").first.click()
 
 
 def errors(page):
@@ -67,17 +67,16 @@ def test_wrap_claim_and_add_change_existing_messages(output_app, browser, tmp_pa
       api.slots.add('message.footer', props => h('span', {className: 'x-foot-first'}, 'first'), {order: 1});
     """)
     page = open_page(browser, base)
-    expand(page)
-    page.wait_for_selector(".x-tool")
-    assert errors(page) == {}
-    assert page.locator(".x-wrap[data-role=assistant] .msg.assistant").count() == 1
+    pw.expect(page.locator(".x-wrap[data-role=assistant] .msg.assistant")).to_have_count(1)
     assert page.locator(".x-wrap[data-role=user]").count() == 1
-    pw.expect(page.locator(".x-tool")).to_have_text("custom code_run")
-    assert page.locator(".tool > summary").count() == 0 and page.locator(".x-never").count() == 0
     assert page.locator(".x-act").count() >= 1
     assert page.locator(".x-foot").count() >= 1
     assert page.locator(".x-foot-first").first.evaluate(
         "n => !!(n.compareDocumentPosition(n.parentElement.querySelector('.x-foot')) & Node.DOCUMENT_POSITION_FOLLOWING)")
+    expand(page)
+    pw.expect(page.locator(".x-tool")).to_have_text("custom code_run")
+    assert page.locator(".tool > summary").count() == 0 and page.locator(".x-never").count() == 0
+    assert errors(page) == {}
 
 
 def test_registration_is_validated_at_activation(output_app, browser, tmp_path):
