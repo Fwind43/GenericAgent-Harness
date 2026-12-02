@@ -11,3 +11,5 @@ desktop/stage/
 desktop/dist/
 ga_harness/plugins/*/*.db
 /data/
+
+/temp/
