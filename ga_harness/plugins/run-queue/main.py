@@ -149,7 +149,23 @@ def apply(ctx, config):
         item = {"id": uuid.uuid4().hex[:12], "text": text, "state": "queued", "created": time.time()}
         with lock:
             _items(sid).append(item)
+        if _auto_steer(sid):
+            # Conductor runs last until their tasks settle, so waiting for the run
+            # to end would hold the message for a long time: hand it to the
+            # running conductor at its next turn boundary instead.
+            try:
+                steer({"session_id": sid, "id": item["id"]})
+                return {"item": {"id": item["id"]}, "steered": True}
+            except (RuntimeError, ValueError):
+                pass  # stays queued; sent when the run ends
         return {"item": {"id": item["id"]}}
+
+    def _auto_steer(sid):
+        mode = ctx.get("conductor.mode")
+        try:
+            return bool(mode is not None and mode.enabled(sid))
+        except Exception:
+            return False
 
     def edit(body):
         sid, text = _sid(body), _text(body)
