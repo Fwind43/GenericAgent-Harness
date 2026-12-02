@@ -323,6 +323,10 @@ const isConductorChat = () => {
   return !!state.session_id && !!state.conductor?.enabled?.includes(state.session_id);
 };
 const useConductorChat = () => useSyncExternalStore(host.subscribe, isConductorChat, isConductorChat);
+type QueueItem = { id: string; text: string; state?: string };
+/** Run-queue items of the open session (messages sent while a run is busy). */
+const getQueue = () => (host.getSnapshot().state as unknown as { queue?: QueueItem[] }).queue;
+const useQueue = () => useSyncExternalStore(host.subscribe, getQueue, getQueue);
 /** A run's execution steps (thinking, tools, replies) and its totals; rendered outside the chat. */
 export const ProcessLog = memo(function ProcessLog({ message: m }: { message: Message }) {
   const turns = (m.turns ?? []).filter(Boolean), running = m.status === 'running';
@@ -333,6 +337,7 @@ export const ProcessLog = memo(function ProcessLog({ message: m }: { message: Me
 });
 const MessageView = memo(function MessageView({ message: m, last }: { message: Message; last: boolean }) {
   const conductorChat = useConductorChat();
+  const queue = useQueue();
   if (isConductorWake(m)) return isQuietConductorWake(m) ? null : <ConductorWake m={m} />;
   if (isSwarmWake(m)) return <SwarmWake m={m} />;
   const turns = (m.turns ?? []).filter(Boolean), running = m.status === 'running', fin = turns.at(-1);
@@ -342,6 +347,11 @@ const MessageView = memo(function MessageView({ message: m, last }: { message: M
   const reply = (fin ? fin.reply : m.text) || '';
   const awaiting = last && finalQuestion;
   const items = m.role === 'assistant' && turns.length ? talkItems(m, turns, running, awaiting) : null;
+  // In a conductor chat a message sent mid-run shows at once; steering it in is background work.
+  if (items && conductorChat && running && last) (queue ?? []).forEach(q => {
+    if (q.state === 'steering' && q.text) items.push({ at: Infinity, order: 4, key: `queued-${q.id}`, user: true,
+      node: <div className="talk-user"><div className="body">{q.text}</div></div> });
+  });
   // No bubble until the agent actually says something; the work itself lives in the workbench.
   if (items && !items.length && m.status !== 'aborted' && m.status !== 'error') return null;
   // The user's mid-run messages that come before the agent's first words are shown ahead of
@@ -349,6 +359,11 @@ const MessageView = memo(function MessageView({ message: m, last }: { message: M
   const first = items ? items.findIndex(item => !item.user) : 0;
   const lead = items ? items.slice(0, first < 0 ? items.length : first) : [];
   const body = items ? items.slice(lead.length) : null;
+  const failed = m.status === 'aborted' || m.status === 'error';
+  // Nothing from the agent yet: show only the user's steered words, with no assistant header.
+  if (m.role === 'assistant' && !failed && (body ? !body.length : !turns.length && running && !m.text?.trim())) {
+    return lead.length ? <div className={'msg ' + m.role}>{lead.map(item => <Fragment key={item.key}>{item.node}</Fragment>)}</div> : null;
+  }
   return <div className={'msg ' + m.role}>
     {lead.map(item => <Fragment key={item.key}>{item.node}</Fragment>)}
     {m.role === 'assistant' && <div className="meta"><span className="dot" /><span className="assistant-name">GenericAgent</span>
