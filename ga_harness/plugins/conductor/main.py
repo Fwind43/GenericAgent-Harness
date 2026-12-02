@@ -596,18 +596,18 @@ def apply(ctx, config):
     def role(body):
         sid = _sid(body)
         with lock:
+            task = _task_of_child(sid)
+            if task is not None and not enabled.get(sid):
+                return {"role": "worker", "task_id": task["id"], "parent": task["parent"]}
+            reflect = {"reflect_requested": _reflect_requested((sessions.get(sid) or {}).get("messages") or []),
+                       "reflect_active": any(r.get("status") in ("running", "pending", "submitting", "waiting", "callback")
+                                             for r in reflections.listing(sid))}
             if enabled.get(sid):
                 return {"role": "parent", **_counts(sid), "policy": policies.get(sid),
-                        "active": bool(active.get(sid)),
-                        "reflect_requested": _reflect_requested((sessions.get(sid) or {}).get("messages") or []),
-                        "reflect_active": any(r.get("status") in ("running", "pending", "submitting", "waiting", "callback")
-                                              for r in reflections.listing(sid))}
-            task = _task_of_child(sid)
-            if task is not None:
-                return {"role": "worker", "task_id": task["id"], "parent": task["parent"]}
+                        "active": bool(active.get(sid)), **reflect}
             if active.get(sid):
-                return {"role": "none", "active": True, "progress": _counts(sid)["progress"]}
-        return {"role": "none"}
+                return {"role": "none", "active": True, "progress": _counts(sid)["progress"], **reflect}
+        return {"role": "none", **reflect}
 
     def dispatch(body):
         parent = _sid(body)
@@ -899,7 +899,7 @@ def apply(ctx, config):
                 enabled[sid] = True
             else:
                 enabled.pop(sid, None)
-                reflections.stop_parent(sid)
+                # Event sources are mode-independent and keep running.
                 auto.pop(sid, None)
                 if not active.get(sid):
                     _cancel_continue(sid)
@@ -1114,9 +1114,9 @@ def apply(ctx, config):
         return out
 
     def reflect(body):
-        _sid(body)
-        if body.get("action", "list") == "start":
-            _require_parent(body)
+        # Event reflection works in every top-level mode (plain, autopilot,
+        # conductor); only delegated task sessions cannot own sources.
+        _require_top_level(body)
         return reflections.operation(body)
 
     OPS = {"reflect": reflect, "set_default": set_default, "set_limit": set_limit, "models": models_op, "set_policy": set_policy, "dispatch": dispatch, "collect": collect, "tasks": tasks_op, "inspect": inspect,
@@ -1132,6 +1132,12 @@ def apply(ctx, config):
             if not enabled.get(body.get("session_id")):
                 raise RuntimeError("conductor mode is off for this session")
 
+    def _require_top_level(body):
+        sid = _sid(body)
+        with lock:
+            if _task_of_child(sid) is not None:
+                raise RuntimeError("conductor task sessions cannot own event sources")
+
     def _require_autopilot_or_parent(body):
         with lock:
             sid = body.get("session_id")
@@ -1146,7 +1152,9 @@ def apply(ctx, config):
         op = OPS.get(name)
         if op is None:
             raise ValueError("unknown conductor operation")
-        if name in AUTOPILOT_OPS:
+        if name == "reflect":
+            _require_top_level(body)
+        elif name in AUTOPILOT_OPS:
             _require_autopilot_or_parent(body)
         else:
             _require_parent(body)
@@ -1199,8 +1207,10 @@ def apply(ctx, config):
 
     def _wake_reflection(parent):
         with lock:
-            if (reflections.closed or not enabled.get(parent) or parent in waking
-                    or runs.active_for(parent) or _unreported(parent)):
+            # Any top-level session may own sources; pending conductor task
+            # results still go first when conductor mode is on.
+            if (reflections.closed or parent in waking or _task_of_child(parent) is not None
+                    or runs.active_for(parent) or (enabled.get(parent) and _unreported(parent))):
                 return
             # Reflections never jump ahead of queued user input.
             peek = ctx.get("run_queue.peek")
@@ -1235,6 +1245,14 @@ def apply(ctx, config):
             _schedule_wake(parent, delay)
 
     def _wake(parent):
+        with lock:
+            if reflections.closed or parent in waking:
+                return
+            conducting = bool(enabled.get(parent))
+        if not conducting:
+            # Outside conductor mode only event sources can wake a session.
+            _wake_reflection(parent)
+            return
         with lock:
             if reflections.closed or not enabled.get(parent) or parent in waking:
                 return
@@ -1620,6 +1638,8 @@ def apply(ctx, config):
                     continue_delay = _note_parent_run(sid, record, data.get("message"))
                     handled_parent = True
                     store.save()  # persist waiting/idle_backoff state even without a tool call
+                if not parent and sid and task is None and reflections.listing(sid):
+                    parent = sid  # any top-level session: deliver a pending event-source wake
             if handled_parent:
                 _publish()
             if parent:
