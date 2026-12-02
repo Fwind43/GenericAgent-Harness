@@ -391,3 +391,162 @@ mod discover {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn write(path: &Path, body: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+
+    fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(base, &path, out);
+                } else {
+                    out.insert(path.strip_prefix(base).unwrap().to_path_buf(), fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(dir, dir, &mut out);
+        out
+    }
+
+    /// Electron profile with sessions, plugins, uploads and a GenericAgent root carrying user state.
+    fn electron_fixture(base: &Path) -> (PathBuf, PathBuf) {
+        let harness = base.join("electron/data");
+        write(&harness.join("sessions/sessions.sqlite3"), "sessions-db");
+        write(&harness.join("sessions/worldline.db"), "worldline-db");
+        write(&harness.join("plugins/my-plugin/plugin.toml"), "name = 'my-plugin'");
+        write(&harness.join("uploads/20261202/a.png"), "png");
+        write(&harness.join("config.toml"), "[ui]");
+        let root = base.join("electron/GenericAgent");
+        write(&root.join("agentmain.py"), "print('ga')");
+        write(&root.join("mykey.py"), "dummy_key = 'fixture'");
+        write(&root.join("memory/global_mem.txt"), "memory");
+        write(&root.join("temp/projects/demo/notes.md"), "project");
+        write(&root.join(".git/HEAD"), "ref: refs/heads/main");
+        write(&root.join("__pycache__/agentmain.cpython-312.pyc"), "bytecode");
+        write(&root.join("memory/__pycache__/x.pyc"), "bytecode");
+        (harness.canonicalize().unwrap(), root.canonicalize().unwrap())
+    }
+
+    fn manifest(harness: &Path, root: &Path, mode: RootMode) -> Manifest {
+        Manifest {
+            schema: 1,
+            source: "gah-electron".into(),
+            id: "test".into(),
+            harness_home: harness.to_path_buf(),
+            ga_root: root.to_path_buf(),
+            ga_root_mode: mode,
+        }
+    }
+
+    #[test]
+    fn copy_import_keeps_all_user_data_and_leaves_source_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (harness, root) = electron_fixture(tmp.path());
+        let before = (snapshot(&harness), snapshot(&root));
+        let data = tmp.path().join("tauri/app-data");
+        stage_import(&data, &manifest(&harness, &root, RootMode::Copy), b"receipt").unwrap();
+
+        // Source is byte-for-byte unchanged.
+        assert_eq!(before, (snapshot(&harness), snapshot(&root)));
+        // Harness data is copied completely.
+        assert_eq!(snapshot(&data.join("data")), before.0);
+        // GenericAgent copy keeps keys, memory, workspaces and git, dropping only bytecode.
+        let copied = snapshot(&data.join("GenericAgent"));
+        let expected: BTreeMap<_, _> = before
+            .1
+            .into_iter()
+            .filter(|(path, _)| !path.components().any(|c| c.as_os_str() == "__pycache__"))
+            .collect();
+        assert_eq!(copied, expected);
+        for kept in ["mykey.py", "temp/projects/demo/notes.md", ".git/HEAD", "memory/global_mem.txt"] {
+            assert!(data.join("GenericAgent").join(kept).is_file(), "{kept} missing");
+        }
+        let settings: serde_json::Value =
+            serde_json::from_slice(&fs::read(data.join("desktop.json")).unwrap()).unwrap();
+        let custom = settings["custom"].as_str().unwrap();
+        assert_eq!(
+            Path::new(custom).canonicalize().unwrap(),
+            data.join("GenericAgent").canonicalize().unwrap()
+        );
+        assert_eq!(fs::read(data.join(RECEIPT)).unwrap(), b"receipt");
+        // No staging directory is left next to the published data.
+        let leftovers: Vec<_> = fs::read_dir(data.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n.to_string_lossy().starts_with(".gah-import-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn reuse_import_points_at_original_root_without_copying() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (harness, root) = electron_fixture(tmp.path());
+        let data = tmp.path().join("tauri/app-data");
+        stage_import(&data, &manifest(&harness, &root, RootMode::Reuse), b"r").unwrap();
+        assert!(!data.join("GenericAgent").exists());
+        let settings: serde_json::Value =
+            serde_json::from_slice(&fs::read(data.join("desktop.json")).unwrap()).unwrap();
+        assert_eq!(Path::new(settings["custom"].as_str().unwrap()), root);
+        assert!(root.join("mykey.py").is_file());
+    }
+
+    #[test]
+    fn failed_import_publishes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (harness, root) = electron_fixture(tmp.path());
+        fs::remove_file(root.join("agentmain.py")).unwrap();
+        let data = tmp.path().join("tauri/app-data");
+        assert!(stage_import(&data, &manifest(&harness, &root, RootMode::Copy), b"r").is_err());
+        assert!(!data.exists());
+        assert!(harness.join("sessions/sessions.sqlite3").is_file());
+    }
+
+    #[test]
+    fn destination_inside_source_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (harness, root) = electron_fixture(tmp.path());
+        let data = harness.join("nested/app-data");
+        assert!(stage_import(&data, &manifest(&harness, &root, RootMode::Copy), b"r").is_err());
+        assert!(!data.exists());
+    }
+
+    #[test]
+    fn discover_uses_configured_home_and_copies_profile_owned_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (harness, _) = electron_fixture(tmp.path());
+        let config = tmp.path().join("config");
+        let user_data = config.join("@ga-harness/desktop");
+        let owned = user_data.join("GenericAgent");
+        write(&owned.join("agentmain.py"), "");
+        let settings = serde_json::json!({"env": {"GAH_HOME": harness}, "ga_root": owned});
+        write(&user_data.join("desktop.json"), &settings.to_string());
+        let (h, r, mode) = discover::electron(&tmp.path().join("home"), &config).unwrap();
+        assert_eq!((h, r, mode), (harness, owned, "copy"));
+    }
+
+    #[test]
+    fn discover_reuses_external_root_and_skips_profiles_without_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (harness, root) = electron_fixture(tmp.path());
+        let config = tmp.path().join("config");
+        let user_data = config.join("@ga-harness/desktop");
+        let settings = serde_json::json!({"env": {"GAH_HOME": harness}, "ga_root": root});
+        write(&user_data.join("desktop.json"), &settings.to_string());
+        let found = discover::electron(&tmp.path().join("home"), &config).unwrap();
+        assert_eq!(found, (harness.clone(), root.clone(), "reuse"));
+
+        fs::rename(harness.join("sessions"), harness.join("sessions-moved")).unwrap();
+        assert!(discover::electron(&tmp.path().join("home"), &config).is_none());
+    }
+}
