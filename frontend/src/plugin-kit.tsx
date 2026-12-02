@@ -45,12 +45,12 @@ export function ViewPanel({ api, label, order = 0, composer = true, className = 
     className={'gah-view ' + className} hidden={!visible}>{visible && children}</section></PluginSlot>;
 }
 // A full main-area page listed under "New chat"; children render only while the page route is active.
-export function PagePanel({ api, label, icon, order = 0, className = '', children }: {
-  api: PluginAPI; label: string; icon: string; order?: number; className?: string; children: ReactNode;
+export function PagePanel({ api, label, icon, order = 0, hidden = false, className = '', children }: {
+  api: PluginAPI; label: string; icon: string; order?: number; hidden?: boolean; className?: string; children: ReactNode;
 }) {
   const id = api.name;
   const snapshot = usePages();
-  useLayoutEffect(() => pages.register({ id, label, icon, order }), [id, label, icon, order]);
+  useLayoutEffect(() => pages.register({ id, label, icon, order, hidden }), [id, label, icon, order, hidden]);
   const visible = pages.current(snapshot)?.id === id;
   return <PluginSlot api={api} name="page"><section id={'gah-page-' + id} aria-label={label}
     className={'gah-page ' + className} hidden={!visible}>{visible && children}</section></PluginSlot>;
@@ -60,9 +60,10 @@ export function PagePanel({ api, label, icon, order = 0, className = '', childre
 export function PageNav({ fallback = false, onOpen }: { fallback?: boolean; onOpen?: () => void }) {
   const snapshot = usePages();
   useLayoutEffect(() => fallback ? undefined : pages.claimNav(), [fallback]);
-  if ((fallback && snapshot.navs > 0) || !snapshot.pages.length) return null;
+  const listed = snapshot.pages.filter(page => !page.hidden);
+  if ((fallback && snapshot.navs > 0) || !listed.length) return null;
   const current = pages.current(snapshot)?.id;
-  return <nav className="gah-page-nav" aria-label={T('\u63d2\u4ef6\u9875\u9762', 'Plugin pages')}>{snapshot.pages.map(page =>
+  return <nav className="gah-page-nav" aria-label={T('\u63d2\u4ef6\u9875\u9762', 'Plugin pages')}>{listed.map(page =>
     <button key={page.id} type="button" className={'side-item gah-page-link' + (current === page.id ? ' active' : '')}
       aria-current={current === page.id ? 'page' : undefined} data-page={page.id} data-gah-close=""
       onClick={() => { pages.open(page.id); onOpen?.(); }}><Icon name={page.icon} /><span>{page.label}</span></button>)}</nav>;

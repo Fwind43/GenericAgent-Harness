@@ -1,5 +1,5 @@
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { type PluginAPI, type Message, PluginSlot, Icon, T, errorText, defineReact, useHost, host, ProcessLog } from '@gah/sdk';
+import { type PluginAPI, PluginSlot, Icon, T, errorText, defineReact, useHost } from '@gah/sdk';
 
 // Right-hand workbench: file tree, file viewer/editor and Git changes for the current chat's
 // workspace, backed by /api/p/web-sidebar/{tree,file,search,git,diff}.
@@ -258,30 +258,13 @@ function DiffView({ api, root, path, tick, onClose }: { api: PluginAPI; root: Br
   </div>;
 }
 
-// Execution process of the chat's latest assistant run; the chat itself shows only speech.
-function Process({ messages }: { messages: Message[] }) {
-  let index = messages.length - 1;
-  while (index >= 0 && !(messages[index].role === 'assistant' && (messages[index].turns?.length || messages[index].partial))) index--;
-  const message = index >= 0 ? messages[index] : null;
-  const end = useRef<HTMLDivElement>(null);
-  useEffect(() => { if (message?.partial) host.loadMessages(index, index + 1); }, [message?.partial, index]);
-  const steps = message?.turns?.length ?? 0;
-  useEffect(() => { end.current?.scrollIntoView({ block: 'end' }); }, [steps, message?.status]);
-  if (!message) return <div className="gah-sb-empty">{T('\u6682\u65e0\u6267\u884c\u8fc7\u7a0b', 'No execution steps yet')}</div>;
-  return <div className="gah-sb-process">
-    <div className="gah-sb-process-head">{message.status === 'running' ? T('\u540e\u53f0\u5de5\u4f5c\u4e2d \u00b7 ', 'Working \u00b7 ') : T('\u4e0a\u6b21\u8fd0\u884c \u00b7 ', 'Last run \u00b7 ')}{steps}{T(' \u6b65', ' steps')}</div>
-    <ProcessLog message={message} />
-    <div ref={end} />
-  </div>;
-}
-
 function Sidebar({ api }: { api: PluginAPI }) {
   const { state } = useHost();
   const sid = state.session_id || '';
   const scope = state.scope;
   const running = !!state.running;
   const [open, setOpen] = useState(() => load(K_OPEN) === '1');
-  const [tab, setTab] = useState<'files' | 'git' | 'process'>('files');
+  const [tab, setTab] = useState<'files' | 'git'>('files');
   const [width, setWidth] = useState(() => clampW(Number(load(K_WIDTH)) || 400));
   const [view, setView] = useState<View | null>(null);
   const [selection, setSelection] = useState<BrowsingRoot | null>(null);
@@ -300,7 +283,7 @@ function Sidebar({ api }: { api: PluginAPI }) {
     setSelection({ sid, root: mode, project_id: mode === 'project' ? projectId : '' });
     setView(null); setTab('files'); setOpen(true);
   }, [sid, canLeave]);
-  const selectTab = (next: 'files' | 'git' | 'process') => {
+  const selectTab = (next: 'files' | 'git') => {
     if (next === tab || !canLeave()) return;
     setView(null); setTab(next);
   };
@@ -392,21 +375,20 @@ function Sidebar({ api }: { api: PluginAPI }) {
           <div className="gah-sb-tabs" role="tablist">
             <button type="button" role="tab" aria-selected={tab === 'files'} className={tab === 'files' ? 'on' : ''} onClick={() => selectTab('files')}>{T('\u6587\u4ef6', 'Files')}</button>
             <button type="button" role="tab" aria-selected={tab === 'git'} className={tab === 'git' ? 'on' : ''} onClick={() => selectTab('git')}>{T('\u53d8\u66f4', 'Changes')}</button>
-            <button type="button" role="tab" aria-selected={tab === 'process'} className={tab === 'process' ? 'on' : ''} onClick={() => selectTab('process')}>{T('\u8fc7\u7a0b', 'Process')}</button>
           </div>
           <span className="spacer" />
           <button type="button" className="gah-icon-btn" aria-label={T('\u5237\u65b0', 'Refresh')} title={T('\u5237\u65b0', 'Refresh')} onClick={() => setTick(t => t + 1)}><Icon name="refresh" /></button>
           <button type="button" className="gah-icon-btn" aria-label={T('\u5173\u95ed\u5de5\u4f5c\u53f0', 'Close workbench')} title={T('\u5173\u95ed\u5de5\u4f5c\u53f0', 'Close workbench')} onClick={toggleOpen}><Icon name="x" /></button>
         </div>
-        {tab !== 'process' && <div className="gah-sb-roots" role="group" aria-label={T('\u6d4f\u89c8\u76ee\u5f55', 'Browsing directory')}>
+        <div className="gah-sb-roots" role="group" aria-label={T('\u6d4f\u89c8\u76ee\u5f55', 'Browsing directory')}>
           <button type="button" aria-pressed={root.root === 'auto'} onClick={() => selectRoot('auto')}
             title={T('\u672a\u8bbe\u7f6e\u5de5\u4f5c\u76ee\u5f55\u65f6\u4f7f\u7528\u9879\u76ee\u76ee\u5f55', 'Use the project directory when no workspace is set')}>{T('\u81ea\u52a8', 'Auto')}</button>
           <button type="button" aria-pressed={root.root === 'workspace'} onClick={() => selectRoot('workspace')}>{T('\u5de5\u4f5c\u76ee\u5f55', 'Workspace')}</button>
           <button type="button" aria-pressed={root.root === 'project'} disabled={!projectId} title={project?.name}
             onClick={() => selectRoot('project', projectId)}>{T('\u9879\u76ee\u76ee\u5f55', 'Project directory')}</button>
-        </div>}
+        </div>
         <div className={'gah-sb-body' + (activeView ? ' viewing' : '')}>
-          {tab === 'process' ? <Process messages={state.messages ?? []} /> : tab === 'files'
+          {tab === 'files'
             ? <Files key={rootKey} api={api} root={root} tick={tick} active={activeView?.kind === 'file' ? activeView.path : ''} onOpen={path => openView('file', path)} />
             : <Changes key={rootKey} api={api} root={root} tick={tick} active={activeView?.kind === 'diff' ? activeView.path : ''} onOpen={path => openView('diff', path)} />}
           {activeView?.kind === 'file' ? <FileView key={rootKey + '\n' + activeView.path} api={api} root={root} path={activeView.path} tick={tick} leaveGuard={leaveGuard} onClose={() => setView(null)} /> : null}

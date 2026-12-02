@@ -1,5 +1,5 @@
-import { type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode, useEffect, useRef, useState } from 'react';
-import { type PluginAPI, type HostState, type Session, useHost, useDraftSessions, saved, save, T, Icon, confirmDialog, promptDialog, PluginSlot, PageNav, pages, useOperation, defineReact } from '@gah/sdk';
+import { type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode, Fragment, useEffect, useRef, useState } from 'react';
+import { type PluginAPI, type HostState, type Session, useHost, useDraftSessions, saved, save, T, Icon, confirmDialog, promptDialog, PluginSlot, PageNav, PagePanel, ProcessLog, pages, usePages, host, type Message, useOperation, defineReact } from '@gah/sdk';
 
 // Sidebar layout: projects first (each a collapsible group of its chats), then Recent:
 // every chat by recency, project chats tagged with their project name. A project is a durable identity; the workspace is
@@ -66,6 +66,26 @@ function nest(items: Session[]) {
 }
 // Pinned chats lead each list (most recently pinned first); the rest keep their order.
 const pinFirst = (items: Session[]) => [...items].sort((a, b) => (b.pinned || 0) - (a.pinned || 0));
+// The open chat's execution process (thinking, tools, sub-tasks) as a hidden page, entered from a
+// virtual sub-chat row under the chat itself; the chat shows only what the agent says.
+function ProcessPage({ messages }: { messages: Message[] }) {
+  const runs = messages.map((message, index) => ({ message, index })).filter(({ message }) => message.role === 'assistant' && (message.turns?.length || message.partial));
+  const partial = runs.filter(({ message }) => message.partial).map(({ index }) => index);
+  const first = partial.length ? Math.min(...partial) : -1, last = partial.length ? Math.max(...partial) : -1;
+  useEffect(() => { if (first >= 0) host.loadMessages(first, last + 1); }, [first, last]);
+  const end = useRef<HTMLDivElement>(null);
+  const tail = runs.at(-1)?.message, steps = tail?.turns?.length ?? 0;
+  useEffect(() => { end.current?.scrollIntoView({ block: 'end' }); }, [runs.length, steps, tail?.status]);
+  if (!runs.length) return <div className="gah-proc-empty">{T('\u6682\u65e0\u6267\u884c\u8fc7\u7a0b', 'No execution steps yet')}</div>;
+  return <div className="gah-proc">
+    {runs.map(({ message, index }, i) => <section key={index} className="gah-proc-run">
+      <div className="gah-proc-head">{message.status === 'running' ? T('\u540e\u53f0\u5de5\u4f5c\u4e2d', 'Working') : `${T('\u7b2c ', 'Run ')}${i + 1}${T(' \u8f6e', '')}`} \u00b7 {message.turns?.length ?? 0}{T(' \u6b65', ' steps')}</div>
+      <ProcessLog message={message} />
+    </section>)}
+    <div ref={end} />
+  </div>;
+}
+
 export function Sessions({ api }: { api: PluginAPI }) {
   const { state } = useHost(), { busy, run } = useOperation(api, !!state.parallel_runs);
   const drafts = useDraftSessions();
@@ -207,6 +227,8 @@ export function Sessions({ api }: { api: PluginAPI }) {
   const conductorKids = conductorState?.children ?? {};
   // Chats in Conductor mode get a small baton mark so they stand out in the list.
   const conductorOn = new Set<string>(conductorState?.enabled ?? []);
+  const procOpen = pages.current(usePages())?.id === api.name;
+  const hasProcess = (state.messages ?? []).some(m => m.role === 'assistant' && (m.turns?.length || m.partial));
   const openPath = new Set<string>(state.session_id ? [state.session_id] : []);
   { const all = new Map((state.sessions ?? []).map(s => [s.id, s] as const));
     for (let s = all.get(state.session_id ?? ''); s?.parent_id && !openPath.has(s.parent_id); s = all.get(s.parent_id)) openPath.add(s.parent_id); }
@@ -259,7 +281,8 @@ export function Sessions({ api }: { api: PluginAPI }) {
     const unread = !status && !!session.unread && !session.parent_id && session.id !== state.session_id;
     // The open chat shows its draft in the composer; other rows flag unsent text or attachments.
     const draft = session.id !== state.session_id && drafts.has(session.id);
-    return <div key={session.id} className={`gah-sess-row${session.id === (target || state.session_id) ? ' current' : ''}${status ? ' running' : ''}${sub ? ' sub-running' : ''}${unread ? ' unread' : ''}${depth ? ' child' : ''}${kids ? ' parent' : ''}${menuOpen ? ' menu-open' : ''}`} style={depth ? { '--gah-depth': depth } as CSSProperties : undefined} role="listitem">
+    const proc = session.id === state.session_id && !target && hasProcess;
+    return <Fragment key={session.id}><div className={`gah-sess-row${session.id === (target || state.session_id) ? ' current' : ''}${status ? ' running' : ''}${sub ? ' sub-running' : ''}${unread ? ' unread' : ''}${depth ? ' child' : ''}${kids ? ' parent' : ''}${menuOpen ? ' menu-open' : ''}`} style={depth ? { '--gah-depth': depth } as CSSProperties : undefined} role="listitem">
       <button type="button" className="gah-sess-open" disabled={busy && !target} aria-busy={session.id === target || undefined} data-gah-close="" onClick={() => void openChat(session, recent)} title={[label(session), project && `${T('\u9879\u76ee', 'Project')}: ${project}`, session.workspace && `${T('\u5de5\u4f5c\u533a', 'Workspace')}: ${session.workspace}`, stamp(session.updated)].filter(Boolean).join('\n')}>
         {session.pinned ? <span className="gah-sess-pin" aria-label={T('\u5df2\u7f6e\u9876', 'Pinned')}><Icon name="pin" /></span> : null}{conductorOn.has(session.id) ? <span className="gah-sess-conductor" title={T('\u6307\u6325\u5bb6\u4f1a\u8bdd', 'Conductor chat')} aria-label={T('\u6307\u6325\u5bb6\u4f1a\u8bdd', 'Conductor chat')}><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M3 3.5h4M3 8h10M3 12.5h6" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" fill="none" /><circle cx="11" cy="3.5" r="1.6" fill="currentColor" /><circle cx="12" cy="12.5" r="1.6" fill="currentColor" /></svg></span> : null}<span className="gah-sess-title">{depth ? label(session).replace(/^\u25b8\s*/, '') : label(session)}</span>{tag && <span className="gah-sess-tag">{tag}</span>}
         {draft && <span className="gah-sess-draft" title={T('\u6709\u672a\u53d1\u9001\u7684\u8349\u7a3f', 'Unsent draft')}>{T('\u8349\u7a3f', 'Draft')}</span>}
@@ -286,7 +309,12 @@ export function Sessions({ api }: { api: PluginAPI }) {
         onKeyDown={event => { if (event.key === 'Escape') setMoving(''); }} onBlur={() => setMoving('')}
         onChange={event => { const target = event.target.value; setMoving(''); void scoped({ action: 'move', session_id: session.id, project_id: target }, false); }}>
         <option value="">{T('\u65e0\u9879\u76ee', 'No project')}</option>{projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select>}
-    </div>;
+    </div>
+    {proc && <div className={`gah-sess-row child gah-sess-proc${procOpen ? ' current' : ''}${status ? ' running' : ''}`} style={{ '--gah-depth': depth + 1 } as CSSProperties} role="listitem">
+      <button type="button" className="gah-sess-open" data-gah-close="" aria-current={procOpen ? 'page' : undefined} onClick={() => pages.open(api.name)} title={T('\u67e5\u770b\u672c\u4f1a\u8bdd\u7684\u6267\u884c\u8fc7\u7a0b\uff08\u601d\u8003\u3001\u5de5\u5177\u3001\u5b50\u4efb\u52a1\uff09', "This chat's execution process (thinking, tools, sub-tasks)")}>
+        <span className="gah-sess-title">{T('\u6267\u884c\u8fc7\u7a0b', 'Process')}</span>
+        {status && <span className={`gah-sess-status ${status}`} aria-hidden="true" />}</button>
+    </div>}</Fragment>;
   };
   // Long groups show the latest few (plus the open chat); searching always shows every match.
   const list = (key: string, items: Session[], home: string | undefined, limit: number, recent = false) => {
@@ -373,7 +401,8 @@ export function Sessions({ api }: { api: PluginAPI }) {
     },
   };
   const shownSections = layout.order.filter(key => layout.sections[key].show);
-  return <PluginSlot api={api} name="sidebar"><div className="gah-sessions" hidden={!state.sessions}>
+  return <><PagePanel api={api} label={T('\u6267\u884c\u8fc7\u7a0b', 'Process')} icon="cpu" hidden className="gah-proc-page"><ProcessPage messages={state.messages ?? []} /></PagePanel>
+  <PluginSlot api={api} name="sidebar"><div className="gah-sessions" hidden={!state.sessions}>
     <button type="button" className="side-item gah-sess-new" disabled={busy} title={T('\u65b0\u5efa\u672a\u7ed1\u5b9a\u9879\u76ee\u7684\u5bf9\u8bdd', 'New chat without a project')} data-gah-close="" onClick={() => void act('new')}><Icon name="pen" />{T('\u65b0\u4f1a\u8bdd', 'New chat')}</button><PageNav />
     <input type="search" className="gah-sess-search" value={query} placeholder={T('\u641c\u7d22\u4f1a\u8bdd', 'Search chats')} aria-label={T('\u641c\u7d22\u4f1a\u8bdd', 'Search chats')} onChange={event => setQuery(event.target.value)} onKeyDown={event => { if (event.key === 'Escape') setQuery(''); }} />
     <div className="gah-sess-list" aria-label={T('\u4f1a\u8bdd\u5217\u8868', 'Chats')}>
@@ -381,7 +410,7 @@ export function Sessions({ api }: { api: PluginAPI }) {
         {shownSections.map(key => sections[key]())}
         {!shownSections.length && <div className="gah-sess-empty">{T('\u6240\u6709\u5206\u533a\u5df2\u9690\u85cf', 'All sections are hidden')} <button type="button" className="gah-sess-more" onClick={() => updateLayout(old => ({ ...old, sections: Object.fromEntries(SECTION_KEYS.map(k => [k, { ...old.sections[k], show: true }])) as Layout['sections'] }))}>{T('\u5168\u90e8\u663e\u793a', 'Show all')}</button></div>}
       </> : <div className="gah-sess-items flat" role="list">{pinFirst((state.sessions ?? []).filter(s => !tucked(s) && (!q || label(s).toLowerCase().includes(q)))).map(s => row(s, 0))}</div>}
-    </div></div></PluginSlot>;
+    </div></div></PluginSlot></>;
 }
 
 defineReact('web-sessions', Sessions);

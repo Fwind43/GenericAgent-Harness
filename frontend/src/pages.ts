@@ -3,7 +3,8 @@ import { useSyncExternalStore } from 'react';
 // Plugin pages: full main-area routes listed under "New chat" in the sidebar.
 // The active page lives in the URL hash (#/p/<id>) so reload and back/forward work;
 // an empty hash (or an unregistered id) shows the chat.
-export type Page = { id: string; label: string; icon: string; order?: number };
+// hidden pages are routable but left out of PageNav; their plugin provides its own entry.
+export type Page = { id: string; label: string; icon: string; order?: number; hidden?: boolean };
 type Snapshot = { active: string; pages: readonly Page[]; navs: number };
 const PREFIX = '#/p/';
 const fromHash = () => {
