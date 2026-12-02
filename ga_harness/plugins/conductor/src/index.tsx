@@ -503,7 +503,7 @@ function ProcessHistory({ messages }: { messages: Message[] }) {
   if (!runs.length) return <div className="gah-proc-empty">{T('\u6682\u65e0\u6267\u884c\u8fc7\u7a0b', 'No execution steps yet')}</div>;
   return <div className="gah-proc">
     {runs.map(({ message, index }, i) => <section key={index} className="gah-proc-run">
-      <div className="gah-proc-head">{message.status === 'running' ? T('\u540e\u53f0\u5de5\u4f5c\u4e2d', 'Working') : `${T('\u7b2c ', 'Run ')}${i + 1}${T(' \u8f6e', '')}`} \u00b7 {message.turns?.length ?? 0}{T(' \u6b65', ' steps')}</div>
+      <div className="gah-proc-head">{message.status === 'running' ? T('\u540e\u53f0\u5de5\u4f5c\u4e2d', 'Working') : `${T('\u7b2c ', 'Run ')}${i + 1}${T(' \u8f6e', '')}`} · {message.turns?.length ?? 0}{T(' \u6b65', ' steps')}</div>
       <ProcessLog message={message} />
     </section>)}
     <div ref={end} />

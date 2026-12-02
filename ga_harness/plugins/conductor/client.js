@@ -562,7 +562,7 @@
         return /* @__PURE__ */ jsxRuntime.jsxs("section", { className: "gah-proc-run", children: [
           /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-proc-head", children: [
             message.status === "running" ? sdk.T("后台工作中", "Working") : `${sdk.T("第 ", "Run ")}${i + 1}${sdk.T(" 轮", "")}`,
-            " \\u00b7 ",
+            " · ",
             ((_a2 = message.turns) == null ? void 0 : _a2.length) ?? 0,
             sdk.T(" 步", " steps")
           ] }),
