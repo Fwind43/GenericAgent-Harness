@@ -272,23 +272,16 @@ var GAHPlugin_web_sessions = (function(exports, jsxRuntime, react, sdk) {
     }
     const q = query.trim().toLowerCase();
     const conductorState = state.conductor;
-    const conductorKids = (conductorState == null ? void 0 : conductorState.children) ?? {};
     const conductorOn = new Set((conductorState == null ? void 0 : conductorState.enabled) ?? []);
     const procOpen = ((_a = sdk.pages.current(sdk.usePages())) == null ? void 0 : _a.id) === api.name;
     const hasProcess = (state.messages ?? []).some((m) => {
       var _a2;
       return m.role === "assistant" && (((_a2 = m.turns) == null ? void 0 : _a2.length) || m.partial);
     });
-    const openPath = new Set(state.session_id ? [state.session_id] : []);
-    {
-      const all = new Map((state.sessions ?? []).map((s) => [s.id, s]));
-      for (let s = all.get(state.session_id ?? ""); (s == null ? void 0 : s.parent_id) && !openPath.has(s.parent_id); s = all.get(s.parent_id)) openPath.add(s.parent_id);
-    }
-    const tucked = (s) => !q && Object.prototype.hasOwnProperty.call(conductorKids, s.id) && !openPath.has(s.id);
     const known = new Set(projects.map((p) => p.id)), byProject = /* @__PURE__ */ new Map(), recentAll = [];
     const projectName = new Map(projects.map((p) => [p.id, p.name]));
     for (const s of state.sessions ?? []) {
-      if (tucked(s) || q && !label(s).toLowerCase().includes(q) && !(s.workspace ?? "").toLowerCase().includes(q)) continue;
+      if (q && !label(s).toLowerCase().includes(q) && !(s.workspace ?? "").toLowerCase().includes(q)) continue;
       recentAll.push(s);
       if (s.project_id && known.has(s.project_id)) byProject.set(s.project_id, [...byProject.get(s.project_id) ?? [], s]);
     }
@@ -584,7 +577,7 @@ var GAHPlugin_web_sessions = (function(exports, jsxRuntime, react, sdk) {
             " ",
             /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sess-more", onClick: () => updateLayout((old) => ({ ...old, sections: Object.fromEntries(SECTION_KEYS.map((k) => [k, { ...old.sections[k], show: true }])) })), children: sdk.T("全部显示", "Show all") })
           ] })
-        ] }) : /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sess-items flat", role: "list", children: pinFirst((state.sessions ?? []).filter((s) => !tucked(s) && (!q || label(s).toLowerCase().includes(q)))).map((s) => row(s, 0)) }) })
+        ] }) : /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sess-items flat", role: "list", children: pinFirst((state.sessions ?? []).filter((s) => !q || label(s).toLowerCase().includes(q))).map((s) => row(s, 0)) }) })
       ] }) })
     ] });
   }
