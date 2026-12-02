@@ -779,8 +779,17 @@ Function RestorePreviousInstallLocation
   ${EndIf}
 
   ReadRegStr $PreviousInstallDir SHCTX "${MANUPRODUCTKEY}" ""
-  StrCmp $PreviousInstallDir "" +2 0
-    StrCpy $INSTDIR $PreviousInstallDir
+  ${If} $PreviousInstallDir == ""
+    Return
+  ${EndIf}
+  ; Older installs could record the Electron directory here. Reusing it would trip the
+  ; NSIS_HOOK_PREINSTALL guard and a silent (/S) migration would abort without any UI.
+  ; Keep the default Tauri directory instead; the install section rewrites this key.
+  ${If} ${FileExists} "$PreviousInstallDir\ga-harness-desktop.exe"
+  ${OrIf} ${FileExists} "$PreviousInstallDir\Uninstall ga-harness-desktop.exe"
+    Return
+  ${EndIf}
+  StrCpy $INSTDIR $PreviousInstallDir
 FunctionEnd
 
 Function Skip
