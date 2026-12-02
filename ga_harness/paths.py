@@ -11,10 +11,16 @@ session store (channels, run queue, worldline) are siblings of that file, so the
 the same split. The single pre-split ``<home>/sessions.sqlite3`` is claimed once by the
 first GenericAgent folder that starts afterwards: it is copied (with its sibling
 databases) and left in place, and later folders start empty.
+
+A Tauri install that imported an Electron install keeps the import receipt next to its
+data (``<home>/../.electron-handoff``). When that import copied the GenericAgent folder
+(or recorded it under another spelling), the new folder's empty store inherits a copy of
+the original folder's history once; the original stays untouched.
 """
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -23,15 +29,30 @@ from pathlib import Path
 SESSION_FILE = "sessions.sqlite3"
 SESSION_SIBLINGS = ("channels.db", "run-queue.db", "worldline.db")
 CLAIM_MARK = ".legacy-claimed"
+HANDOFF_RECEIPT = ".electron-handoff"
 
 
 def home() -> Path:
     return Path(os.environ.get("GAH_HOME") or Path.home() / ".ga-harness").expanduser()
 
 
+def _plain(path: str) -> str:
+    """Drop a Windows verbatim prefix (``\\\\?\\``), as produced by Rust's canonicalize."""
+    path = os.fspath(path)
+    if path.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path[8:]
+    if path.startswith("\\\\?\\"):
+        return path[4:]
+    return path
+
+
+def _full(ga_root: str) -> str:
+    return os.path.normcase(os.path.abspath(_plain(ga_root)))
+
+
 def ga_key(ga_root: str) -> str:
     """Stable, readable folder name for a GenericAgent folder."""
-    full = os.path.normcase(os.path.abspath(ga_root))
+    full = _full(ga_root)
     name = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(full.rstrip("\\/")) or "ga")[:40]
     return f"{name}-{hashlib.sha1(full.encode('utf-8')).hexdigest()[:10]}"
 
@@ -66,10 +87,57 @@ def _claim_legacy(base: Path, target: Path) -> None:
         pass  # fall back to an empty per-folder store; the legacy file is untouched
 
 
+def _raw_key(ga_root: str) -> str:
+    """Key as computed before verbatim prefixes were stripped."""
+    full = os.path.normcase(os.path.abspath(ga_root))
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(full.rstrip("\\/")) or "ga")[:40]
+    return f"{name}-{hashlib.sha1(full.encode('utf-8')).hexdigest()[:10]}"
+
+
+def _imported_from(base: Path, ga_root: str) -> str | None:
+    """Original Electron GenericAgent folder when ``ga_root`` is the one it was imported as."""
+    try:
+        receipt = json.loads((base.parent / HANDOFF_RECEIPT).read_text(encoding="utf-8"))
+        old = receipt["gaRoot"]
+        mode = receipt.get("gaRootMode")
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    if not isinstance(old, str) or not old:
+        return None
+    expected = base.parent / "GenericAgent" if mode == "copy" else old
+    return old if _full(ga_root) == _full(str(expected)) else None
+
+
+def _inherit(base: Path, ga_root: str, target: Path) -> None:
+    folder = target.parent
+    if folder.exists():
+        return
+    sources = []
+    if _raw_key(ga_root) != folder.name:
+        sources.append(_raw_key(ga_root))
+    old = _imported_from(base, ga_root)
+    if old:
+        sources.append(ga_key(old))
+    for key in sources:
+        src = base / "sessions" / key
+        if key == folder.name or not (src / SESSION_FILE).is_file():
+            continue
+        tmp = folder.with_name(folder.name + ".inheriting")
+        try:
+            shutil.rmtree(tmp, ignore_errors=True)
+            shutil.copytree(src, tmp)
+            os.replace(tmp, folder)
+        except OSError:
+            shutil.rmtree(tmp, ignore_errors=True)
+            continue  # the source is untouched; fall through to an empty store
+        return
+
+
 def session_db(ga_root: str | None) -> Path:
     base = home()
     if not ga_root:
         return base / SESSION_FILE
     target = base / "sessions" / ga_key(ga_root) / SESSION_FILE
+    _inherit(base, ga_root, target)
     _claim_legacy(base, target)
     return target
