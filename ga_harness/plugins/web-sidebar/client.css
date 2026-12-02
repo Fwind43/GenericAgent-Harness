@@ -73,3 +73,6 @@
   .gah-sb{position:fixed;inset:0;width:auto !important;z-index:40;border-left:0}
   .gah-sb-resize{display:none}
 }
+.gah-sb-process{flex:1;min-height:0;overflow:auto;padding:8px 10px;font-size:13px}
+.gah-sb-process-head{position:sticky;top:-8px;z-index:1;margin:-8px -10px 6px;padding:6px 10px;background:var(--bg,inherit);border-bottom:1px solid var(--border);color:var(--muted,inherit);font-size:12px}
+.gah-sb-empty{padding:16px;color:var(--muted,inherit);font-size:13px;text-align:center}

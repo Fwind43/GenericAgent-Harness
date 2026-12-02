@@ -253,10 +253,9 @@ function SwarmWake({ m, text: rawText, steered }: { m?: Message; text?: string; 
 export const ChatMessage = memo(function ChatMessage({ index, ...props }: { message: Message; last: boolean; index?: number }) {
   return <MessageIndex.Provider value={index ?? null}><Slot name="message" props={props}><MessageView {...props} /></Slot></MessageIndex.Provider>;
 });
-// Conductor talk view: once the conductor speaks through ``conductor_say``, the chat
-// shows only that speech, the user's mid-run messages and the closing reply, in order;
-// every step (thinking, tools, dispatches) folds into one log at the bottom, which
-// doubles as the live "working" line while the run continues.
+// Chat view: the chat shows only what the agent says to the user -- ``conductor_say``
+// speech, the user's mid-run messages, notes and the closing reply, in order. Every step
+// (thinking, tools, dispatches) lives in the right-hand workbench via ``ProcessLog``.
 const SAY_TOOL = 'conductor_say';
 function sayText(tool: ToolCall): string {
   let args: unknown = tool.args;
@@ -295,11 +294,15 @@ function TalkBody({ m, turns, running, awaiting }: { m: Message; turns: Turn[]; 
   items.sort((a, b) => (a.at === b.at ? 0 : a.at - b.at) || a.order - b.order);
   return <>
     {items.map(item => <Fragment key={item.key}>{item.node}</Fragment>)}
-    <Disclosure className={'steps talk-steps' + (running ? ' running' : '')} initial={false} lazy={false} title={<>
-      <span className="process-dot" /><span>{running ? T('后台工作中 · ', 'Working in background · ') : T('后台过程 · ', 'Background work · ')}{turns.length}{T(' 步', ' steps')}</span>
-    </>}>{turns.map((turn, index) => <Step key={turn.turn ?? index} turn={turn} live={running && index === turns.length - 1} />)}</Disclosure>
+    {running && <div className="body working cursor" />}
   </>;
 }
+/** A run's execution steps (thinking, tools, replies); rendered by the workbench, not the chat. */
+export const ProcessLog = memo(function ProcessLog({ message: m }: { message: Message }) {
+  const turns = (m.turns ?? []).filter(Boolean), running = m.status === 'running';
+  return <div className="process-log">{turns.map((turn, index) =>
+    <Step key={turn.turn ?? index} turn={turn} live={running && index === turns.length - 1} />)}</div>;
+});
 const MessageView = memo(function MessageView({ message: m, last }: { message: Message; last: boolean }) {
   if (isConductorWake(m)) return <ConductorWake m={m} />;
   if (isSwarmWake(m)) return <SwarmWake m={m} />;
@@ -307,57 +310,15 @@ const MessageView = memo(function MessageView({ message: m, last }: { message: M
   // A terminal question is user-facing output, not a hidden execution step.
   const finalQuestion = !!fin && !['aborted', 'error'].includes(m.status ?? '')
     && fin.tools.some(t => window.GAHOutput.isAskUser(t.name) && (t.status !== 'done' || t.ok));
-  // Once the run has stopped, its last turn is the outcome the user sees, so it stays
-  // visible even when it ended on a tool call; only a live turn stays folded in the steps.
-  const finalTurn = fin && ((!fin.tools.length && fin.reply) || finalQuestion
-    || (!running && (fin.reply || fin.tools.length || fin.thinking))) ? fin : null;
-  const steps = finalTurn ? turns.slice(0, -1) : turns;
   const reply = (fin ? fin.reply : m.text) || '';
   const awaiting = last && finalQuestion;
-  // A note records the last turn started when it was delivered, so it belongs after
-  // that turn. Steps are split into separate collapsible groups around notes, which
-  // keeps the order intact and the notes visible when the steps are collapsed.
-  const notes = (m.notes ?? []).map((note, i) => ({ note, i, at: typeof note.turn === 'number' ? note.turn : Infinity }));
-  const groups: { steps: Turn[]; notes: typeof notes }[] = [{ steps: [], notes: [] }];
-  let pending = notes.slice();
-  for (const step of steps) {
-    const before = pending.filter(n => n.at < (step.turn ?? 0));
-    if (before.length) {
-      groups.at(-1)!.notes.push(...before);
-      pending = pending.filter(n => !before.includes(n));
-      groups.push({ steps: [], notes: [] });
-    }
-    groups.at(-1)!.steps.push(step);
-  }
-  // Notes delivered during the final answer (e.g. the run's file-change summary) follow it.
-  const finalAt = finalTurn ? finalTurn.turn ?? Infinity : !running && fin?.reply ? -Infinity : Infinity;
-  const after = pending.filter(n => n.at >= finalAt);
-  groups.at(-1)!.notes.push(...pending.filter(n => !after.includes(n)));
-  const talk = m.role === 'assistant' && turns.some(t => t.tools.some(tool => tool.name === SAY_TOOL));
   return <div className={'msg ' + m.role}>
     {m.role === 'assistant' && <div className="meta"><span className="dot" /><span className="assistant-name">GenericAgent</span>
       {m.model?.trim() && <span className="model-name" title={T('使用的模型：', 'Model used: ') + m.model}>{m.model}</span>}
       {m.reasoning_effort?.trim() && <span className="reasoning-effort" title={T('本条回复的思考强度：', 'Reasoning effort for this reply: ') + m.reasoning_effort.trim()}>{m.reasoning_effort.trim()}</span>}
       <MessageTime message={m} />
     </div>}
-    {m.role === 'user' ? <>{m.source === 'conductor' && <div className="msg-source conductor">{T('来自指挥家', 'From Conductor')}</div>}<MessageAttachments items={m.attachments} />{m.text ? <div className="body">{m.text}</div> : null}<MessageTime message={m} /></> : talk ? <TalkBody m={m} turns={turns} running={running} awaiting={awaiting} /> : turns.length ? <>
-      {groups.map((group, g) => {
-        const tail = g === groups.length - 1, active = running && tail;
-        return <Fragment key={g}>
-          {!!group.steps.length && <Disclosure className={'steps' + (active ? ' running' : '')} initial={active} lazy={false} title={<>
-            <span className="process-dot" /><span>{active ? T('执行中 · ', 'Working · ') : T('执行过程 · ', 'Steps · ')}{group.steps.length}{T(' 步', ' steps')}</span>
-          </>}>{group.steps.map((turn, index) => <Step key={turn.turn} turn={turn} live={active && !finalTurn && index === group.steps.length - 1} />)}</Disclosure>}
-          {group.notes.map(n => <Note key={n.i} note={n.note} />)}
-        </Fragment>;
-      })}
-      {finalTurn ? <><div className="final-step-label"><span className="no">{T('步骤 ', 'Step ')}{finalTurn.turn ?? turns.length}</span>
-        {titleOf(finalTurn) && <span className="ttl" title={titleOf(finalTurn)}>{titleOf(finalTurn)}</span>}<Tokens usage={finalTurn.usage} /></div>
-        <Thinking text={finalTurn.thinking} stream={running} /><Summary text={summaryOf(finalTurn)} />
-        {finalTurn.reply && <Markdown text={finalTurn.reply} stream={running} className={'body' + (running && !finalTurn.tools.length ? ' cursor' : '')} />}
-        {finalTurn.tools.map((tool, index) => <Tool key={tool.id || index} tool={tool} turn={finalTurn.turn} position={index} awaiting={awaiting && window.GAHOutput.isAskUser(tool.name)} />)}
-      </> : running ? <div className="body working cursor" /> : fin?.reply ? <><Summary text={summaryOf(fin)} /><Markdown text={fin.reply} /></> : null}
-      {after.map(n => <Note key={n.i} note={n.note} />)}
-    </> : <Markdown text={m.text || ''} stream={running} className={'body' + (running ? ' cursor' : '')} />}
+    {m.role === 'user' ? <>{m.source === 'conductor' && <div className="msg-source conductor">{T('来自指挥家', 'From Conductor')}</div>}<MessageAttachments items={m.attachments} />{m.text ? <div className="body">{m.text}</div> : null}<MessageTime message={m} /></> : turns.length ? <TalkBody m={m} turns={turns} running={running} awaiting={awaiting} /> : <Markdown text={m.text || ''} stream={running} className={'body' + (running ? ' cursor' : '')} />}
     {m.role === 'assistant' && <div className="message-actions">
       <MessageStats m={m} turns={turns} />
       {reply && !running && <CopyButton text={reply} label={T('复制回复', 'Copy reply')} />}

@@ -366,6 +366,31 @@
       ] })
     ] });
   }
+  function Process({ messages }) {
+    var _a, _b;
+    let index = messages.length - 1;
+    while (index >= 0 && !(messages[index].role === "assistant" && (((_a = messages[index].turns) == null ? void 0 : _a.length) || messages[index].partial))) index--;
+    const message = index >= 0 ? messages[index] : null;
+    const end = react.useRef(null);
+    react.useEffect(() => {
+      if (message == null ? void 0 : message.partial) sdk.host.loadMessages(index, index + 1);
+    }, [message == null ? void 0 : message.partial, index]);
+    const steps = ((_b = message == null ? void 0 : message.turns) == null ? void 0 : _b.length) ?? 0;
+    react.useEffect(() => {
+      var _a2;
+      (_a2 = end.current) == null ? void 0 : _a2.scrollIntoView({ block: "end" });
+    }, [steps, message == null ? void 0 : message.status]);
+    if (!message) return /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sb-empty", children: sdk.T("暂无执行过程", "No execution steps yet") });
+    return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sb-process", children: [
+      /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sb-process-head", children: [
+        message.status === "running" ? sdk.T("后台工作中 · ", "Working · ") : sdk.T("上次运行 · ", "Last run · "),
+        steps,
+        sdk.T(" 步", " steps")
+      ] }),
+      /* @__PURE__ */ jsxRuntime.jsx(sdk.ProcessLog, { message }),
+      /* @__PURE__ */ jsxRuntime.jsx("div", { ref: end })
+    ] });
+  }
   function Sidebar({ api }) {
     const { state } = sdk.useHost();
     const sid = state.session_id || "";
@@ -509,13 +534,14 @@
         /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sb-head", children: [
           /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sb-tabs", role: "tablist", children: [
             /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", role: "tab", "aria-selected": tab === "files", className: tab === "files" ? "on" : "", onClick: () => selectTab("files"), children: sdk.T("文件", "Files") }),
-            /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", role: "tab", "aria-selected": tab === "git", className: tab === "git" ? "on" : "", onClick: () => selectTab("git"), children: sdk.T("变更", "Changes") })
+            /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", role: "tab", "aria-selected": tab === "git", className: tab === "git" ? "on" : "", onClick: () => selectTab("git"), children: sdk.T("变更", "Changes") }),
+            /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", role: "tab", "aria-selected": tab === "process", className: tab === "process" ? "on" : "", onClick: () => selectTab("process"), children: sdk.T("过程", "Process") })
           ] }),
           /* @__PURE__ */ jsxRuntime.jsx("span", { className: "spacer" }),
           /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-icon-btn", "aria-label": sdk.T("刷新", "Refresh"), title: sdk.T("刷新", "Refresh"), onClick: () => setTick((t) => t + 1), children: /* @__PURE__ */ jsxRuntime.jsx(sdk.Icon, { name: "refresh" }) }),
           /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-icon-btn", "aria-label": sdk.T("关闭工作台", "Close workbench"), title: sdk.T("关闭工作台", "Close workbench"), onClick: toggleOpen, children: /* @__PURE__ */ jsxRuntime.jsx(sdk.Icon, { name: "x" }) })
         ] }),
-        /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sb-roots", role: "group", "aria-label": sdk.T("浏览目录", "Browsing directory"), children: [
+        tab !== "process" && /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sb-roots", role: "group", "aria-label": sdk.T("浏览目录", "Browsing directory"), children: [
           /* @__PURE__ */ jsxRuntime.jsx(
             "button",
             {
@@ -540,7 +566,7 @@
           )
         ] }),
         /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sb-body" + (activeView ? " viewing" : ""), children: [
-          tab === "files" ? /* @__PURE__ */ jsxRuntime.jsx(Files, { api, root, tick, active: (activeView == null ? void 0 : activeView.kind) === "file" ? activeView.path : "", onOpen: (path) => openView("file", path) }, rootKey) : /* @__PURE__ */ jsxRuntime.jsx(Changes, { api, root, tick, active: (activeView == null ? void 0 : activeView.kind) === "diff" ? activeView.path : "", onOpen: (path) => openView("diff", path) }, rootKey),
+          tab === "process" ? /* @__PURE__ */ jsxRuntime.jsx(Process, { messages: state.messages ?? [] }) : tab === "files" ? /* @__PURE__ */ jsxRuntime.jsx(Files, { api, root, tick, active: (activeView == null ? void 0 : activeView.kind) === "file" ? activeView.path : "", onOpen: (path) => openView("file", path) }, rootKey) : /* @__PURE__ */ jsxRuntime.jsx(Changes, { api, root, tick, active: (activeView == null ? void 0 : activeView.kind) === "diff" ? activeView.path : "", onOpen: (path) => openView("diff", path) }, rootKey),
           (activeView == null ? void 0 : activeView.kind) === "file" ? /* @__PURE__ */ jsxRuntime.jsx(FileView, { api, root, path: activeView.path, tick, leaveGuard, onClose: () => setView(null) }, rootKey + "\n" + activeView.path) : null,
           (activeView == null ? void 0 : activeView.kind) === "diff" ? /* @__PURE__ */ jsxRuntime.jsx(DiffView, { api, root, path: activeView.path, tick, onClose: () => setView(null) }, rootKey + "\n" + activeView.path) : null
         ] })
