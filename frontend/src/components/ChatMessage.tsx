@@ -257,14 +257,16 @@ export const ChatMessage = memo(function ChatMessage({ index, ...props }: { mess
 // speech, the user's mid-run messages, notes and the closing reply, in order. Every step
 // (thinking, tools, dispatches) lives in the right-hand workbench via ``ProcessLog``.
 const SAY_TOOL = 'conductor_say';
+const FINISH_TOOL = 'conductor_finish';
 function sayText(tool: ToolCall): string {
   let args: unknown = tool.args;
   if (typeof args === 'string') { try { args = JSON.parse(args); } catch { return ''; } }
   const text = args && typeof args === 'object' ? (args as { text?: unknown }).text : null;
   return typeof text === 'string' ? text : '';
 }
-function TalkBody({ m, turns, running, awaiting }: { m: Message; turns: Turn[]; running: boolean; awaiting: boolean }) {
-  const items: { at: number; order: number; key: string; node: ReactNode }[] = [];
+type TalkItem = { at: number; order: number; key: string; node: ReactNode };
+function talkItems(m: Message, turns: Turn[], running: boolean, awaiting: boolean): TalkItem[] {
+  const items: TalkItem[] = [];
   const norm = (t: string) => t.split(/\s+/).filter(Boolean).join(' ');
   const said = new Set<string>();
   turns.forEach((turn, index) => {
@@ -274,6 +276,13 @@ function TalkBody({ m, turns, running, awaiting }: { m: Message; turns: Turn[]; 
       if (text) said.add(norm(text));
       if (text) items.push({ at, order: 1, key: `say-${at}-${i}`, node: <Markdown text={text} className="body talk-say" /> });
     });
+    // Words written alongside conductor_finish are the closing message to the user.
+    const closing = turn.reply?.trim() || '';
+    if (closing && index < turns.length - 1 && turn.tools.length && turn.tools.every(tool => tool.name === FINISH_TOOL)
+      && !said.has(norm(closing))) {
+      said.add(norm(closing));
+      items.push({ at, order: 1, key: `finish-${at}`, node: <Markdown text={closing} className="body talk-say" /> });
+    }
   });
   (m.notes ?? []).forEach((note, i) => {
     const at = typeof note.turn === 'number' ? note.turn : Infinity;
@@ -292,6 +301,9 @@ function TalkBody({ m, turns, running, awaiting }: { m: Message; turns: Turn[]; 
       node: <Tool tool={tool} turn={fin.turn} position={i} awaiting /> });
   });
   items.sort((a, b) => (a.at === b.at ? 0 : a.at - b.at) || a.order - b.order);
+  return items;
+}
+function TalkBody({ items, running }: { items: TalkItem[]; running: boolean }) {
   return <>
     {items.map(item => <Fragment key={item.key}>{item.node}</Fragment>)}
     {running && <div className="body working cursor" />}
@@ -312,13 +324,16 @@ const MessageView = memo(function MessageView({ message: m, last }: { message: M
     && fin.tools.some(t => window.GAHOutput.isAskUser(t.name) && (t.status !== 'done' || t.ok));
   const reply = (fin ? fin.reply : m.text) || '';
   const awaiting = last && finalQuestion;
+  const items = m.role === 'assistant' && turns.length ? talkItems(m, turns, running, awaiting) : null;
+  // No bubble until the agent actually says something; the work itself lives in the workbench.
+  if (items && !items.length && m.status !== 'aborted' && m.status !== 'error') return null;
   return <div className={'msg ' + m.role}>
     {m.role === 'assistant' && <div className="meta"><span className="dot" /><span className="assistant-name">GenericAgent</span>
       {m.model?.trim() && <span className="model-name" title={T('使用的模型：', 'Model used: ') + m.model}>{m.model}</span>}
       {m.reasoning_effort?.trim() && <span className="reasoning-effort" title={T('本条回复的思考强度：', 'Reasoning effort for this reply: ') + m.reasoning_effort.trim()}>{m.reasoning_effort.trim()}</span>}
       <MessageTime message={m} />
     </div>}
-    {m.role === 'user' ? <>{m.source === 'conductor' && <div className="msg-source conductor">{T('来自指挥家', 'From Conductor')}</div>}<MessageAttachments items={m.attachments} />{m.text ? <div className="body">{m.text}</div> : null}<MessageTime message={m} /></> : turns.length ? <TalkBody m={m} turns={turns} running={running} awaiting={awaiting} /> : <Markdown text={m.text || ''} stream={running} className={'body' + (running ? ' cursor' : '')} />}
+    {m.role === 'user' ? <>{m.source === 'conductor' && <div className="msg-source conductor">{T('来自指挥家', 'From Conductor')}</div>}<MessageAttachments items={m.attachments} />{m.text ? <div className="body">{m.text}</div> : null}<MessageTime message={m} /></> : items ? <TalkBody items={items} running={running} /> : <Markdown text={m.text || ''} stream={running} className={'body' + (running ? ' cursor' : '')} />}
     {m.role === 'assistant' && <div className="message-actions">
       <MessageStats m={m} turns={turns} />
       {reply && !running && <CopyButton text={reply} label={T('复制回复', 'Copy reply')} />}
