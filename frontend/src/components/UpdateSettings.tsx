@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { T } from '../i18n';
+import { T, language } from '../i18n';
 import { settings, useSettings } from '../settings';
 
 // Built-in "Updates" settings section. Only exists inside the desktop shell, where the
@@ -38,6 +38,51 @@ const api = desktop?.updates;
 const ACTIVE = new Set(['checking', 'downloading', 'verifying', 'installing']);
 const mb = (n: number) => (n / 1048576).toFixed(1) + ' MB';
 const clock = (t: number) => new Date(t).toLocaleTimeString();
+
+// Shell updaters (Tauri and Electron) log in English; show the activity log in the UI language.
+const LOG_ZH: [RegExp, (...m: string[]) => string][] = [
+  [/^Checking update\.json on GitHub$/, () => '正在从 GitHub 检查 update.json'],
+  [/^Checking update\.json via mirror (.+)$/, (_, m) => `正在通过镜像 ${m} 检查 update.json`],
+  [/^Checking for updates \((background|manual)\) via (.+)$/, (_, k, m) => `正在${k === 'background' ? '后台' : '手动'}检查更新（${m === 'GitHub' ? 'GitHub' : '镜像 ' + m}）`],
+  [/^Native update feed: (.+)$/, (_, e) => `桌面壳更新源不可用：${e}`],
+  [/^Code (\S+) is already installed; restart to apply$/, (_, v) => `代码 ${v} 已安装，重启后生效`],
+  [/^Code (\S+) is available \(running code (\S+), shell (\S+)\)$/, (_, v, c, s) => `代码 ${v} 可更新（当前代码 ${c}，桌面壳 ${s}）`],
+  [/^Release (\S+) requires desktop shell (\S+); current shell is (\S+)$/, (_, v, m, s) => `版本 ${v} 需要桌面壳 ${m} 或更高，当前桌面壳为 ${s}`],
+  [/^Code is up to date: latest release is (\S+), running code (\S+)$/, (_, v, c) => `代码已是最新：最新版本 ${v}，当前代码 ${c}`],
+  [/^Up to date: latest release is (\S+), running code (\S+), shell (\S+)$/, (_, v, c, s) => `已是最新：最新版本 ${v}，当前代码 ${c}，桌面壳 ${s}`],
+  [/^Desktop shell (\S+) can be updated in place \(current (\S+)\)$/, (_, v, c) => `桌面壳 ${v} 可直接更新（当前 ${c}）`],
+  [/^Desktop shell (\S+) needs the desktop installer \(current (\S+)\)$/, (_, v, c) => `桌面壳 ${v} 需要下载安装包更新（当前 ${c}）`],
+  [/^Desktop shell (\S+) is recommended; running (\S+)\. .*$/, (_, v, c) => `推荐升级桌面壳到 ${v}（当前 ${c}），请使用单独的桌面壳更新操作`],
+  [/^Downloading code (\S+) \((.+)\)$/, (_, v, n) => `正在下载代码 ${v}（${n}）`],
+  [/^Downloading installer (\S+)$/, (_, v) => `正在下载安装包 ${v}`],
+  [/^Downloading (.+)$/, (_, u) => `正在下载 ${u}`],
+  [/^Download cancelled$/, () => '已取消下载'],
+  [/^Cancelling the download$/, () => '正在取消下载'],
+  [/^Code (\S+) verified and installed; restart to apply$/, (_, v) => `代码 ${v} 已校验并安装，重启后生效`],
+  [/^Version (\S+) installed; restart to use it$/, (_, v) => `版本 ${v} 已安装，重启后生效`],
+  [/^Opening the release page to download the desktop installer$/, () => '正在打开发布页下载桌面安装包'],
+  [/^Opened the release page$/, () => '已打开发布页'],
+  [/^Desktop shell (\S+) downloaded and verified; installing$/, (_, v) => `桌面壳 ${v} 已下载并校验，正在安装`],
+  [/^Downloaded (.+); verifying SHA-256$/, (_, n) => `已下载 ${n}，正在校验 SHA-256`],
+  [/^Downloaded (.+); extracting (.+)$/, (_, n, f) => `已下载 ${n}，正在解压 ${f}`],
+  [/^Checksum OK; extracting the app bundle$/, () => '校验通过，正在解压应用包'],
+  [/^(?:App|Installer) (\S+) downloaded; restart to install it$/, (_, v) => `${v} 已下载，重启后安装`],
+  [/^Restarting to apply (\S+)$/, (_, v) => `正在重启以应用 ${v}`],
+  [/^Postponed (\S+)$/, (_, v) => `已推迟 ${v}`],
+  [/^Version (\S+) ships the Tauri app; switching automatically$/, (_, v) => `版本 ${v} 为 Tauri 版，正在自动切换`],
+  [/^Tauri installer saved to (.+)$/, (_, f) => `Tauri 安装包已保存到 ${f}`],
+  [/^Tauri installer unavailable: (.+)$/, (_, e) => `Tauri 安装包不可用：${e}`],
+  [/^Looking up the installer for this platform$/, () => '正在查找本平台的安装包'],
+  [/^Running from source: .*$/, () => '源码运行：更新仅适用于打包版本'],
+  [/^Settings saved: mirror (.+), auto check (on|off)$/, (_, m, a) => `设置已保存：镜像 ${m === 'GitHub (direct)' ? 'GitHub（直连）' : m}，自动检查${a === 'on' ? '开启' : '关闭'}`],
+  [/^Update failed: (.+)$/s, (_, e) => `更新失败：${e}`],
+  [/^Install failed: (.+)$/s, (_, e) => `安装失败：${e}`],
+];
+const logText = (msg: string) => {
+  if (language !== 'zh') return msg;
+  for (const [re, f] of LOG_ZH) { const m = re.exec(msg); if (m) return f(...m); }
+  return msg;
+};
 
 function phaseText(s: UpdateState) {
   switch (s.phase) {
@@ -224,7 +269,7 @@ export function UpdateSettings() {
           <div className="gah-update-log-head"><strong>{T('更新日志', 'Activity')}</strong><span>{s.log.length}</span></div>
           <div className="gah-update-log" ref={logRef}>
             {s.log.length ? s.log.map((l, i) => <div key={i} className={'gah-update-line ' + l.level}>
-              <time>{clock(l.t)}</time><span>{l.msg}</span></div>) : <div className="gah-update-empty">{T('暂无记录', 'Nothing yet')}</div>}
+              <time>{clock(l.t)}</time><span>{logText(l.msg)}</span></div>) : <div className="gah-update-empty">{T('暂无记录', 'Nothing yet')}</div>}
           </div>
         </>}
       </div>
