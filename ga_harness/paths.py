@@ -24,6 +24,8 @@ import json
 import os
 import re
 import shutil
+import time
+import sqlite3
 from pathlib import Path
 
 SESSION_FILE = "sessions.sqlite3"
@@ -108,9 +110,27 @@ def _imported_from(base: Path, ga_root: str) -> str | None:
     return old if _full(ga_root) == _full(str(expected)) else None
 
 
+def _has_sessions(db: Path) -> bool:
+    """True unless ``db`` is missing or provably holds no chat at all (unknown => True)."""
+    if not db.is_file():
+        return False
+    try:
+        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=1)
+        try:
+            names = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            for table in ("sessions", "session_messages"):
+                if table in names and con.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
+                    return True
+            return False
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return True  # unreadable: never treat as empty
+
+
 def _inherit(base: Path, ga_root: str, target: Path) -> None:
     folder = target.parent
-    if folder.exists():
+    if folder.exists() and _has_sessions(target):
         return
     sources = []
     if _raw_key(ga_root) != folder.name:
@@ -126,6 +146,9 @@ def _inherit(base: Path, ga_root: str, target: Path) -> None:
         try:
             shutil.rmtree(tmp, ignore_errors=True)
             shutil.copytree(src, tmp)
+            if folder.exists():
+                # An empty store made before the fix: keep it aside instead of deleting it.
+                os.replace(folder, folder.with_name(f"{folder.name}.empty-{int(time.time())}"))
             os.replace(tmp, folder)
         except OSError:
             shutil.rmtree(tmp, ignore_errors=True)
