@@ -169,6 +169,14 @@ export function isConductorWake(m: Message) {
   if (m.source && m.source !== 'conductor') return false;
   return [WAKE_HEAD, ACTIVE_HEAD, AUTOPILOT_HEAD, REVIEW_HEAD].some(head => m.text?.startsWith(head));
 }
+// Subtask-finished wake-ups and review reminders are plumbing between the conductor and its
+// workers; the agent's own reply already reports the outcome, so they stay out of the chat.
+function isQuietConductorWake(m: Message) {
+  const notice = m.metadata?.conductor;
+  if (notice) return notice.kind === 'wake' || notice.kind === 'review';
+  if (m.source === 'conductor-reflect') return false;
+  return !!m.text && (m.text.startsWith(WAKE_HEAD) || m.text.startsWith(REVIEW_HEAD));
+}
 function ConductorWake({ m }: { m: Message }) {
   const text = m.text || '';
   const notice = m.metadata?.conductor;
@@ -316,7 +324,7 @@ export const ProcessLog = memo(function ProcessLog({ message: m }: { message: Me
     <Step key={turn.turn ?? index} turn={turn} live={running && index === turns.length - 1} />)}</div>;
 });
 const MessageView = memo(function MessageView({ message: m, last }: { message: Message; last: boolean }) {
-  if (isConductorWake(m)) return <ConductorWake m={m} />;
+  if (isConductorWake(m)) return isQuietConductorWake(m) ? null : <ConductorWake m={m} />;
   if (isSwarmWake(m)) return <SwarmWake m={m} />;
   const turns = (m.turns ?? []).filter(Boolean), running = m.status === 'running', fin = turns.at(-1);
   // A terminal question is user-facing output, not a hidden execution step.
