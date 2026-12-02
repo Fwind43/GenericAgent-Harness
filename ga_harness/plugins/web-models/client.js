@@ -42,6 +42,12 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
       node.showPopover();
       position();
       (_a = search.current) == null ? void 0 : _a.focus();
+      const list = node.querySelector(".gah-picker-models");
+      const chosen = list == null ? void 0 : list.querySelector('.gah-picker-option[aria-pressed="true"]');
+      if (list && chosen) {
+        const offset = chosen.getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop;
+        list.scrollTop = Math.max(0, offset - (list.clientHeight - chosen.offsetHeight) / 2);
+      }
       window.addEventListener("resize", position);
       return () => {
         window.removeEventListener("resize", position);

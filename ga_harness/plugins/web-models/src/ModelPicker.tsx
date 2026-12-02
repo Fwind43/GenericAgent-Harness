@@ -35,6 +35,14 @@ export function ModelPicker({ api }: { api: PluginAPI }) {
       node.style.top = Math.max(12, Math.min(rect.top - h - 8, window.innerHeight - h - 12)) + 'px';
     };
     node.showPopover(); position(); search.current?.focus();
+    // Open on the current model: centre its row in the scrolling list (only the list
+    // scrolls, never the page), so long catalogs don't start at the top.
+    const list = node.querySelector<HTMLElement>('.gah-picker-models');
+    const chosen = list?.querySelector<HTMLElement>('.gah-picker-option[aria-pressed="true"]');
+    if (list && chosen) {
+      const offset = chosen.getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop;
+      list.scrollTop = Math.max(0, offset - (list.clientHeight - chosen.offsetHeight) / 2);
+    }
     window.addEventListener('resize', position);
     return () => { window.removeEventListener('resize', position); if (node.matches(':popover-open')) node.hidePopover(); };
   }, [open]);
