@@ -44,11 +44,9 @@ fn copy_tree(source: &Path, target: &Path, checkout: bool) -> Result<()> {
     for entry in fs::read_dir(source)? {
         let entry = entry?;
         let name = entry.file_name();
-        if checkout
-            && [".git", "__pycache__", "mykey.py", "temp"]
-                .iter()
-                .any(|skip| name == *skip)
-        {
+        // Migration must carry the user's state: mykey.py (API keys), temp/ (Agent workspaces,
+        // projects) and any .git history. Only regenerable bytecode caches are left behind.
+        if checkout && name == "__pycache__" {
             continue;
         }
         let kind = entry.file_type()?;
