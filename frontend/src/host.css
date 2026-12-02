@@ -300,6 +300,7 @@ dialog::backdrop{background:rgba(0,0,0,.55);backdrop-filter:blur(2px)}
 @keyframes gah-to-bottom-in{from{opacity:0;transform:translateX(-50%) translateY(6px)}}
 /* Settings > Updates (desktop shell only) */
 .gah-update-settings .dialog-content{display:flex;flex-direction:column;gap:14px}
+.gah-update-settings .dialog-content>*{flex:none}
 .gah-update-settings .gah-setting-row{max-width:640px}
 .gah-update-btn{flex:none;border:1px solid var(--border);border-radius:8px;padding:6px 14px;background:var(--surface);color:var(--text);font:inherit;font-size:13px;cursor:pointer}
 .gah-update-btn:hover:not(:disabled){background:var(--hover)}
@@ -341,7 +342,7 @@ dialog::backdrop{background:rgba(0,0,0,.55);backdrop-filter:blur(2px)}
 .gah-switch input:focus-visible+span{outline:2px solid var(--accent);outline-offset:2px}
 .gah-update-log-head{max-width:640px;display:flex;justify-content:space-between;font-size:13px;color:var(--muted);margin-top:4px}
 .gah-update-log-head strong{color:var(--text)}
-.gah-update-log{max-width:640px;max-height:240px;overflow:auto;border:1px solid var(--border);border-radius:8px;background:var(--code-bg);padding:8px 10px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;line-height:1.6}
+.gah-update-log{max-width:640px;min-height:64px;max-height:240px;box-sizing:border-box;overflow:auto;border:1px solid var(--border);border-radius:8px;background:var(--code-bg);padding:8px 10px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;line-height:1.6}
 .gah-update-line{display:flex;gap:10px}
 .gah-update-line time{color:var(--muted);flex:none}
 .gah-update-line span{word-break:break-word}
