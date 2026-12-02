@@ -1,4 +1,4 @@
-import { Fragment, createContext, memo, useContext, useEffect, useState, type ReactNode } from 'react';
+import { Fragment, createContext, memo, useContext, useEffect, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { request } from '../api';
 import { T } from '../i18n';
 import { host } from '../store';
@@ -317,15 +317,22 @@ function TalkBody({ items, running }: { items: TalkItem[]; running: boolean }) {
     {running && <div className="body working cursor" />}
   </>;
 }
+/** Whether the open session is a conductor chat: there the chat holds only the conversation. */
+const isConductorChat = () => {
+  const state = host.getSnapshot().state as unknown as { session_id?: string; conductor?: { enabled?: string[] } };
+  return !!state.session_id && !!state.conductor?.enabled?.includes(state.session_id);
+};
+const useConductorChat = () => useSyncExternalStore(host.subscribe, isConductorChat, isConductorChat);
 /** A run's execution steps (thinking, tools, replies) and its totals; rendered outside the chat. */
 export const ProcessLog = memo(function ProcessLog({ message: m }: { message: Message }) {
   const turns = (m.turns ?? []).filter(Boolean), running = m.status === 'running';
-  // Run totals belong with the steps, not under the reply in the chat.
+  // Totals also live here; a conductor chat drops them from under the reply.
   return <div className="process-log">{turns.map((turn, index) =>
     <Step key={turn.turn ?? index} turn={turn} live={running && index === turns.length - 1} />)}
     <MessageStats m={m} turns={turns} /></div>;
 });
 const MessageView = memo(function MessageView({ message: m, last }: { message: Message; last: boolean }) {
+  const conductorChat = useConductorChat();
   if (isConductorWake(m)) return isQuietConductorWake(m) ? null : <ConductorWake m={m} />;
   if (isSwarmWake(m)) return <SwarmWake m={m} />;
   const turns = (m.turns ?? []).filter(Boolean), running = m.status === 'running', fin = turns.at(-1);
@@ -351,6 +358,7 @@ const MessageView = memo(function MessageView({ message: m, last }: { message: M
     </div>}
     {m.role === 'user' ? <>{m.source === 'conductor' && <div className="msg-source conductor">{T('来自指挥家', 'From Conductor')}</div>}<MessageAttachments items={m.attachments} />{m.text ? <div className="body">{m.text}</div> : null}<MessageTime message={m} /></> : body ? <TalkBody items={body} running={running} /> : <Markdown text={m.text || ''} stream={running} className={'body' + (running ? ' cursor' : '')} />}
     {m.role === 'assistant' && <div className="message-actions">
+      {!conductorChat && <MessageStats m={m} turns={turns} />}
       {reply && !running && <CopyButton text={reply} label={T('复制回复', 'Copy reply')} />}
       <Slot name="message.actions" props={{ message: m }} />
     </div>}
