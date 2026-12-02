@@ -1,6 +1,8 @@
 import sys
 from pathlib import Path
 
+import pytest
+
 from ga_harness import launcher
 
 
@@ -43,3 +45,22 @@ def test_no_reexec_when_already_ga_python(tmp_path, monkeypatch):
     root, py = _fake_ga(tmp_path)
     monkeypatch.setattr(sys, "executable", str(py))
     assert launcher.reexec_command(["run", "x"], str(root)) is None
+
+
+def test_reexec_rejects_old_ga_python(tmp_path, monkeypatch):
+    monkeypatch.delenv("GAH_REEXEC", raising=False)
+    root, py = _fake_ga(tmp_path)
+    monkeypatch.setattr(launcher, "python_version", lambda _py: (3, 10))
+    with pytest.raises(SystemExit) as e:
+        launcher.reexec_command(["run", "x"], str(root))
+    msg = str(e.value.code)
+    assert "3.10" in msg and "3.11" in msg and str(py) in msg
+    monkeypatch.setattr(launcher, "python_version", lambda _py: (3, 11))
+    assert launcher.reexec_command(["run", "x"], str(root))[0][0] == str(py)
+    monkeypatch.setattr(launcher, "python_version", lambda _py: None)   # unknown: don't block
+    assert launcher.reexec_command(["run", "x"], str(root))[0][0] == str(py)
+
+
+def test_python_version_probe():
+    assert launcher.python_version(Path(sys.executable)) == tuple(sys.version_info[:2])
+    assert launcher.python_version(Path("definitely-missing-python.exe")) is None

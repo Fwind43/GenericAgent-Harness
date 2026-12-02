@@ -49,8 +49,25 @@ def _same(a: Path, b: str) -> bool:
     return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
 
 
+MIN_PYTHON = (3, 11)   # keep in sync with pyproject.toml requires-python
+
+
+def python_version(py: Path) -> tuple[int, int] | None:
+    """(major, minor) of interpreter `py`, or None when it cannot be probed."""
+    try:
+        r = subprocess.run([str(py), "-c", "import sys;print('%d.%d' % sys.version_info[:2])"],
+                           capture_output=True, text=True, timeout=30)
+        major, minor = r.stdout.strip().split(".")
+        return int(major), int(minor)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
 def reexec_command(argv: list[str], ga_root: str | None):
-    """Return (cmd, env) to re-run under GA's python, or None to run in-process."""
+    """Return (cmd, env) to re-run under GA's python, or None to run in-process.
+
+    Raises SystemExit with a readable message when GA's python is too old to run the
+    harness (instead of crashing later on e.g. `import tomllib`)."""
     if os.environ.get(REEXEC_ENV):
         return None
     py = ga_python(ga_root)
@@ -59,6 +76,16 @@ def reexec_command(argv: list[str], ga_root: str | None):
     venv = py.parent.parent
     if _same(py, sys.executable) or _same(venv, sys.prefix):
         return None
+    ver = python_version(py)
+    if ver is not None and ver < MIN_PYTHON:
+        need = "%d.%d" % MIN_PYTHON
+        raise SystemExit(
+            f"GenericAgent 的虚拟环境使用 Python {ver[0]}.{ver[1]}，但 GA Harness 需要 Python {need} 或更高版本。\n"
+            f"  解释器: {py}\n"
+            f"请用 Python {need}+ 重建 {venv}（例如 `uv venv --python 3.12 \"{venv}\"` 后重新安装 GenericAgent 依赖），"
+            f"或把 ga_root 指向使用新版 Python 的 GenericAgent。\n"
+            f"GenericAgent's venv uses Python {ver[0]}.{ver[1]}; GA Harness needs Python {need}+. "
+            f"Recreate {venv} with Python {need}+ and reinstall GenericAgent's dependencies.")
     env = dict(os.environ)
     env[REEXEC_ENV] = "1"
     env["GA_ROOT"] = ga_root
