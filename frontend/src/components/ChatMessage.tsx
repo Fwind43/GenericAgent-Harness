@@ -264,7 +264,7 @@ function sayText(tool: ToolCall): string {
   const text = args && typeof args === 'object' ? (args as { text?: unknown }).text : null;
   return typeof text === 'string' ? text : '';
 }
-type TalkItem = { at: number; order: number; key: string; node: ReactNode };
+type TalkItem = { at: number; order: number; key: string; node: ReactNode; user?: boolean };
 function talkItems(m: Message, turns: Turn[], running: boolean, awaiting: boolean): TalkItem[] {
   const items: TalkItem[] = [];
   const norm = (t: string) => t.split(/\s+/).filter(Boolean).join(' ');
@@ -287,7 +287,7 @@ function talkItems(m: Message, turns: Turn[], running: boolean, awaiting: boolea
   (m.notes ?? []).forEach((note, i) => {
     const at = typeof note.turn === 'number' ? note.turn : Infinity;
     const user = note.kind === 'steer' && !!note.text && !note.text.startsWith(SWARM_HEAD);
-    items.push({ at, order: 3, key: `note-${i}`, node: user
+    items.push({ at, order: 3, key: `note-${i}`, user, node: user
       ? <div className="talk-user"><div className="body">{note.text}</div></div> : <Note note={note} /> });
   });
   const fin = turns.at(-1);
@@ -327,13 +327,19 @@ const MessageView = memo(function MessageView({ message: m, last }: { message: M
   const items = m.role === 'assistant' && turns.length ? talkItems(m, turns, running, awaiting) : null;
   // No bubble until the agent actually says something; the work itself lives in the workbench.
   if (items && !items.length && m.status !== 'aborted' && m.status !== 'error') return null;
+  // The user's mid-run messages that come before the agent's first words are shown ahead of
+  // the assistant header, so a steer never leaves an empty header above the user's own text.
+  const first = items ? items.findIndex(item => !item.user) : 0;
+  const lead = items ? items.slice(0, first < 0 ? items.length : first) : [];
+  const body = items ? items.slice(lead.length) : null;
   return <div className={'msg ' + m.role}>
+    {lead.map(item => <Fragment key={item.key}>{item.node}</Fragment>)}
     {m.role === 'assistant' && <div className="meta"><span className="dot" /><span className="assistant-name">GenericAgent</span>
       {m.model?.trim() && <span className="model-name" title={T('使用的模型：', 'Model used: ') + m.model}>{m.model}</span>}
       {m.reasoning_effort?.trim() && <span className="reasoning-effort" title={T('本条回复的思考强度：', 'Reasoning effort for this reply: ') + m.reasoning_effort.trim()}>{m.reasoning_effort.trim()}</span>}
       <MessageTime message={m} />
     </div>}
-    {m.role === 'user' ? <>{m.source === 'conductor' && <div className="msg-source conductor">{T('来自指挥家', 'From Conductor')}</div>}<MessageAttachments items={m.attachments} />{m.text ? <div className="body">{m.text}</div> : null}<MessageTime message={m} /></> : items ? <TalkBody items={items} running={running} /> : <Markdown text={m.text || ''} stream={running} className={'body' + (running ? ' cursor' : '')} />}
+    {m.role === 'user' ? <>{m.source === 'conductor' && <div className="msg-source conductor">{T('来自指挥家', 'From Conductor')}</div>}<MessageAttachments items={m.attachments} />{m.text ? <div className="body">{m.text}</div> : null}<MessageTime message={m} /></> : body ? <TalkBody items={body} running={running} /> : <Markdown text={m.text || ''} stream={running} className={'body' + (running ? ' cursor' : '')} />}
     {m.role === 'assistant' && <div className="message-actions">
       <MessageStats m={m} turns={turns} />
       {reply && !running && <CopyButton text={reply} label={T('复制回复', 'Copy reply')} />}
