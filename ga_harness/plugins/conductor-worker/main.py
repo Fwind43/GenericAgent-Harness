@@ -103,7 +103,8 @@ pages (`file_read`, `web_scan`) to spot-check a result, but never edit or run th
   not count as work progress and cannot keep active mode spinning.
 - Reflect scripts are event monitors only: observe and report external changes.
   Delegate builds, edits, commands and deliverables to child tasks, not scripts.
-  For waiting_external, register a live event source first and save the reason.
+  For waiting_external, register a live event source first (only possible when the
+  user has switched on event reflection) and save the reason.
 - Talking to the user: the user sees only what you say with `conductor_say`; your
   thinking, tool calls and intermediate text are hidden in a collapsed log. Call it
   whenever there is something worth telling: a plan, dispatched work, a finished
@@ -436,14 +437,16 @@ def apply(ctx, config):
         state["policy"] = info.get("policy")
         state["active"] = bool(info.get("active"))
         state["progress"] = info.get("progress")
-        state["reflect_prompt"] = bool(info.get("reflect_active") or info.get("reflect_requested"))
+        state["reflect"] = bool(info.get("reflect"))
+        state["reflect_prompt"] = state["reflect"] and bool(info.get("reflect_active") or info.get("reflect_requested"))
         if state["role"] == "worker" and "ask_user" in tools.names():
             ctx.scope.add(tools.disable("ask_user"))
         if state["role"] == "none":
-            # Event reflection is mode-independent: plain and autopilot sessions
-            # can own event sources too (task sessions cannot).
+            # Event reflection is mode-independent but opt-in per session (the
+            # composer-menu switch); task sessions cannot own event sources.
             extra = dict(AUTOPILOT_TOOLS) if state["active"] else {}
-            extra["conductor_reflect"] = TOOLS["conductor_reflect"]
+            if state["reflect"]:
+                extra["conductor_reflect"] = TOOLS["conductor_reflect"]
             for name, (schema, op) in extra.items():
                 if name not in tools.names():
                     ctx.scope.add(tools.register(schema, handler_for(op, name)))
@@ -451,6 +454,8 @@ def apply(ctx, config):
         if state["role"] != "parent":
             return
         for name, (schema, op) in TOOLS.items():
+            if name == "conductor_reflect" and not state["reflect"]:
+                continue
             ctx.scope.add(tools.register(schema, handler_for(op, name)))
         ctx.scope.add(tools.register(SAY_TOOL, say))
         mine = set(TOOLS) | set(KEEP) | {"conductor_say"}

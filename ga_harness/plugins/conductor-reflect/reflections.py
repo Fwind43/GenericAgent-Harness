@@ -146,13 +146,13 @@ class Reflections:
         if control:
             control["stop"].set()
 
-    def stop_parent(self, parent):
+    def stop_parent(self, parent, reason="Conductor mode turned off"):
         with self.lock:
             for item in self.records.values():
                 if item["parent"] == parent:
                     item.pop("notify_error", None)
                     item.pop("retry_at", None)
-                    self._end(item, "stopped", "Conductor mode turned off")
+                    self._end(item, "stopped", reason)
 
     def ready(self, parent):
         # Caller holds lock; one event per run, so on_done receives its own result.

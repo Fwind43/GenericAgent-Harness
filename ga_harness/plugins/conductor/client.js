@@ -230,7 +230,7 @@
     ] });
   }
   function Panel({ api }) {
-    var _a, _b;
+    var _a, _b, _c;
     const { data, sid, busy, run, load } = useConductor(api);
     const [open, setOpen] = react.useState(null);
     const box = react.useRef(null);
@@ -291,13 +291,14 @@
       (a, b) => Number(REFLECT_TERMINAL.has(a.status)) - Number(REFLECT_TERMINAL.has(b.status)) || (b.created ?? 0) - (a.created ?? 0)
     );
     const watching = reflections.filter((r) => !REFLECT_TERMINAL.has(r.status)).length;
-    if (!on && !active && !tasks.length && !reflections.length) return null;
+    const reflectOn = !!((_c = data.reflect) == null ? void 0 : _c.includes(sid));
+    if (!on && !active && !tasks.length && !reflectOn && !watching) return null;
     const running = tasks.filter((t) => t.status === "running").length;
     const done = tasks.filter((t) => t.status !== "running").length;
     const progress = data.progress;
     const stageTotal = tasks.filter((t) => (t.stage ?? 1) === ((progress == null ? void 0 : progress.stage) ?? 1)).length;
     const showAutopilot = active;
-    const showReflect = on || reflections.length > 0;
+    const showReflect = reflectOn || watching > 0;
     const showTasks = on || tasks.length > 0;
     const enter = async (task) => {
       setOpen(null);
@@ -477,12 +478,30 @@
   ] });
   const Check = () => /* @__PURE__ */ jsxRuntime.jsx("svg", { className: "gah-menu-check", viewBox: "0 0 16 16", width: "14", height: "14", "aria-hidden": "true", children: /* @__PURE__ */ jsxRuntime.jsx("path", { d: "m3.5 8.5 3 3 6-7", fill: "none", stroke: "currentColor", strokeWidth: "1.6", strokeLinecap: "round", strokeLinejoin: "round" }) });
   function Toggle({ api }) {
-    var _a, _b;
+    var _a, _b, _c;
     const { data, sid, busy, run } = useConductor(api);
     if (!data || !sid || ((_a = data.children) == null ? void 0 : _a[sid])) return null;
     const on = data.enabled.includes(sid);
     const active = !!((_b = data.active) == null ? void 0 : _b.includes(sid));
+    const reflect = !!((_c = data.reflect) == null ? void 0 : _c.includes(sid));
     return /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
+      /* @__PURE__ */ jsxRuntime.jsxs(
+        "button",
+        {
+          type: "button",
+          role: "menuitemcheckbox",
+          className: "gah-menu-item",
+          "aria-checked": reflect,
+          disabled: busy,
+          onClick: () => run("reflect_mode", { enabled: !reflect }),
+          title: sdk.T("事件反射：允许本会话注册事件源，在外部事件发生时唤醒 agent；关闭会停止本会话的全部事件源", "Event reflection: lets this session register event sources that wake the agent on external events; turning it off stops all of its sources"),
+          children: [
+            /* @__PURE__ */ jsxRuntime.jsx(ReflectIcon, {}),
+            /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("事件反射", "Event reflection") }),
+            reflect ? /* @__PURE__ */ jsxRuntime.jsx(Check, {}) : null
+          ]
+        }
+      ),
       /* @__PURE__ */ jsxRuntime.jsxs(
         "button",
         {

@@ -41,6 +41,7 @@ const PROGRESS_STATUS: Record<string, [string, string]> = {
 type Conductor = {
   enabled: string[]; tasks: Task[]; current?: string | null;
   active?: string[];  // conductor sessions in active mode
+  reflect?: string[];  // sessions with event reflection switched on (default off)
   reflections?: Reflection[];
   progress?: Progress;
   persistence_error?: string | null;
@@ -268,13 +269,15 @@ function Panel({ api }: { api: PluginAPI }) {
     (a, b) => Number(REFLECT_TERMINAL.has(a.status)) - Number(REFLECT_TERMINAL.has(b.status)) || (b.created ?? 0) - (a.created ?? 0),
   );
   const watching = reflections.filter(r => !REFLECT_TERMINAL.has(r.status)).length;
-  if (!on && !active && !tasks.length && !reflections.length) return null;
+  const reflectOn = !!data.reflect?.includes(sid);
+  if (!on && !active && !tasks.length && !reflectOn && !watching) return null;
   const running = tasks.filter(t => t.status === 'running').length;
   const done = tasks.filter(t => t.status !== 'running').length;
   const progress = data.progress;
   const stageTotal = tasks.filter(t => (t.stage ?? 1) === (progress?.stage ?? 1)).length;
   const showAutopilot = active;
-  const showReflect = on || reflections.length > 0;
+  // Off by default; live sources left over from before the switch stay visible so they can be stopped.
+  const showReflect = reflectOn || watching > 0;
   const showTasks = on || tasks.length > 0;
   // Task chats are hidden from the sidebar; this is their entry point.
   const enter = async (task: Task) => {
@@ -464,8 +467,15 @@ function Toggle({ api }: { api: PluginAPI }) {
   if (!data || !sid || data.children?.[sid]) return null;
   const on = data.enabled.includes(sid);
   const active = !!data.active?.includes(sid);
+  const reflect = !!data.reflect?.includes(sid);
   return (
     <>
+      <button type="button" role="menuitemcheckbox" className="gah-menu-item" aria-checked={reflect} disabled={busy}
+        onClick={() => run('reflect_mode', { enabled: !reflect })}
+        title={T('\u4e8b\u4ef6\u53cd\u5c04\uff1a\u5141\u8bb8\u672c\u4f1a\u8bdd\u6ce8\u518c\u4e8b\u4ef6\u6e90\uff0c\u5728\u5916\u90e8\u4e8b\u4ef6\u53d1\u751f\u65f6\u5524\u9192 agent\uff1b\u5173\u95ed\u4f1a\u505c\u6b62\u672c\u4f1a\u8bdd\u7684\u5168\u90e8\u4e8b\u4ef6\u6e90', 'Event reflection: lets this session register event sources that wake the agent on external events; turning it off stops all of its sources')}>
+        <ReflectIcon /><span>{T('\u4e8b\u4ef6\u53cd\u5c04', 'Event reflection')}</span>
+        {reflect ? <Check /> : null}
+      </button>
       <button type="button" role="menuitemcheckbox" className="gah-menu-item" aria-checked={active} disabled={busy}
         onClick={() => run('active', { active: !active })}
         title={T('\u81ea\u4e3b\u63a8\u8fdb\uff1a\u5f53\u524d\u8f6e\u7ed3\u675f\u540e\u82e5\u4efb\u52a1\u672a\u5b8c\u6210\u4f1a\u81ea\u52a8\u7eed\u8dd1\uff0c\u76f4\u5230\u58f0\u660e\u5b8c\u6210\u6216\u9700\u8981\u4f60\u5904\u7406', 'Autopilot: keep working across turns until the task is done or needs your input')}>

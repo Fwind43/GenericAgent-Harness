@@ -263,7 +263,7 @@ class Store:
         self.persistence_error = None
         self.archive_error = None
         self.data = {"enabled": {}, "tasks": {}, "limits": {}, "policies": {}, "defaults": {},
-                     "active": {}, "reflections": {}, "progress": {}, "deliveries": {}, "auto": {}}
+                     "active": {}, "reflect": {}, "reflections": {}, "progress": {}, "deliveries": {}, "auto": {}}
         try:
             if self.path.is_file():
                 loaded = json.loads(self.path.read_text(encoding="utf-8"))
@@ -273,6 +273,7 @@ class Store:
                                           if isinstance(v, dict)}
                     self.data["enabled"] = dict(loaded.get("enabled") or {})
                     self.data["active"] = {k: True for k, v in dict(loaded.get("active") or {}).items() if v}
+                    self.data["reflect"] = {k: True for k, v in dict(loaded.get("reflect") or {}).items() if v}
                     self.data["tasks"] = dict(loaded.get("tasks") or {})
                     self.data["progress"] = {k: v for k, v in dict(loaded.get("progress") or {}).items()
                                              if isinstance(v, dict)}
@@ -374,6 +375,8 @@ def apply(ctx, config):
     tasks, enabled, overrides = store.data["tasks"], store.data["enabled"], store.data["limits"]
     policies = store.data["policies"]  # parent -> model-selection policy text (system prompt)
     active = store.data["active"]  # parents in active mode: keep going until conductor_finish
+    # Sessions with event reflection switched on (default off): only these get conductor_reflect.
+    reflect_on = store.data["reflect"]
     # Durable active-mode progress per parent: {"finished": bool, "idle": int, "ops": int}.
     # "idle" counts consecutive continuation turns in which the conductor used no conductor
     # operation; "ops" counts operations since the last parent run ended.
@@ -599,9 +602,11 @@ def apply(ctx, config):
             task = _task_of_child(sid)
             if task is not None and not enabled.get(sid):
                 return {"role": "worker", "task_id": task["id"], "parent": task["parent"]}
-            reflect = {"reflect_requested": _reflect_requested((sessions.get(sid) or {}).get("messages") or []),
-                       "reflect_active": any(r.get("status") in ("running", "pending", "submitting", "waiting", "callback")
-                                             for r in reflections.listing(sid))}
+            on = bool(reflect_on.get(sid))
+            reflect = {"reflect": on,
+                       "reflect_requested": on and _reflect_requested((sessions.get(sid) or {}).get("messages") or []),
+                       "reflect_active": on and any(r.get("status") in ("running", "pending", "submitting", "waiting", "callback")
+                                                    for r in reflections.listing(sid))}
             if enabled.get(sid):
                 return {"role": "parent", **_counts(sid), "policy": policies.get(sid),
                         "active": bool(active.get(sid)), **reflect}
@@ -940,6 +945,25 @@ def apply(ctx, config):
             _schedule_continue(sid, CONTINUE_DELAY)
         return {"active": on}
 
+    def set_reflect(body):
+        """Switch event reflection for a top-level session (default off). Turning it
+        off stops every event source the session owns."""
+        sid = _sid(body)
+        on = body.get("enabled")
+        if not isinstance(on, bool):
+            raise ValueError("enabled must be a boolean")
+        with lock:
+            if on and _task_of_child(sid) is not None:
+                raise RuntimeError("conductor task sessions cannot own event sources")
+            if on:
+                reflect_on[sid] = True
+            else:
+                reflect_on.pop(sid, None)
+        if not on:
+            reflections.stop_parent(sid, "Event reflection turned off")
+        _publish()
+        return {"enabled": on}
+
     def checkpoint(body):
         """Explicit durable handoff; reading/updating a plan is not execution progress."""
         parent = _sid(body)
@@ -1117,6 +1141,10 @@ def apply(ctx, config):
         # Event reflection works in every top-level mode (plain, autopilot,
         # conductor); only delegated task sessions cannot own sources.
         _require_top_level(body)
+        if body.get("action") == "start":
+            with lock:
+                if not reflect_on.get(_sid(body)):
+                    raise RuntimeError("event reflection is off for this session; ask the user to enable it")
         return reflections.operation(body)
 
     OPS = {"reflect": reflect, "set_default": set_default, "set_limit": set_limit, "models": models_op, "set_policy": set_policy, "dispatch": dispatch, "collect": collect, "tasks": tasks_op, "inspect": inspect,
@@ -1657,6 +1685,7 @@ def apply(ctx, config):
                 data["conductor"] = {
                     "enabled": sorted(enabled),
                     "active": sorted(active),
+                    "reflect": sorted(reflect_on),
                     # Only what the selected session's page shows: its own tasks, and
                     # whether it is itself a task session. Other conductors' tasks would
                     # ride along on every broadcast without ever being rendered.
@@ -1713,15 +1742,24 @@ def apply(ctx, config):
 
     def set_active_mode(sid, on):
         return set_active({"session_id": sid, "active": bool(on)})["active"]
+
+    def is_reflect(sid):
+        with lock:
+            return bool(reflect_on.get(sid))
+
+    def set_reflect_mode(sid, on):
+        return set_reflect({"session_id": sid, "enabled": bool(on)})["enabled"]
     # Per-session mode switch for other plugins (e.g. the channels /conductor command).
     ctx.provide("conductor.mode", SimpleNamespace(
-        enabled=is_enabled, toggle=set_enabled, active=is_active, set_active=set_active_mode))
+        enabled=is_enabled, toggle=set_enabled, active=is_active, set_active=set_active_mode,
+        reflect=is_reflect, set_reflect=set_reflect_mode))
     ctx.on("run.finished", on_finished)
     script, style = HERE / "client.js", HERE / "client.css"
     ctx.scope.add(host.register("conductor", script=script if script.is_file() else None,
                                 style=style if style.is_file() else None, order=36,
                                 routes={("POST", "toggle"): _route(toggle, guard=False),
                                         ("POST", "active"): _route(set_active, guard=False),
+                                        ("POST", "reflect_mode"): _route(set_reflect, guard=False),
                                         ("POST", "reflect"): _route(reflect, guard=False),
                                         ("POST", "task"): _route(detail, guard=False),
                                         ("POST", "cancel"): _route(cancel),
