@@ -113,6 +113,8 @@ impl Backend {
             .env("PYTHONIOENCODING", "utf-8")
             .env("PYTHONNOUSERSITE", "1")
             .env("GAH_HOME", home)
+            // The Electron import receipt stays in AppData when the home lives elsewhere.
+            .env("GAH_IMPORT_RECEIPT", app_data.join(".electron-handoff"))
             .env("GAH_LOG_DIR", &logs)
             .env("GAH_WEB_HOST", "127.0.0.1")
             .env("GAH_WEB_PORT", "0")

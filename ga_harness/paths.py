@@ -32,6 +32,8 @@ SESSION_FILE = "sessions.sqlite3"
 SESSION_SIBLINGS = ("channels.db", "run-queue.db", "worldline.db")
 CLAIM_MARK = ".legacy-claimed"
 HANDOFF_RECEIPT = ".electron-handoff"
+# Written by the desktop shell when it moved the bundled GenericAgent folder.
+RELOCATED_FROM = ".relocated-from"
 
 
 def home() -> Path:
@@ -98,16 +100,33 @@ def _raw_key(ga_root: str) -> str:
 
 def _imported_from(base: Path, ga_root: str) -> str | None:
     """Original Electron GenericAgent folder when ``ga_root`` is the one it was imported as."""
+    receipt_file = Path(os.environ.get("GAH_IMPORT_RECEIPT") or base.parent / HANDOFF_RECEIPT)
     try:
-        receipt = json.loads((base.parent / HANDOFF_RECEIPT).read_text(encoding="utf-8"))
+        receipt = json.loads(receipt_file.read_text(encoding="utf-8"))
         old = receipt["gaRoot"]
         mode = receipt.get("gaRootMode")
     except (OSError, ValueError, TypeError, KeyError):
         return None
     if not isinstance(old, str) or not old:
         return None
-    expected = base.parent / "GenericAgent" if mode == "copy" else old
-    return old if _full(ga_root) == _full(str(expected)) else None
+    if mode == "copy":
+        # The copy may have moved next to the home (install folder) or stayed by the receipt.
+        expected = {_full(str(base.parent / "GenericAgent")), _full(str(receipt_file.parent / "GenericAgent"))}
+    else:
+        expected = {_full(old)}
+    return old if _full(ga_root) in expected else None
+
+
+def _relocated_from(base: Path, ga_root: str) -> str | None:
+    """Where the desktop shell moved the bundled GenericAgent copy from, if it now is ``ga_root``."""
+    try:
+        marker = json.loads((base / RELOCATED_FROM).read_text(encoding="utf-8"))
+        old, new = marker["gaRoot"], marker["to"]
+        if not (isinstance(old, str) and old and isinstance(new, str)):
+            return None
+        return old if _full(new) == _full(ga_root) else None
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
 
 
 def _has_sessions(db: Path) -> bool:
@@ -133,6 +152,9 @@ def _inherit(base: Path, ga_root: str, target: Path) -> None:
     if folder.exists() and _has_sessions(target):
         return
     sources = []
+    moved = _relocated_from(base, ga_root)
+    if moved:
+        sources.append(ga_key(moved))
     if _raw_key(ga_root) != folder.name:
         sources.append(_raw_key(ga_root))
     old = _imported_from(base, ga_root)

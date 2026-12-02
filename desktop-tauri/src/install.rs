@@ -9,7 +9,12 @@ use std::{
 use tauri::Manager;
 
 pub struct Paths {
+    /// Per-user AppData folder: desktop.json, import receipt, update state.
     pub data: PathBuf,
+    /// Harness data (`GAH_HOME`) and the bundled GenericAgent copy. In a writable Windows
+    /// install these live next to the program; see `install_root`.
+    home_dir: PathBuf,
+    ga_dir: PathBuf,
     pub resources: PathBuf,
     pub settings: Mutex<Settings>,
     pub running: Mutex<Option<Selection>>,
@@ -23,6 +28,9 @@ pub struct Settings {
     pub language: String,
     pub auto_check: Option<bool>,
     pub mirror: String,
+    /// Folder that last held `data` and `GenericAgent`, so a reinstall into another
+    /// directory moves them along instead of starting empty.
+    pub root: Option<PathBuf>,
 }
 
 #[derive(Clone, Serialize)]
@@ -56,6 +64,105 @@ fn copy_source(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Marker in the harness home naming the GenericAgent folder chats were keyed by before the
+/// bundled copy moved; `ga_harness.paths` inherits that history once.
+pub const RELOCATED_FROM: &str = ".relocated-from";
+
+/// Where the data and bundled GenericAgent belong: the install directory of a packaged Windows
+/// build when the current user can write there, otherwise the AppData folder.
+fn install_root(data: &Path, resources: &Path) -> PathBuf {
+    if !cfg!(windows) || !resources.join("py/ga_harness/cli.py").is_file() {
+        return data.to_owned();
+    }
+    let Some(dir) = env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    else {
+        return data.to_owned();
+    };
+    // Never share a folder with the Electron install, whose uninstaller removes it.
+    if dir.join("ga-harness-desktop.exe").exists()
+        || dir.join("Uninstall ga-harness-desktop.exe").exists()
+    {
+        return data.to_owned();
+    }
+    match tempfile::NamedTempFile::new_in(&dir) {
+        Ok(_) => dir,
+        Err(_) => data.to_owned(),
+    }
+}
+
+fn copy_all(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::create_dir(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let dest = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_all(&entry.path(), &dest)?;
+        } else if kind.is_file() {
+            fs::copy(entry.path(), dest)?;
+        } else {
+            return Err(std::io::Error::other(format!(
+                "cannot copy link {}",
+                entry.path().display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve one folder that moved from `old` to `new`. The old folder is only ever renamed:
+/// on the same volume it becomes `new`; across volumes a complete copy is committed first and
+/// the old folder is kept as `<name>.moved-<time>`. Any failure keeps using `old` unchanged.
+fn place(old: &Path, new: &Path) -> PathBuf {
+    if old == new || !old.exists() {
+        return new.to_owned();
+    }
+    if new.exists() {
+        // Never pick an unrelated folder over the one in use; leave both untouched.
+        return old.to_owned();
+    }
+    let err = match fs::rename(old, new) {
+        Ok(()) => return new.to_owned(),
+        Err(err) => err,
+    };
+    // Only a cross-volume move is copied; a locked folder (still in use) stays where it is.
+    let cross_volume = matches!(err.raw_os_error(), Some(17) | Some(18));
+    let (Some(parent), Some(name)) = (new.parent(), new.file_name()) else {
+        return old.to_owned();
+    };
+    if !cross_volume {
+        return old.to_owned();
+    }
+    let name = name.to_string_lossy();
+    let staging = parent.join(format!(".{name}.relocating"));
+    let _ = fs::remove_dir_all(&staging);
+    if copy_all(old, &staging)
+        .and_then(|()| fs::rename(&staging, new))
+        .is_err()
+    {
+        let _ = fs::remove_dir_all(&staging);
+        return old.to_owned();
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = fs::rename(old, old.with_file_name(format!("{name}.moved-{stamp}")));
+    new.to_owned()
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        let s = p.to_string_lossy().replace('/', "\\");
+        s.trim_start_matches("\\\\?\\")
+            .trim_end_matches('\\')
+            .to_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
 /// On Windows, seed a fresh profile from the legacy Electron preferences.
 fn electron_settings() -> Settings {
     let mut settings = Settings::default();
@@ -69,7 +176,11 @@ fn electron_settings() -> Settings {
     else {
         return settings;
     };
-    if let Some(root) = old.get("ga_root").and_then(|v| v.as_str()).map(PathBuf::from) {
+    if let Some(root) = old
+        .get("ga_root")
+        .and_then(|v| v.as_str())
+        .map(PathBuf::from)
+    {
         // Electron's bundled copy lives in its install dir, which the installer removes.
         let bundled = root
             .components()
@@ -94,12 +205,60 @@ impl Paths {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => electron_settings(),
             Err(err) => return Err(err.into()),
         };
-        Ok(Self {
+        let resources = app.path().resource_dir()?.join("runtime");
+        let root = install_root(&data, &resources);
+        let prev = settings
+            .root
+            .clone()
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| data.clone());
+        let home_dir = place(&prev.join("data"), &root.join("data"));
+        let old_ga = prev.join("GenericAgent");
+        let new_ga = root.join("GenericAgent");
+        let had_old_ga = old_ga.is_dir() && !new_ga.exists() && !same_path(&old_ga, &new_ga);
+        // Chats are keyed by the GenericAgent folder. Record the old one *before* moving so a
+        // crash mid-move cannot orphan them; Python ignores it unless `to` is the live root.
+        // If the record cannot be written, keep GenericAgent where it is rather than risk it.
+        let recorded = had_old_ga && {
+            let home = env::var_os("GAH_TAURI_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home_dir.clone());
+            serde_json::to_vec_pretty(&serde_json::json!({ "gaRoot": old_ga, "to": new_ga }))
+                .ok()
+                .is_some_and(|body| {
+                    fs::create_dir_all(&home).is_ok()
+                        && fs::write(home.join(RELOCATED_FROM), body).is_ok()
+                })
+        };
+        let ga_dir = if had_old_ga && !recorded {
+            old_ga.clone()
+        } else {
+            place(&old_ga, &new_ga)
+        };
+        let settled = home_dir == root.join("data") && ga_dir == root.join("GenericAgent");
+        let paths = Self {
             data,
-            resources: app.path().resource_dir()?.join("runtime"),
+            home_dir,
+            ga_dir,
+            resources,
             settings: Mutex::new(settings),
             running: Mutex::new(None),
-        })
+        };
+        if settled && paths.settings.lock().unwrap().root.as_ref() != Some(&root) {
+            // Best effort: without it the next launch finds the old folders gone and keeps `root`.
+            let _ = paths.save(|s| s.root = Some(root.clone()));
+        }
+        if had_old_ga && paths.ga_dir != old_ga {
+            let custom = paths.settings.lock().unwrap().custom.clone();
+            if custom.is_some_and(|c| same_path(&c, &old_ga))
+                && !valid(&old_ga)
+                && valid(&paths.ga_dir)
+            {
+                let moved = paths.ga_dir.clone();
+                paths.save(|s| s.custom = Some(moved))?;
+            }
+        }
+        Ok(paths)
     }
     pub fn settings_file(&self) -> PathBuf {
         self.data.join("desktop.json")
@@ -159,10 +318,10 @@ impl Paths {
     pub fn home(&self) -> PathBuf {
         env::var_os("GAH_TAURI_HOME")
             .map(PathBuf::from)
-            .unwrap_or_else(|| self.data.join("data"))
+            .unwrap_or_else(|| self.home_dir.clone())
     }
     pub fn bundled_dir(&self) -> PathBuf {
-        self.data.join("GenericAgent")
+        self.ga_dir.clone()
     }
     pub fn bundled_available(&self) -> bool {
         valid(&self.bundled_dir()) || valid(&self.resources.join("py/genericagent"))
@@ -190,7 +349,8 @@ impl Paths {
                 if destination.exists() {
                     return Err(format!("请检查已有目录：{}", destination.display()));
                 }
-                let temp = tempfile::tempdir_in(&self.data).map_err(|e| e.to_string())?;
+                let parent = destination.parent().unwrap_or(&self.data);
+                let temp = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
                 let copy = temp.path().join("GenericAgent");
                 copy_source(&self.resources.join("py/genericagent"), &copy)
                     .map_err(|e| e.to_string())?;
