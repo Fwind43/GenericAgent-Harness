@@ -25,6 +25,7 @@
 .stats .stat svg{width:13px;height:13px;flex:none;opacity:.8}
 .stats .stat-v{color:var(--text)}
 .stats.live .stat-head::after{content:"";display:inline-block;width:6px;height:6px;margin-left:6px;border-radius:50%;background:var(--accent);vertical-align:middle;animation:gah-stat-pulse 1.2s ease-in-out infinite}
+.process-log>.usage.stats{margin-top:10px;padding-top:8px;border-top:1px solid var(--border)}
 @keyframes gah-stat-pulse{50%{opacity:.3}}
 .message-actions .output-copy{margin-left:auto}
 .message-actions .output-copy:not(.copied)>span{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
