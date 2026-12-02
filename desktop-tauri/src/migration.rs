@@ -126,7 +126,7 @@ pub fn import_on_first_launch(app: &tauri::AppHandle) -> Result<()> {
         .join(".ga-harness-migration/electron-to-tauri.json");
     let raw = match fs::read(&handoff) {
         Ok(raw) => raw,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => return import_discovered(app),
         Err(err) => return Err(err.into()),
     };
     let manifest: Manifest = serde_json::from_slice(&raw)?;
@@ -156,6 +156,41 @@ pub fn import_on_first_launch(app: &tauri::AppHandle) -> Result<()> {
     if Paths::locked() || env::var_os("GAH_TAURI_HOME").is_some() {
         return Err("Clear Tauri directory overrides before importing".into());
     }
+    stage_import(&data, &manifest, &raw)?;
+    consume(&handoff, &raw)
+}
+
+/// Without a handoff (Electron shells too old to publish one, or a fresh Tauri install next to
+/// an existing Electron install), look for the Electron profile ourselves. Only a first launch
+/// imports: any existing Tauri data directory, override, or incomplete Electron profile skips.
+fn import_discovered(app: &tauri::AppHandle) -> Result<()> {
+    let data = app.path().app_local_data_dir()?;
+    match fs::symlink_metadata(&data) {
+        Ok(_) => return Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => (),
+        Err(err) => return Err(err.into()),
+    }
+    if Paths::locked() || env::var_os("GAH_TAURI_HOME").is_some() {
+        return Ok(());
+    }
+    let home = app.path().home_dir()?;
+    let config = app.path().config_dir()?;
+    let Some((harness, ga_root, mode)) = discover::electron(&home, &config) else {
+        return Ok(());
+    };
+    let raw = serde_json::to_vec_pretty(&serde_json::json!({
+        "schema": 1,
+        "source": "gah-electron",
+        "id": "auto-discovered",
+        "harnessHome": harness,
+        "gaRoot": ga_root,
+        "gaRootMode": mode,
+    }))?;
+    let manifest: Manifest = serde_json::from_slice(&raw)?;
+    stage_import(&data, &manifest, &raw)
+}
+
+fn stage_import(data: &Path, manifest: &Manifest, raw: &[u8]) -> Result<()> {
     let harness = source_dir(&manifest.harness_home)?;
     let root = source_dir(&manifest.ga_root)?;
     if !root.join("agentmain.py").is_file() {
@@ -194,9 +229,9 @@ pub fn import_on_first_launch(app: &tauri::AppHandle) -> Result<()> {
     config.flush()?;
     config.sync_all()?;
     drop(config);
-    fs::write(staged_data.join(RECEIPT), &raw)?;
+    fs::write(staged_data.join(RECEIPT), raw)?;
     publish(&staged_data, &destination)?;
-    consume(&handoff, &raw)
+    Ok(())
 }
 
 /// Only the committed import can acknowledge this attempt. Call after the main WebView
@@ -246,4 +281,115 @@ fn consume(handoff: &Path, imported: &[u8]) -> Result<()> {
         fs::remove_file(handoff)?;
     }
     Ok(())
+}
+
+/// Mirrors the Electron shell's directory resolution (desktop/src/backend.js) closely enough to
+/// find its harness data and GenericAgent checkout without the shell's cooperation.
+mod discover {
+    use serde_json::Value;
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+    };
+
+    fn is_ga_root(dir: &Path) -> bool {
+        dir.join("agentmain.py").is_file()
+    }
+
+    fn non_empty_dir(dir: &Path) -> bool {
+        fs::read_dir(dir).map(|mut it| it.next().is_some()).unwrap_or(false)
+    }
+
+    #[cfg(windows)]
+    fn install_dirs() -> Vec<PathBuf> {
+        use std::os::windows::process::CommandExt;
+        let mut dirs = Vec::new();
+        for root in ["HKCU", "HKLM"] {
+            let out = std::process::Command::new("reg")
+                .args([
+                    "query",
+                    &format!(r"{root}\Software\Microsoft\Windows\CurrentVersion\Uninstall"),
+                    "/s",
+                    "/v",
+                    "InstallLocation",
+                ])
+                .creation_flags(0x08000000)
+                .output();
+            let Ok(out) = out else { continue };
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let Some((_, value)) = line.split_once("REG_SZ") else { continue };
+                let dir = PathBuf::from(value.trim().trim_matches('"'));
+                if dir.join("ga-harness-desktop.exe").is_file() {
+                    dirs.push(dir);
+                }
+            }
+        }
+        // The default per-user location also covers an uninstalled shell whose data was kept.
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            dirs.push(PathBuf::from(local).join("Programs").join("ga-harness-desktop"));
+        }
+        dirs.retain(|dir| dir.is_dir());
+        dirs
+    }
+
+    #[cfg(not(windows))]
+    fn install_dirs() -> Vec<PathBuf> {
+        Vec::new()
+    }
+
+    /// Returns (harness home, GenericAgent root, root mode) when a usable Electron profile exists.
+    pub fn electron(home: &Path, config: &Path) -> Option<(PathBuf, PathBuf, &'static str)> {
+        let user_data = config.join("@ga-harness").join("desktop");
+        let settings: Value = fs::read(user_data.join("desktop.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .unwrap_or(Value::Null);
+        let installs = install_dirs();
+        let install = installs
+            .iter()
+            .find(|dir| dir.join("data").is_dir() || is_ga_root(&dir.join("GenericAgent")))
+            .cloned();
+        if !user_data.is_dir() && install.is_none() {
+            return None;
+        }
+
+        let configured_home = settings
+            .pointer("/env/GAH_HOME")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+        let program_data = install
+            .as_ref()
+            .map(|dir| dir.join("data"))
+            .filter(|dir| non_empty_dir(dir) && !dir.join(".gah-migrating").exists());
+        let harness = configured_home
+            .or(program_data)
+            .unwrap_or_else(|| home.join(".ga-harness"));
+        if !harness.join("sessions").is_dir() {
+            return None;
+        }
+
+        let configured_root = settings
+            .get("ga_root")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty() && *s != "bundled")
+            .map(PathBuf::from)
+            .filter(|dir| is_ga_root(dir));
+        let bundled = install
+            .as_ref()
+            .map(|dir| dir.join("GenericAgent"))
+            .into_iter()
+            .chain(std::iter::once(user_data.join("GenericAgent")))
+            .find(|dir| is_ga_root(dir));
+        match (configured_root, bundled) {
+            (Some(root), _) => {
+                // A checkout inside the Electron install/profile goes away with that shell.
+                let owned = install.as_ref().is_some_and(|dir| root.starts_with(dir))
+                    || root.starts_with(&user_data);
+                Some((harness, root, if owned { "copy" } else { "reuse" }))
+            }
+            (None, Some(root)) => Some((harness, root, "copy")),
+            (None, None) => None,
+        }
+    }
 }
