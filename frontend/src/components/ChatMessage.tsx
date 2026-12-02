@@ -1,4 +1,4 @@
-import { Fragment, createContext, memo, useContext, useEffect, useState } from 'react';
+import { Fragment, createContext, memo, useContext, useEffect, useState, type ReactNode } from 'react';
 import { request } from '../api';
 import { T } from '../i18n';
 import { host } from '../store';
@@ -253,6 +253,49 @@ function SwarmWake({ m, text: rawText, steered }: { m?: Message; text?: string; 
 export const ChatMessage = memo(function ChatMessage({ index, ...props }: { message: Message; last: boolean; index?: number }) {
   return <MessageIndex.Provider value={index ?? null}><Slot name="message" props={props}><MessageView {...props} /></Slot></MessageIndex.Provider>;
 });
+// Conductor talk view: once the conductor speaks through ``conductor_say``, the chat
+// shows only that speech, the user's mid-run messages and the closing reply, in order;
+// every step (thinking, tools, dispatches) folds into one log at the bottom, which
+// doubles as the live "working" line while the run continues.
+const SAY_TOOL = 'conductor_say';
+function sayText(tool: ToolCall): string {
+  let args: unknown = tool.args;
+  if (typeof args === 'string') { try { args = JSON.parse(args); } catch { return ''; } }
+  const text = args && typeof args === 'object' ? (args as { text?: unknown }).text : null;
+  return typeof text === 'string' ? text : '';
+}
+function TalkBody({ m, turns, running, awaiting }: { m: Message; turns: Turn[]; running: boolean; awaiting: boolean }) {
+  const items: { at: number; order: number; key: string; node: ReactNode }[] = [];
+  turns.forEach((turn, index) => {
+    const at = turn.turn ?? index + 1;
+    turn.tools.forEach((tool, i) => {
+      const text = tool.name === SAY_TOOL ? sayText(tool).trim() : '';
+      if (text) items.push({ at, order: 1, key: `say-${at}-${i}`, node: <Markdown text={text} className="body talk-say" /> });
+    });
+  });
+  (m.notes ?? []).forEach((note, i) => {
+    const at = typeof note.turn === 'number' ? note.turn : Infinity;
+    const user = note.kind === 'steer' && !!note.text && !note.text.startsWith(SWARM_HEAD);
+    items.push({ at, order: 3, key: `note-${i}`, node: user
+      ? <div className="talk-user"><div className="body">{note.text}</div></div> : <Note note={note} /> });
+  });
+  const fin = turns.at(-1);
+  if (fin && !running && fin.reply?.trim()) {
+    items.push({ at: fin.turn ?? turns.length, order: 2, key: 'final', node: <Markdown text={fin.reply} className="body talk-say" /> });
+  }
+  // A pending ask_user question needs its answer form in view, not in the log.
+  if (fin && awaiting) fin.tools.forEach((tool, i) => {
+    if (window.GAHOutput.isAskUser(tool.name)) items.push({ at: fin.turn ?? turns.length, order: 2, key: `ask-${i}`,
+      node: <Tool tool={tool} turn={fin.turn} position={i} awaiting /> });
+  });
+  items.sort((a, b) => (a.at === b.at ? 0 : a.at - b.at) || a.order - b.order);
+  return <>
+    {items.map(item => <Fragment key={item.key}>{item.node}</Fragment>)}
+    <Disclosure className={'steps talk-steps' + (running ? ' running' : '')} initial={false} lazy={false} title={<>
+      <span className="process-dot" /><span>{running ? T('后台工作中 · ', 'Working in background · ') : T('后台过程 · ', 'Background work · ')}{turns.length}{T(' 步', ' steps')}</span>
+    </>}>{turns.map((turn, index) => <Step key={turn.turn ?? index} turn={turn} live={running && index === turns.length - 1} />)}</Disclosure>
+  </>;
+}
 const MessageView = memo(function MessageView({ message: m, last }: { message: Message; last: boolean }) {
   if (isConductorWake(m)) return <ConductorWake m={m} />;
   if (isSwarmWake(m)) return <SwarmWake m={m} />;
@@ -286,13 +329,14 @@ const MessageView = memo(function MessageView({ message: m, last }: { message: M
   const finalAt = finalTurn ? finalTurn.turn ?? Infinity : !running && fin?.reply ? -Infinity : Infinity;
   const after = pending.filter(n => n.at >= finalAt);
   groups.at(-1)!.notes.push(...pending.filter(n => !after.includes(n)));
+  const talk = m.role === 'assistant' && turns.some(t => t.tools.some(tool => tool.name === SAY_TOOL));
   return <div className={'msg ' + m.role}>
     {m.role === 'assistant' && <div className="meta"><span className="dot" /><span className="assistant-name">GenericAgent</span>
       {m.model?.trim() && <span className="model-name" title={T('使用的模型：', 'Model used: ') + m.model}>{m.model}</span>}
       {m.reasoning_effort?.trim() && <span className="reasoning-effort" title={T('本条回复的思考强度：', 'Reasoning effort for this reply: ') + m.reasoning_effort.trim()}>{m.reasoning_effort.trim()}</span>}
       <MessageTime message={m} />
     </div>}
-    {m.role === 'user' ? <>{m.source === 'conductor' && <div className="msg-source conductor">{T('来自指挥家', 'From Conductor')}</div>}<MessageAttachments items={m.attachments} />{m.text ? <div className="body">{m.text}</div> : null}<MessageTime message={m} /></> : turns.length ? <>
+    {m.role === 'user' ? <>{m.source === 'conductor' && <div className="msg-source conductor">{T('来自指挥家', 'From Conductor')}</div>}<MessageAttachments items={m.attachments} />{m.text ? <div className="body">{m.text}</div> : null}<MessageTime message={m} /></> : talk ? <TalkBody m={m} turns={turns} running={running} awaiting={awaiting} /> : turns.length ? <>
       {groups.map((group, g) => {
         const tail = g === groups.length - 1, active = running && tail;
         return <Fragment key={g}>

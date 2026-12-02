@@ -104,6 +104,13 @@ pages (`file_read`, `web_scan`) to spot-check a result, but never edit or run th
 - Reflect scripts are event monitors only: observe and report external changes.
   Delegate builds, edits, commands and deliverables to child tasks, not scripts.
   For waiting_external, register a live event source first and save the reason.
+- Talking to the user: the user sees only what you say with `conductor_say`; your
+  thinking, tool calls and intermediate text are hidden in a collapsed log. Call it
+  whenever there is something worth telling: a plan, dispatched work, a finished
+  task, a result, a problem, or a decision you need. Do not narrate every step. It
+  returns at once, so keep working after it. The user may send more messages while
+  you work; they reach you mid-run, and you answer with `conductor_say` when useful.
+  Text written at the end of your turn is still shown, but prefer `conductor_say`.
 """
 
 REFLECT_PROMPT = """
@@ -176,6 +183,14 @@ def _tool(name, description, properties=None, required=()):
         "parameters": {"type": "object", "properties": properties or {},
                        "required": list(required)}}}
 
+
+SAY_TOOL = _tool(
+    "conductor_say",
+    "Say something to the user now. It appears as a chat message (and is sent to linked "
+    "channels) while you keep working; it returns immediately. Use it for progress, "
+    "results, problems and questions; your other output is hidden from the user.",
+    {"text": {"type": "string", "description": "Markdown message for the user."}},
+    ("text",))
 
 TASK_ID = {"task_id": {"type": "string", "description": "Task id returned by conductor_dispatch."}}
 TASK_IDS = {"task_ids": {"type": "array", "items": {"type": "string"},
@@ -404,6 +419,12 @@ def apply(ctx, config):
         run.__name__ = name or ("conductor_" + op)
         return run
 
+    def say(handler, args, response):
+        # Display-only: the UI and channels read the text from the tool call itself.
+        text = str((args or {}).get("text") or "").strip()
+        return "Shown to the user. Keep working." if text else "Error: text is empty."
+    say.__name__ = "conductor_say"
+
     def setup():
         state["checked"] = True
         try:
@@ -431,7 +452,8 @@ def apply(ctx, config):
             return
         for name, (schema, op) in TOOLS.items():
             ctx.scope.add(tools.register(schema, handler_for(op, name)))
-        mine = set(TOOLS) | set(KEEP)
+        ctx.scope.add(tools.register(SAY_TOOL, say))
+        mine = set(TOOLS) | set(KEEP) | {"conductor_say"}
         for name in tools.names():
             if name and name not in mine:
                 ctx.scope.add(tools.disable(name))

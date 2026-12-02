@@ -744,7 +744,15 @@ class Hub:
         if not channel:
             return
         data = envelope.get("data") if isinstance(envelope.get("data"), dict) else {}
+        # ``conductor_say`` is the conductor talking to the user mid-run: deliver it
+        # as an ordinary chat message on every adapter, not only as progress.
+        say = ""
+        if name == "tool.call" and data.get("name") == "conductor_say":
+            args = data.get("args") if isinstance(data.get("args"), dict) else {}
+            say = str(args.get("text") or "").strip()
         for target, chat in self._targets(channel, envelope.get("session_id")):
+            if say:
+                self.reply(target, chat, say)
             adapter = self.adapters.get(target)
             if adapter is not None and callable(getattr(adapter, "progress", None)):
                 self.outbox.put((target, str(chat), "progress", (run_id, name, data)))
