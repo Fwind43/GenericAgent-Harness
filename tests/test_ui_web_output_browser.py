@@ -368,6 +368,7 @@ def test_markdown_safety_copy_and_themes(conductor_app, browser):
     assert page.locator('.body.md a[href="https://example.test/docs"]').get_attribute("rel") == "noopener noreferrer"
     assert page.locator('.body.md input:not([disabled])').count() == 0
     open_process(page)
+    pw.expect(page.locator(".gah-proc-head").first).to_contain_text(" · ")
     chip = page.locator(".step > summary .tok")
     # Input/output/cache counts render as icon + number spans (icons are SVG, so no arrow text).
     assert chip.count() == 1
@@ -391,6 +392,8 @@ def test_markdown_safety_copy_and_themes(conductor_app, browser):
             if not page.locator("#theme").is_visible():
                 page.locator(".gah-head-more").click()
             page.select_option("#theme", theme)
+            if page.locator(".gah-head-more").get_attribute("aria-expanded") == "true":
+                page.locator(".gah-head-more").click()
             assert page.locator("html").get_attribute("data-theme") == theme
             palette.add(page.evaluate("getComputedStyle(document.body).backgroundColor"))
             assert_layout(page)
