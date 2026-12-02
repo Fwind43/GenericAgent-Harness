@@ -335,6 +335,50 @@ export const ProcessLog = memo(function ProcessLog({ message: m }: { message: Me
     <Step key={turn.turn ?? index} turn={turn} live={running && index === turns.length - 1} />)}
     <MessageStats m={m} turns={turns} /></div>;
 });
+/** Ordinary (non-conductor) chats keep the run's steps inline, folded above the final turn. */
+function StepsBody({ m, turns, running, awaiting, finalQuestion }: { m: Message; turns: Turn[]; running: boolean; awaiting: boolean; finalQuestion: boolean }) {
+  const fin = turns.at(-1);
+  // Once the run has stopped, its last turn is the outcome the user sees, so it stays
+  // visible even when it ended on a tool call; only a live turn stays folded in the steps.
+  const finalTurn = fin && ((!fin.tools.length && fin.reply) || finalQuestion
+    || (!running && (fin.reply || fin.tools.length || fin.thinking))) ? fin : null;
+  const steps = finalTurn ? turns.slice(0, -1) : turns;
+  // A note records the last turn started when it was delivered, so it belongs after
+  // that turn. Steps are split into separate collapsible groups around notes.
+  const notes = (m.notes ?? []).map((note, i) => ({ note, i, at: typeof note.turn === 'number' ? note.turn : Infinity }));
+  const groups: { steps: Turn[]; notes: typeof notes }[] = [{ steps: [], notes: [] }];
+  let pending = notes.slice();
+  for (const step of steps) {
+    const before = pending.filter(n => n.at < (step.turn ?? 0));
+    if (before.length) {
+      groups.at(-1)!.notes.push(...before);
+      pending = pending.filter(n => !before.includes(n));
+      groups.push({ steps: [], notes: [] });
+    }
+    groups.at(-1)!.steps.push(step);
+  }
+  const finalAt = finalTurn ? finalTurn.turn ?? Infinity : !running && fin?.reply ? -Infinity : Infinity;
+  const after = pending.filter(n => n.at >= finalAt);
+  groups.at(-1)!.notes.push(...pending.filter(n => !after.includes(n)));
+  return <>
+    {groups.map((group, g) => {
+      const active = running && g === groups.length - 1;
+      return <Fragment key={g}>
+        {!!group.steps.length && <Disclosure className={'steps' + (active ? ' running' : '')} initial={active} lazy={false} title={<>
+          <span className="process-dot" /><span>{active ? T('执行中 · ', 'Working · ') : T('执行过程 · ', 'Steps · ')}{group.steps.length}{T(' 步', ' steps')}</span>
+        </>}>{group.steps.map((turn, index) => <Step key={turn.turn} turn={turn} live={active && !finalTurn && index === group.steps.length - 1} />)}</Disclosure>}
+        {group.notes.map(n => <Note key={n.i} note={n.note} />)}
+      </Fragment>;
+    })}
+    {finalTurn ? <><div className="final-step-label"><span className="no">{T('步骤 ', 'Step ')}{finalTurn.turn ?? turns.length}</span>
+      {titleOf(finalTurn) && <span className="ttl" title={titleOf(finalTurn)}>{titleOf(finalTurn)}</span>}<Tokens usage={finalTurn.usage} /></div>
+      <Thinking text={finalTurn.thinking} stream={running} /><Summary text={summaryOf(finalTurn)} />
+      {finalTurn.reply && <Markdown text={finalTurn.reply} stream={running} className={'body' + (running && !finalTurn.tools.length ? ' cursor' : '')} />}
+      {finalTurn.tools.map((tool, index) => <Tool key={tool.id || index} tool={tool} turn={finalTurn.turn} position={index} awaiting={awaiting && window.GAHOutput.isAskUser(tool.name)} />)}
+    </> : running ? <div className="body working cursor" /> : fin?.reply ? <><Summary text={summaryOf(fin)} /><Markdown text={fin.reply} /></> : null}
+    {after.map(n => <Note key={n.i} note={n.note} />)}
+  </>;
+}
 const MessageView = memo(function MessageView({ message: m, last }: { message: Message; last: boolean }) {
   const conductorChat = useConductorChat();
   const queue = useQueue();
@@ -346,7 +390,8 @@ const MessageView = memo(function MessageView({ message: m, last }: { message: M
     && fin.tools.some(t => window.GAHOutput.isAskUser(t.name) && (t.status !== 'done' || t.ok));
   const reply = (fin ? fin.reply : m.text) || '';
   const awaiting = last && finalQuestion;
-  const items = m.role === 'assistant' && turns.length ? talkItems(m, turns, running, awaiting) : null;
+  const talk = conductorChat || turns.some(t => t.tools.some(tool => tool.name === SAY_TOOL));
+  const items = talk && m.role === 'assistant' && turns.length ? talkItems(m, turns, running, awaiting) : null;
   // In a conductor chat a message sent mid-run shows at once; steering it in is background work.
   if (items && conductorChat && running && last) (queue ?? []).forEach(q => {
     if (q.state === 'steering' && q.text) items.push({ at: Infinity, order: 4, key: `queued-${q.id}`, user: true,
@@ -371,7 +416,7 @@ const MessageView = memo(function MessageView({ message: m, last }: { message: M
       {m.reasoning_effort?.trim() && <span className="reasoning-effort" title={T('本条回复的思考强度：', 'Reasoning effort for this reply: ') + m.reasoning_effort.trim()}>{m.reasoning_effort.trim()}</span>}
       <MessageTime message={m} />
     </div>}
-    {m.role === 'user' ? <>{m.source === 'conductor' && <div className="msg-source conductor">{T('来自指挥家', 'From Conductor')}</div>}<MessageAttachments items={m.attachments} />{m.text ? <div className="body">{m.text}</div> : null}<MessageTime message={m} /></> : body ? <TalkBody items={body} running={running} /> : <Markdown text={m.text || ''} stream={running} className={'body' + (running ? ' cursor' : '')} />}
+    {m.role === 'user' ? <>{m.source === 'conductor' && <div className="msg-source conductor">{T('来自指挥家', 'From Conductor')}</div>}<MessageAttachments items={m.attachments} />{m.text ? <div className="body">{m.text}</div> : null}<MessageTime message={m} /></> : body ? <TalkBody items={body} running={running} /> : m.role === 'assistant' && turns.length ? <StepsBody m={m} turns={turns} running={running} awaiting={awaiting} finalQuestion={finalQuestion} /> : <Markdown text={m.text || ''} stream={running} className={'body' + (running ? ' cursor' : '')} />}
     {m.role === 'assistant' && <div className="message-actions">
       {!conductorChat && <MessageStats m={m} turns={turns} />}
       {reply && !running && <CopyButton text={reply} label={T('复制回复', 'Copy reply')} />}

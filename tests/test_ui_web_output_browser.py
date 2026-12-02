@@ -527,9 +527,11 @@ def test_swarm_steer_note_and_reply_to_render_as_wake_card(output_app, browser):
     align = steered_card.evaluate("el => getComputedStyle(el).alignItems")
     assert align == "stretch", align
 
-    # A manual steer appears as a user bubble interleaved with the assistant's reply.
-    plain_steer = page.locator(".talk-user .body")
-    pw.expect(plain_steer).to_have_text("用户手动补充的引导")
+    # Outside conductor chats a plain user steer note still uses the regular .note-body bubble.
+    plain_steer = page.locator(".msg-note.steer:not(.swarm-wake)")
+    assert plain_steer.count() == 1
+    assert plain_steer.locator(".note-kind").inner_text() == "\u5f15\u5bfc"
+    assert plain_steer.locator(".note-body").inner_text() == "\u7528\u6237\u624b\u52a8\u8865\u5145\u7684\u5f15\u5bfc"
 
     # Regular user-role SwarmWake also parses (re #N) cleanly.
     user_wake = page.locator(".msg.conductor-wake.swarm-wake")
