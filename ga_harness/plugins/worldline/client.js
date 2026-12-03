@@ -1,5 +1,6 @@
 (function(react, sdk) {
   "use strict";
+  var _a;
   const MARK = "gah-wl";
   function button(label, title, onClick, disabled = false) {
     const b = document.createElement("button");
@@ -38,67 +39,108 @@
     editing = null;
     repaint();
   }
+  const autoSize = typeof CSS !== "undefined" && ((_a = CSS.supports) == null ? void 0 : _a.call(CSS, "field-sizing", "content"));
+  function fitArea(area) {
+    if (autoSize) return;
+    const kept = [];
+    for (let el = area.parentElement; el; el = el.parentElement) if (el.scrollTop) kept.push([el, el.scrollTop]);
+    area.style.height = "auto";
+    area.style.height = `${area.scrollHeight + 2}px`;
+    for (const [el, top] of kept) el.scrollTop = top;
+  }
   function editor(api, current, busy) {
     const box = document.createElement("div");
     box.className = "gah-wl-edit";
     const area = document.createElement("textarea");
     area.className = "gah-wl-edit-input";
     area.value = current.draft;
-    area.rows = 1;
-    const fit = () => {
-      area.style.height = "auto";
-      area.style.height = `${area.scrollHeight}px`;
-    };
+    area.rows = 3;
+    area.spellcheck = false;
+    area.setAttribute("aria-label", sdk.T("编辑消息", "Edit message"));
+    if (autoSize) box.classList.add("gah-wl-auto");
+    const foot = document.createElement("div");
+    foot.className = "gah-wl-edit-foot";
+    const hint = document.createElement("span");
+    hint.className = "gah-wl-edit-hint";
     const actions = document.createElement("div");
     actions.className = "gah-wl-edit-actions";
     const cancel = Object.assign(document.createElement("button"), { type: "button", className: "gah-wl-edit-cancel", textContent: sdk.T("取消", "Cancel") });
     const send = Object.assign(document.createElement("button"), { type: "button", className: "gah-wl-edit-send", textContent: sdk.T("发送", "Send") });
     const sync = (running) => {
       send.disabled = running || current.sending || !area.value.trim();
+      const label = current.sending ? sdk.T("发送中…", "Sending…") : sdk.T("发送", "Send");
+      if (send.textContent !== label) send.textContent = label;
+      const tip = current.sending ? sdk.T("正在创建新世界线…", "Starting a new worldline…") : running ? sdk.T("当前回复结束后才能发送", "You can send once the current reply finishes") : sdk.T("Enter 发送 · Shift+Enter 换行 · Esc 取消", "Enter to send · Shift+Enter for a new line · Esc to cancel");
+      if (hint.textContent !== tip) hint.textContent = tip;
+      box.classList.toggle("gah-wl-busy", running && !current.sending);
+    };
+    const remember = () => {
+      current.draft = area.value;
+      current.start = area.selectionStart;
+      current.end = area.selectionEnd;
     };
     const submit = async () => {
       if (send.disabled) return;
       current.sending = true;
+      area.readOnly = true;
       sync(busy);
       const ok = await act(api, "fork", { session_id: current.sid, index: current.index, text: area.value });
       current.sending = false;
+      area.readOnly = false;
       if (ok && editing === current) closeEditor();
-      else sync(busy);
+      else {
+        sync(busy);
+        area.focus();
+      }
     };
     area.addEventListener("input", () => {
-      current.draft = area.value;
-      fit();
+      remember();
+      fitArea(area);
       sync(busy);
     });
+    area.addEventListener("select", remember);
+    area.addEventListener("keyup", remember);
+    area.addEventListener("mouseup", remember);
+    area.addEventListener("focus", () => {
+      current.focused = true;
+    });
+    area.addEventListener("blur", () => {
+      remember();
+      current.focused = false;
+    });
     area.addEventListener("keydown", (event) => {
-      if (event.isComposing) return;
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Escape") {
         event.preventDefault();
+        event.stopPropagation();
         closeEditor();
-      } else if (event.key === "Enter" && !event.shiftKey) {
+      } else if (event.key === "Enter" && !event.shiftKey && !event.altKey) {
         event.preventDefault();
         void submit();
       }
     });
-    cancel.addEventListener("click", (event) => {
-      event.stopPropagation();
-      closeEditor();
-    });
-    send.addEventListener("click", (event) => {
-      event.stopPropagation();
-      void submit();
-    });
+    box.addEventListener("click", (event) => event.stopPropagation());
+    cancel.addEventListener("click", () => closeEditor());
+    send.addEventListener("click", () => void submit());
     actions.append(cancel, send);
-    box.append(area, actions);
+    foot.append(hint, actions);
+    box.append(area, foot);
     box.gahSync = (running) => {
       busy = running;
       sync(running);
     };
     sync(busy);
     requestAnimationFrame(() => {
-      fit();
-      area.focus();
-      area.setSelectionRange(area.value.length, area.value.length);
+      fitArea(area);
+      if (current.opened && !current.focused) return;
+      const first = !current.opened;
+      current.opened = true;
+      area.focus({ preventScroll: true });
+      area.setSelectionRange(current.start, current.end);
+      if (first) {
+        area.scrollTop = area.scrollHeight;
+        box.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      }
     });
     return box;
   }
@@ -106,7 +148,7 @@
     const box = document.createElement("div");
     box.className = "gah-wl-bar";
     box.append(button("✎", sdk.T("编辑并重发", "Edit and resend"), () => {
-      editing = { sid, index, draft: text, sending: false };
+      editing = { sid, index, draft: text, sending: false, start: text.length, end: text.length, focused: false, opened: false };
       repaint();
     }, busy));
     box.append(button("↻", sdk.T("重新生成", "Regenerate"), () => act(api, "fork", { session_id: sid, index }), busy));
@@ -156,20 +198,20 @@
       const sid = state.session_id;
       if (!thread || !sid) return;
       const paint = () => {
-        var _a;
+        var _a2;
         observer.disconnect();
         const busy = state.running || pending.has(sid);
         const nodes = Array.from(thread.children).filter((node) => node.classList.contains("msg"));
         const offset = Math.max(0, state.messages.length - nodes.length);
         let lastUser = -1;
-        for (let i = offset - 1; i >= 0; i--) if (((_a = state.messages[i]) == null ? void 0 : _a.role) === "user") {
+        for (let i = offset - 1; i >= 0; i--) if (((_a2 = state.messages[i]) == null ? void 0 : _a2.role) === "user") {
           lastUser = i;
           break;
         }
         nodes.forEach((node, position) => {
-          var _a2, _b, _c;
+          var _a3, _b, _c;
           const index = offset + position;
-          (_a2 = node.querySelector(":scope > .gah-wl-bar")) == null ? void 0 : _a2.remove();
+          (_a3 = node.querySelector(":scope > .gah-wl-bar")) == null ? void 0 : _a3.remove();
           (_b = node.querySelector(".gah-wl-branch")) == null ? void 0 : _b.remove();
           const message = state.messages[index];
           const mine = !!editing && editing.sid === sid && editing.index === index && (message == null ? void 0 : message.role) === "user";

@@ -12,16 +12,28 @@
 .gah-wl-nav { display: inline-flex; align-items: center; gap: 2px; }
 .gah-wl-count { min-width: 2.5em; text-align: center; opacity: .7; font-variant-numeric: tabular-nums; }
 
-/* In-place edit: the editor replaces the bubble's text and hover actions while open. */
+/* In-place edit: the editor replaces the bubble's text and hover actions while open.
+   It takes the full thread width and mirrors the main composer so editing feels the same. */
 .msg.user.gah-wl.gah-wl-editing { justify-items: stretch; }
 .msg.user.gah-wl-editing > .body,
 .msg.user.gah-wl-editing > .gah-wl-bar,
 .msg.user.gah-wl-editing > .message-time { display: none; }
-.gah-wl-edit { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 8px; width: 100%; box-sizing: border-box; padding: 10px 12px; border: 1px solid rgba(127,127,127,.35); border-radius: 12px; background: var(--gah-surface, rgba(127,127,127,.08)); }
-.gah-wl-edit:focus-within { border-color: rgba(127,127,127,.6); }
-.gah-wl-edit-input { width: 100%; box-sizing: border-box; min-height: 1.5em; max-height: 50vh; resize: none; overflow-y: auto; border: 0; outline: none; background: transparent; color: inherit; font: inherit; line-height: 1.5; padding: 0; }
-.gah-wl-edit-actions { display: flex; justify-content: flex-end; gap: 8px; }
-.gah-wl-edit-actions button { border: 1px solid rgba(127,127,127,.35); background: transparent; color: inherit; font: inherit; font-size: 13px; padding: 4px 14px; border-radius: 999px; cursor: pointer; }
-.gah-wl-edit-actions button:hover:not(:disabled) { background: rgba(127,127,127,.15); }
-.gah-wl-edit-actions .gah-wl-edit-send { font-weight: 600; border-color: rgba(127,127,127,.6); background: rgba(127,127,127,.18); }
-.gah-wl-edit-actions button:disabled { opacity: .4; cursor: default; }
+.gah-wl-edit { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 6px; width: 100%; min-width: 0; box-sizing: border-box; padding: 12px 12px 8px 16px; border: 1px solid var(--border, rgba(127,127,127,.35)); border-radius: 20px; background: var(--surface, transparent); color: var(--text, inherit); box-shadow: 0 1px 6px rgba(0,0,0,.04); transition: border-color .15s, box-shadow .15s; }
+.gah-wl-edit:focus-within { border-color: var(--muted, rgba(127,127,127,.6)); box-shadow: 0 2px 12px rgba(0,0,0,.08); }
+.gah-wl-edit-input { display: block; width: 100%; box-sizing: border-box; min-height: calc(4.5em + 8px); min-height: calc(3lh + 8px); max-height: min(50vh, 420px); resize: none; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; border: 0; outline: none; background: transparent; color: inherit; font: inherit; font-size: 15px; line-height: 1.5; padding: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4; }
+.gah-wl-auto .gah-wl-edit-input { field-sizing: content; }
+.gah-wl-edit-input:read-only { opacity: .6; }
+.gah-wl-edit-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.gah-wl-edit-hint { flex: 1 1 auto; min-width: 0; font-size: 12px; color: var(--muted, inherit); opacity: .9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.gah-wl-busy .gah-wl-edit-hint { color: var(--danger, inherit); opacity: .85; }
+.gah-wl-edit-actions { display: flex; flex: none; justify-content: flex-end; gap: 8px; margin-left: auto; }
+.gah-wl-edit-actions button { border: 1px solid var(--border, rgba(127,127,127,.35)); background: transparent; color: inherit; font: inherit; font-size: 13px; line-height: 1.4; padding: 5px 16px; border-radius: 999px; cursor: pointer; transition: background .15s, opacity .15s; }
+.gah-wl-edit-actions .gah-wl-edit-cancel:hover:not(:disabled) { background: var(--surface-muted, rgba(127,127,127,.15)); }
+.gah-wl-edit-actions .gah-wl-edit-send { font-weight: 600; border-color: var(--accent, rgba(127,127,127,.6)); background: var(--accent, rgba(127,127,127,.18)); color: var(--on-accent, inherit); }
+.gah-wl-edit-actions .gah-wl-edit-send:hover:not(:disabled) { opacity: .85; }
+.gah-wl-edit-actions button:disabled { opacity: .35; cursor: default; }
+@media (max-width: 760px) {
+  .gah-wl-edit { padding: 10px 10px 8px 12px; border-radius: 16px; }
+  .gah-wl-edit-input { max-height: min(40vh, 260px); font-size: 16px; }
+  .gah-wl-edit-hint { display: none; }
+}
