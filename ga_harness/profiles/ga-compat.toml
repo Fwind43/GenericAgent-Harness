@@ -123,6 +123,12 @@ name = "worldline"
 name = "run-queue"
 
 # AI session titles: auto-title after the first reply; "AI title" in the chat menu
+# scheduled tasks: runs GenericAgent sche_tasks/*.json in harness sessions; off by default so it
+# does not double-fire alongside GA's own reflect/scheduler.py
+[[plugins]]
+name = "scheduler"
+disabled = true
+
 [[plugins]]
 name = "session-title"
 

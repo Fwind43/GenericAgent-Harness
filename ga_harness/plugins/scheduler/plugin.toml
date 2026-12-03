@@ -1,0 +1,39 @@
+name = "scheduler"
+category = "extension"
+entry = "main:apply"
+description = "Scheduled tasks: runs GenericAgent's sche_tasks/*.json (schedule/repeat/max_delay_hours) as harness sessions; each trigger is recorded so a failed run is not re-sent every poll."
+description_zh = "定时任务：按 GenericAgent 的 sche_tasks/*.json（schedule/repeat/max_delay_hours）在 harness 会话中执行；每次触发都会记录，失败的任务不会被反复重发。"
+inject = ["web.host", "sessions", "runs?"]
+
+[settings.enabled]
+type = "boolean"
+default = true
+label = "Run scheduled tasks"
+label_zh = "执行定时任务"
+description = "Off pauses automatic triggers; tasks can still be started through the API."
+description_zh = "关闭后暂停自动触发，仍可通过接口手动执行。"
+
+[settings.session_mode]
+type = "choice"
+default = "new"
+options = [{ value = "new", label = "New chat per run", label_zh = "每次新建会话" }, { value = "reuse", label = "One chat per task", label_zh = "每个任务复用一个会话" }]
+label = "Session"
+label_zh = "会话方式"
+description = "Default for tasks without a \"session\" field."
+description_zh = "任务 JSON 未写 session 字段时的默认值。"
+
+[settings.interval]
+type = "integer"
+default = 60
+label = "Poll interval (s)"
+label_zh = "轮询间隔（秒）"
+description = "How often sche_tasks is checked (minimum 15)."
+description_zh = "检查 sche_tasks 的间隔（最小 15 秒）。"
+
+[settings.tasks_dir]
+type = "string"
+default = ""
+label = "Tasks folder"
+label_zh = "任务目录"
+description = "Leave empty for <GenericAgent>/sche_tasks."
+description_zh = "留空则使用 <GenericAgent>/sche_tasks。"
