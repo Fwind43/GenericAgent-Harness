@@ -48,6 +48,7 @@
     });
   };
   const isMarkdown = (path) => /\.(md|markdown|mdx)$/i.test(path);
+  const isHtml = (path) => /\.html?$/i.test(path);
   function Badge({ code }) {
     return code ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sb-badge" + statusClass(code), title: statusTitle(code), children: code === "?" ? "U" : code }) : null;
   }
@@ -297,6 +298,8 @@
       if (canLeave()) then();
     };
     const markdown = isMarkdown(path) && !raw;
+    const html = isHtml(path) && !raw;
+    const media = data ? api.fileURL(data.abs) : "";
     const editable = (data == null ? void 0 : data.kind) === "text" && !data.truncated;
     return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sb-view", children: [
       /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sb-vhead", children: [
@@ -306,7 +309,7 @@
         ] }),
         data ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "meta", children: fmtSize(data.size) }) : null,
         /* @__PURE__ */ jsxRuntime.jsx("span", { className: "spacer" }),
-        (data == null ? void 0 : data.kind) === "text" && (draft !== null || !markdown) ? /* @__PURE__ */ jsxRuntime.jsx(
+        (data == null ? void 0 : data.kind) === "text" && (draft !== null || !(markdown || html)) ? /* @__PURE__ */ jsxRuntime.jsx(
           "button",
           {
             type: "button",
@@ -317,7 +320,7 @@
             children: sdk.T("自动换行", "Word wrap")
           }
         ) : null,
-        draft === null && (data == null ? void 0 : data.kind) === "text" && isMarkdown(path) ? /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sb-btn", onClick: () => setRaw(!raw), children: raw ? sdk.T("预览", "Preview") : sdk.T("源码", "Source") }) : null,
+        draft === null && (data == null ? void 0 : data.kind) === "text" && (isMarkdown(path) || isHtml(path)) ? /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sb-btn", onClick: () => setRaw(!raw), children: raw ? sdk.T("预览", "Preview") : sdk.T("源码", "Source") }) : null,
         draft === null && editable ? /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sb-btn", onClick: () => setDraft(data.text), children: sdk.T("编辑", "Edit") }) : null,
         draft !== null ? /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
           /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sb-btn", disabled: saving, onClick: () => leave(() => setDraft(null)), children: sdk.T("取消", "Cancel") }),
@@ -326,7 +329,7 @@
         /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-icon-btn", "aria-label": sdk.T("关闭文件", "Close file"), title: sdk.T("关闭文件", "Close file"), onClick: () => leave(onClose), children: /* @__PURE__ */ jsxRuntime.jsx(sdk.Icon, { name: "x" }) })
       ] }),
       error ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sb-error", children: error }) : null,
-      !data ? error ? null : /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sb-note", children: sdk.T("加载中…", "Loading…") }) : data.kind === "image" ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sb-image", children: /* @__PURE__ */ jsxRuntime.jsx("img", { src: api.fileURL(data.abs), alt: baseName(path) }) }) : data.kind === "binary" ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sb-note", children: sdk.T("二进制或非 UTF-8 文件，无法预览", "Binary or non-UTF-8 file; no preview") }) : draft !== null ? /* @__PURE__ */ jsxRuntime.jsx(
+      !data ? error ? null : /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sb-note", children: sdk.T("加载中…", "Loading…") }) : data.kind === "image" ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sb-image", children: /* @__PURE__ */ jsxRuntime.jsx("img", { src: media, alt: baseName(path) }, data.mtime) }) : data.kind === "video" ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sb-media", children: /* @__PURE__ */ jsxRuntime.jsx("video", { src: media, controls: true, preload: "metadata" }, data.mtime) }) : data.kind === "audio" ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sb-media", children: /* @__PURE__ */ jsxRuntime.jsx("audio", { src: media, controls: true, preload: "metadata" }, data.mtime) }) : data.kind === "pdf" ? /* @__PURE__ */ jsxRuntime.jsx("iframe", { className: "gah-sb-frame", src: media, title: baseName(path) }, data.mtime) : data.kind === "binary" ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sb-note", children: sdk.T("二进制或非 UTF-8 文件，无法预览", "Binary or non-UTF-8 file; no preview") }) : draft !== null ? /* @__PURE__ */ jsxRuntime.jsx(
         "textarea",
         {
           className: "gah-sb-edit" + (wrap ? " gah-sb-wrap" : ""),
@@ -352,7 +355,7 @@
         }
       ) : /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
         data.truncated ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sb-note", children: sdk.T("文件超过 1 MB，仅显示开头且不可编辑", "File exceeds 1 MB: showing the beginning, read-only") }) : null,
-        markdown ? /* @__PURE__ */ jsxRuntime.jsx(Markdown, { text: data.text }) : /* @__PURE__ */ jsxRuntime.jsx("pre", { className: "gah-sb-code" + (wrap ? " gah-sb-wrap" : ""), children: data.text })
+        markdown ? /* @__PURE__ */ jsxRuntime.jsx(Markdown, { text: data.text }) : html ? /* @__PURE__ */ jsxRuntime.jsx("iframe", { className: "gah-sb-frame", sandbox: "allow-scripts allow-forms allow-modals allow-popups", srcDoc: data.text, title: baseName(path) }) : /* @__PURE__ */ jsxRuntime.jsx("pre", { className: "gah-sb-code" + (wrap ? " gah-sb-wrap" : ""), children: data.text })
       ] })
     ] });
   }

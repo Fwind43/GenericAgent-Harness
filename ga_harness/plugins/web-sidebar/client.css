@@ -69,6 +69,10 @@
 .gah-sb-md{flex:1;min-height:0;overflow:auto;padding:12px 16px;overflow-wrap:anywhere;scrollbar-width:thin;scrollbar-color:var(--border) transparent}
 .gah-sb-image{flex:1;min-height:0;overflow:auto;display:flex;align-items:flex-start;justify-content:center;padding:12px}
 .gah-sb-image img{max-width:100%;height:auto;border:1px solid var(--border);border-radius:6px;background:repeating-conic-gradient(color-mix(in srgb,var(--text) 8%,transparent) 0 25%,transparent 0 50%) 0 0/16px 16px}
+.gah-sb-media{flex:1;min-height:0;overflow:auto;display:flex;align-items:center;justify-content:center;padding:12px}
+.gah-sb-media video{max-width:100%;max-height:100%;border-radius:6px;background:#000}
+.gah-sb-media audio{width:100%}
+.gah-sb-frame{flex:1;min-height:0;width:100%;border:0;background:#fff}
 @media (max-width:760px){
   .gah-sb{position:fixed;inset:0;width:auto !important;z-index:40;border-left:0}
   .gah-sb-resize{display:none}

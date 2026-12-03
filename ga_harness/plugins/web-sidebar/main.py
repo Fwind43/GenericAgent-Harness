@@ -31,6 +31,11 @@ SEARCH_SECONDS = 2.0
 GIT_TIMEOUT = 8
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".mypy_cache", ".pytest_cache", "dist", "build", ".next", "target"}
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svg", ".avif"}
+VIDEO_EXT = {".mp4", ".webm", ".mov", ".m4v", ".ogv", ".mkv"}
+AUDIO_EXT = {".mp3", ".wav", ".ogg", ".oga", ".m4a", ".aac", ".flac", ".opus"}
+# Viewed through the host's /api/file (range-streamed media, inline PDF), never read as text here.
+MEDIA_KIND = {**{e: "image" for e in IMAGE_EXT}, **{e: "video" for e in VIDEO_EXT},
+              **{e: "audio" for e in AUDIO_EXT}, ".pdf": "pdf"}
 BOM = b"\xef\xbb\xbf"
 
 
@@ -151,8 +156,9 @@ def read_file(root, target):
     st = target.stat()
     out = {"path": relpath(root, target), "abs": str(target), "size": st.st_size, "mtime": str(st.st_mtime_ns),
            "kind": "binary", "text": "", "eol": "\n", "bom": False, "truncated": False}
-    if target.suffix.lower() in IMAGE_EXT:
-        out["kind"] = "image"
+    media = MEDIA_KIND.get(target.suffix.lower())
+    if media:
+        out["kind"] = media
         return out
     with open(target, "rb") as fh:
         data = fh.read(TEXT_LIMIT + 1)
