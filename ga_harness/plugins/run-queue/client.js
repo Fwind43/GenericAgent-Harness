@@ -19,7 +19,7 @@
       }
     };
     const edit = async (item) => {
-      const value = await sdk.promptDialog({ title: sdk.T("编辑排队消息", "Edit queued message"), value: item.text, confirm: sdk.T("保存", "Save") });
+      const value = await sdk.promptDialog({ title: sdk.T("编辑排队消息", "Edit queued message"), value: item.text, multiline: true, confirm: sdk.T("保存", "Save") });
       if (value != null && value.trim() && value !== item.text) await act("edit", { id: item.id, text: value });
     };
     return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-queue", "aria-label": sdk.T("消息队列", "Message queue"), children: [

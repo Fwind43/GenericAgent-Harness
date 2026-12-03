@@ -114,7 +114,8 @@ export function useOperation(api: PluginAPI, allowRunning = false) {
 }
 
 // Promise-based replacements for window.alert/confirm/prompt, sharing the .gah-dialog look.
-export type AskOptions = { title: string; message?: string; confirm?: string; cancel?: string; danger?: boolean; placeholder?: string };
+// multiline (prompt only): a growing textarea; Enter submits, Shift+Enter adds a line, Esc cancels.
+export type AskOptions = { title: string; message?: string; confirm?: string; cancel?: string; danger?: boolean; placeholder?: string; multiline?: boolean };
 type AskMode = 'alert' | 'confirm' | 'prompt';
 function AskDialog({ mode, options, initial, done }: { mode: AskMode; options: AskOptions; initial: string; done: (value: string | null) => void }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -122,13 +123,22 @@ function AskDialog({ mode, options, initial, done }: { mode: AskMode; options: A
   useLayoutEffect(() => { ref.current?.showModal(); }, []);
   const finish = (result: string | null) => { ref.current?.close(); done(result); };
   const ok = options.confirm ?? T('\u786e\u5b9a', 'OK');
-  return <dialog ref={ref} className="gah-dialog gah-ask" aria-label={options.title} onCancel={event => { event.preventDefault(); finish(mode === 'alert' ? '' : null); }}>
+  const multiline = mode === 'prompt' && !!options.multiline;
+  return <dialog ref={ref} className={multiline ? 'gah-dialog gah-ask gah-ask-wide' : 'gah-dialog gah-ask'} aria-label={options.title} onCancel={event => { event.preventDefault(); finish(mode === 'alert' ? '' : null); }}>
     <form onSubmit={event => { event.preventDefault(); if (mode === 'prompt' && !value.trim()) return; finish(mode === 'prompt' ? value : ''); }}>
       <div className="dialog-head"><h2>{options.title}</h2></div>
       <div className="dialog-content">
         {options.message && <p className="gah-ask-msg">{options.message}</p>}
-        {mode === 'prompt' && <input className="gah-ask-input" autoFocus value={value} placeholder={options.placeholder} aria-label={options.title} onFocus={event => event.currentTarget.select()} onChange={event => setValue(event.target.value)} />}
+        {multiline && <textarea className="gah-ask-input gah-ask-area" autoFocus rows={3} value={value} placeholder={options.placeholder} aria-label={options.title}
+          onFocus={event => { const area = event.currentTarget; area.setSelectionRange(area.value.length, area.value.length); area.scrollTop = area.scrollHeight; }}
+          onChange={event => setValue(event.target.value)}
+          onKeyDown={event => {
+            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+            if (event.key === 'Enter' && !event.shiftKey && !event.altKey) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); }
+          }} />}
+        {mode === 'prompt' && !multiline && <input className="gah-ask-input" autoFocus value={value} placeholder={options.placeholder} aria-label={options.title} onFocus={event => event.currentTarget.select()} onChange={event => setValue(event.target.value)} />}
         <div className="gah-ask-actions">
+          {multiline && <span className="gah-ask-hint">{T('Enter \u4fdd\u5b58 \u00b7 Shift+Enter \u6362\u884c \u00b7 Esc \u53d6\u6d88', 'Enter to save \u00b7 Shift+Enter for a new line \u00b7 Esc to cancel')}</span>}
           {mode !== 'alert' && <button type="button" className="secondary" onClick={() => finish(null)}>{options.cancel ?? T('\u53d6\u6d88', 'Cancel')}</button>}
           <button type="submit" className={options.danger ? 'danger' : undefined} autoFocus={mode !== 'prompt'} disabled={mode === 'prompt' && !value.trim()}>{ok}</button>
         </div>

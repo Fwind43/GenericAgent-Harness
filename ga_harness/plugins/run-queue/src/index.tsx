@@ -20,7 +20,7 @@ function QueueList({ api }: { api: PluginAPI }) {
     finally { setPending(''); }
   };
   const edit = async (item: Item) => {
-    const value = await promptDialog({ title: T('\u7f16\u8f91\u6392\u961f\u6d88\u606f', 'Edit queued message'), value: item.text, confirm: T('\u4fdd\u5b58', 'Save') });
+    const value = await promptDialog({ title: T('\u7f16\u8f91\u6392\u961f\u6d88\u606f', 'Edit queued message'), value: item.text, multiline: true, confirm: T('\u4fdd\u5b58', 'Save') });
     if (value != null && value.trim() && value !== item.text) await act('edit', { id: item.id, text: value });
   };
   return (
