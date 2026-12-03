@@ -412,6 +412,7 @@ fn main() {
             startup_status,
             bridge::desktop_call
         ])
+        .on_menu_event(|app, event| bridge::on_menu_event(app, event.id().as_ref()))
         .setup(move |app| {
             let resources = app
                 .path()

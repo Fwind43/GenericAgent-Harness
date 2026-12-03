@@ -51,4 +51,45 @@
     // Backend pages (attachments, api/file) need this session's cookie: keep them in the app.
     send(url.origin === location.origin ? 'openWindow' : 'openExternal', url.href);
   }, true);
+  // Referenced local files (links and inline video/audio/images served from api/file) get a
+  // native file menu, like the Electron shell's "Show in folder" for file links.
+  const fileURL = target => {
+    if (!(target instanceof Element)) return null;
+    const media = target.closest('video, audio, img');
+    const link = target.closest('a[href]');
+    for (const raw of [media && (media.currentSrc || media.src), link?.href]) {
+      if (!raw) continue;
+      try {
+        const url = new URL(raw, location.href);
+        if (url.origin === location.origin && url.pathname.endsWith('/api/file') && url.searchParams.get('path')) return url;
+      } catch { /* not a URL */ }
+    }
+    return null;
+  };
+  document.addEventListener('contextmenu', e => {
+    if (e.defaultPrevented) return;
+    const url = fileURL(e.target);
+    if (!url) return;
+    e.preventDefault();
+    url.searchParams.delete('download');
+    url.searchParams.set('info', '1');
+    // The backend resolves workspace-relative paths and enforces its allowed roots.
+    fetch(url, { credentials: 'same-origin' })
+      .then(r => (r.ok ? r.json() : null))
+      .then(info => { if (info?.path) send('fileMenu', info.path); })
+      .catch(error => console.warn('fileMenu', error));
+  });
+  listen('file:copy', text => {
+    const fallback = () => {
+      const box = document.createElement('textarea');
+      box.value = text;
+      box.style.cssText = 'position:fixed;opacity:0;pointer-events:none';
+      document.body.append(box);
+      box.select();
+      document.execCommand('copy');
+      box.remove();
+    };
+    if (navigator.clipboard?.writeText) navigator.clipboard.writeText(text).catch(fallback);
+    else fallback();
+  });
 })();
