@@ -15,14 +15,19 @@ which only learns that a task ran when the report file appears, every trigger is
 also recorded in a harness-side state file, so a run that fails before writing its
 report waits for the next cooldown instead of being re-sent every poll.
 
-Routes: ``GET /api/p/scheduler/`` lists tasks; ``POST /api/p/scheduler/run``
-with ``{"id": ...}`` starts one now.
+Routes (under ``/api/p/scheduler/``): ``GET`` lists tasks with their live run state,
+``GET history?id=`` the recorded triggers, ``GET output?id=[&session_id=]`` the newest
+assistant message of a task's chat (live while it runs), ``GET report?path=`` a report
+file from ``done/``; ``POST run`` / ``save`` / ``delete`` with ``{"id": ...}`` start a task
+now, create or edit a task file, or move it to ``sche_tasks/.trash``. The management page
+is ``client.js`` (source in ``src/``).
 """
 from __future__ import annotations
 
 import json
 import logging
 import os
+import re
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -33,6 +38,10 @@ log = logging.getLogger("ga_harness.scheduler")
 SOURCE = "scheduler"
 DEFAULT_MAX_DELAY = 6
 STAMP = "%Y-%m-%d_%H%M"
+HERE = Path(__file__).resolve().parent
+HISTORY_LIMIT = 50
+REPORT_LIMIT = 256 * 1024
+TASK_ID = re.compile(r"^[\w\-\u4e00-\u9fff][\w.\-\u4e00-\u9fff]{0,79}$")
 # GA's SOP asks to confirm reflect/scheduler.py via its log and offers a Windows Task Scheduler
 # fallback; tell the agent this run already comes from the harness so it does neither.
 HARNESS_NOTE = ("本次由 GA Harness 调度触发，无需检查或启动 reflect/scheduler.py，"
@@ -212,6 +221,7 @@ def apply(ctx, config):
                 raise RuntimeError(f"task {tid} is still running")
             report = str(done_dir / f"{now.strftime(STAMP)}_{tid}.md")
             info.update(last_trigger=now.timestamp(), report=report, manual=manual, error=None, run_id=None)
+            entry = {"at": now.timestamp(), "manual": manual, "report": report}
             try:
                 done_dir.mkdir(parents=True, exist_ok=True)
                 sid = _session(tid, task)
@@ -226,8 +236,12 @@ def apply(ctx, config):
                 log.warning("scheduler: could not start %s: %s", tid, error)
                 raise
             finally:
+                entry.update(session_id=info.get("session_id"), run_id=info.get("run_id"), error=info.get("error"))
+                history = info.setdefault("history", [])
+                history.append(entry)
+                del history[:-HISTORY_LIMIT]
                 state.save()
-            return dict(info)
+            return _public(info)
 
     def tick(now=None):
         """Trigger every due task once; returns the ids started."""
@@ -260,6 +274,62 @@ def apply(ctx, config):
                 log.warning("scheduler: tick failed", exc_info=True)
             stop.wait(max(15, int(_cfg("interval", 60) or 60)))
 
+    def _public(info):
+        return {k: v for k, v in info.items() if k != "history"}
+
+    def _run(rid):
+        """Status of a run in the run store, or None when unknown."""
+        if runs is None or not rid:
+            return None
+        try:
+            row = runs.get(rid)
+        except Exception:
+            return None
+        return {k: row.get(k) for k in ("id", "status", "error", "created", "updated", "finished") if k in row}
+
+    def _active(sid):
+        if runs is None or not sid:
+            return None
+        try:
+            return runs.active_for(sid)
+        except Exception:
+            return None
+
+    def _query(request, name):
+        value = (request.get("query") or {}).get(name)
+        if isinstance(value, list):
+            value = value[0] if value else None
+        return value if isinstance(value, str) and value else None
+
+    def _task_file(tid):
+        if not isinstance(tid, str) or not TASK_ID.match(tid) or tid in (".", ".."):
+            raise ValueError("task id may only use letters, digits, Chinese, _ - . (max 80)")
+        return tasks_dir / f"{tid}.json"
+
+    def _set_aside(path, folder):
+        """Move ``path`` into ``tasks_dir/<folder>`` under a timestamped name."""
+        target_dir = tasks_dir / folder
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target = target_dir / f"{path.stem}_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.json"
+        os.replace(path, target)
+        return target
+
+    def _validate(task):
+        if not isinstance(task, dict):
+            raise ValueError("task must be an object")
+        if not isinstance(task.get("prompt"), str) or not task["prompt"].strip():
+            raise ValueError("prompt is required")
+        parse_schedule(task.get("schedule", "00:00"))
+        cooldown(task.get("repeat", "daily"))
+        if not isinstance(task.get("enabled", False), bool):
+            raise ValueError("enabled must be true or false")
+        if task.get("session") not in (None, "", "new", "reuse"):
+            raise ValueError("session must be new or reuse")
+        delay = task.get("max_delay_hours")
+        if delay is not None and (isinstance(delay, bool) or not isinstance(delay, (int, float)) or delay < 0):
+            raise ValueError("max_delay_hours must be a non-negative number")
+        return {k: v for k, v in task.items() if not (k == "session" and not v)}
+
     def listing(request):
         now, done_files, rows = datetime.now(), _done_files(), []
         for tid, task in _tasks().items():
@@ -272,7 +342,14 @@ def apply(ctx, config):
                     row["due"], row["reason"] = due(task, now, last)
                 except ValueError as error:
                     row["error"] = str(error)
-            row["state"] = dict(state.task(tid)) if state.has(tid) else None
+            info = state.task(tid) if state.has(tid) else None
+            row["state"] = _public(info) if info else None
+            if info:
+                row["run"] = _run(info.get("run_id"))
+                row["runs"] = len(info.get("history") or [])
+            row["running"] = bool(_active((info or {}).get("session_id")))
+            if not task.get("error"):
+                row["task"] = task
             rows.append(row)
         return 200, {"tasks_dir": str(tasks_dir), "enabled": bool(_cfg("enabled", True)), "tasks": rows}
 
@@ -288,8 +365,112 @@ def apply(ctx, config):
         except Exception as error:
             return 409, {"error": str(error)}
 
+    def history(request):
+        tid = _query(request, "id")
+        if not tid or not state.has(tid):
+            return 200, {"id": tid, "history": []}
+        with lock:
+            entries = [dict(e) for e in state.task(tid).get("history") or []]
+        for entry in entries:
+            entry["run"] = _run(entry.get("run_id"))
+            report = entry.get("report")
+            entry["report_exists"] = bool(report) and Path(report).is_file()
+        entries.reverse()
+        return 200, {"id": tid, "history": entries}
+
+    def output(request):
+        tid = _query(request, "id")
+        info = state.task(tid) if tid and state.has(tid) else None
+        if info is None:
+            return 404, {"error": "task has not run yet"}
+        known = {info.get("session_id")} | {e.get("session_id") for e in info.get("history") or []}
+        sid = _query(request, "session_id") or info.get("session_id")
+        if not sid or sid not in known:
+            return 404, {"error": "session does not belong to this task"}
+        live = runs.live_snapshot(sid) if runs is not None else None
+        if live:
+            messages, running, rid = live.get("messages") or [], True, live.get("run_id")
+        else:
+            try:
+                messages = (sessions.get(sid, tail=4) or {}).get("messages") or []
+            except ValueError:
+                return 404, {"error": "chat was deleted"}
+            active = _active(sid)
+            running, rid = bool(active), (active or {}).get("id")
+        message = next((m for m in reversed(messages) if isinstance(m, dict) and m.get("role") == "assistant"), None)
+        return 200, {"id": tid, "session_id": sid, "running": running, "run_id": rid, "message": message}
+
+    def report(request):
+        path = _query(request, "path")
+        try:
+            target = Path(path or "").resolve()
+            inside = target.parent == done_dir.resolve() and target.suffix == ".md"
+        except Exception:
+            inside = False
+        if not inside:
+            return 400, {"error": "not a report in sche_tasks/done"}
+        if not target.is_file():
+            return 404, {"error": "report has not been written"}
+        data = target.read_bytes()
+        return 200, {"path": str(target), "text": data[:REPORT_LIMIT].decode("utf-8", "replace"),
+                     "truncated": len(data) > REPORT_LIMIT}
+
+    def save(request):
+        body = request.get("body") or {}
+        try:
+            path = _task_file(body.get("id"))
+            task = _validate(body.get("task"))
+            original = body.get("original")
+            old = _task_file(original) if original else None
+        except ValueError as error:
+            return 400, {"error": str(error)}
+        tid = path.stem
+        with lock:
+            if old is not None and old != path:
+                if path.exists():
+                    return 409, {"error": f"task {tid} already exists"}
+                if not old.exists():
+                    return 404, {"error": f"task {original} not found"}
+            elif old is None and path.exists():
+                return 409, {"error": f"task {tid} already exists"}
+            elif old is not None and not path.exists():
+                return 404, {"error": f"task {tid} not found"}
+            tasks_dir.mkdir(parents=True, exist_ok=True)
+            if old == path and path.exists():
+                _set_aside(path, ".backup")
+            tmp = path.with_name(f".{tid}.json.tmp")
+            tmp.write_text(json.dumps(task, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+            if old is not None and old != path:
+                _set_aside(old, ".backup")
+                moved = state.data["tasks"].pop(old.stem, None)
+                if moved is not None:
+                    state.data["tasks"][tid] = moved
+                    state.save()
+        log.info("scheduler: saved task %s", tid)
+        return 200, {"ok": True, "id": tid}
+
+    def delete(request):
+        try:
+            path = _task_file((request.get("body") or {}).get("id"))
+        except ValueError as error:
+            return 400, {"error": str(error)}
+        with lock:
+            if not path.exists():
+                return 404, {"error": "no such task"}
+            info = state.task(path.stem) if state.has(path.stem) else {}
+            if _active(info.get("session_id")):
+                return 409, {"error": "task is running"}
+            moved = _set_aside(path, ".trash")
+        log.info("scheduler: deleted task %s -> %s", path.stem, moved)
+        return 200, {"ok": True, "trash": str(moved)}
+
     ctx.scope.add(ctx.provide("scheduler.tick", tick))
-    ctx.scope.add(host.register("scheduler", routes={("GET", ""): listing, ("POST", "run"): run_now}))
+    routes = {("GET", ""): listing, ("POST", "run"): run_now, ("GET", "history"): history,
+              ("GET", "output"): output, ("GET", "report"): report, ("POST", "save"): save,
+              ("POST", "delete"): delete}
+    ctx.scope.add(host.register("scheduler", script=HERE / "client.js", style=HERE / "client.css",
+                                order=47, routes=routes))
     ctx.scope.add(stop.set)
     if _cfg("autostart", True):
         threading.Thread(target=loop, name="gah-scheduler", daemon=True).start()

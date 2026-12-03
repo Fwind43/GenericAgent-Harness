@@ -1,0 +1,44 @@
+/* scheduler: scheduled-task manager page */
+.gah-ico[data-i="schedule"]{--i:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Cpath d='M12 7v5l3 2'/%3E%3C/svg%3E")}
+.gah-sched{max-width:1180px;width:100%;margin:0 auto;padding:16px 24px 40px;box-sizing:border-box;font-size:13px}
+.gah-sched h3{font-size:14px;margin:0 0 12px}
+.gah-sched code{font-size:12px}
+.gah-sched button{border:1px solid var(--border,#ddd);background:none;border-radius:7px;padding:4px 10px;cursor:pointer;color:inherit;font:inherit;font-size:12px;white-space:nowrap}
+.gah-sched button:hover:not(:disabled){background:var(--hover,rgba(0,0,0,.06))}
+.gah-sched button:disabled{opacity:.5;cursor:default}
+.gah-sched button.primary{background:var(--accent,#2f6feb);border-color:var(--accent,#2f6feb);color:#fff}
+.gah-sched button.danger{color:#c0392b}
+.gah-sched-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px}
+.gah-sched-actions{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.gah-sched-muted{color:var(--muted,#666);font-size:12px}
+.gah-sched-warn{color:#b26a00;font-weight:400}
+.gah-sched-error{margin:10px 0;color:#c0392b}
+.gah-sched-empty{margin:14px 0;color:var(--muted,#666)}
+.gah-sched-table{width:100%;border-collapse:collapse}
+.gah-sched-table th{text-align:left;font-weight:600;color:var(--muted,#666);font-size:12px;padding:6px 8px;border-bottom:1px solid var(--border,#ddd)}
+.gah-sched-table td{padding:8px;border-bottom:1px solid var(--border,#eee);vertical-align:top}
+.gah-sched-tasks tbody tr{cursor:pointer}
+.gah-sched-table tbody tr:hover,.gah-sched-table tr.picked{background:var(--hover,rgba(0,0,0,.04))}
+.gah-sched-badge{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;background:var(--hover,rgba(0,0,0,.06))}
+.gah-sched-badge.running{background:rgba(47,111,235,.14);color:#2f6feb}
+.gah-sched-badge.ok{background:rgba(46,160,67,.14);color:#2a8c3e}
+.gah-sched-badge.error{background:rgba(192,57,43,.14);color:#c0392b}
+.gah-sched-badge.warn{background:rgba(178,106,0,.14);color:#b26a00}
+.gah-sched-detail{margin-top:20px;border:1px solid var(--border,#ddd);border-radius:10px;padding:12px 14px}
+.gah-sched-tabs{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:10px}
+.gah-sched-tabs b{margin-right:8px}
+.gah-sched-tabs button.active{background:var(--hover,rgba(0,0,0,.08));font-weight:600}
+.gah-sched-output-head{display:flex;align-items:center;gap:6px;color:var(--muted,#666);font-size:12px;margin-bottom:8px}
+.gah-sched-dot{width:8px;height:8px;border-radius:50%;background:#2f6feb;animation:gah-sched-pulse 1.2s ease-in-out infinite}
+@keyframes gah-sched-pulse{50%{opacity:.3}}
+.gah-sched-text{white-space:pre-wrap;word-break:break-word;margin:8px 0 0;padding:10px 12px;border-radius:8px;background:var(--hover,rgba(0,0,0,.04));max-height:480px;overflow:auto;font-size:12px;line-height:1.55}
+.gah-sched-viewer{margin-top:12px;border-top:1px dashed var(--border,#ddd);padding-top:10px}
+.gah-sched-viewer-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+.gah-sched-form{display:flex;flex-direction:column;gap:12px;max-width:760px}
+.gah-sched-form label{display:flex;flex-direction:column;gap:4px}
+.gah-sched-form label>span{color:var(--muted,#666);font-size:12px}
+.gah-sched-form input:not([type=checkbox]),.gah-sched-form select,.gah-sched-form textarea{border:1px solid var(--border,#ddd);border-radius:7px;padding:6px 8px;font:inherit;background:transparent;color:inherit}
+.gah-sched-form textarea{resize:vertical;min-height:140px;font-family:ui-monospace,Consolas,monospace;font-size:12px}
+.gah-sched-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:12px}
+.gah-sched-form .gah-sched-check{flex-direction:row;align-items:center;gap:6px}
+@media (max-width:720px){.gah-sched{padding:12px}.gah-sched-tasks th:nth-child(6),.gah-sched-tasks td:nth-child(6){display:none}}
