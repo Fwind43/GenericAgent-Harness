@@ -2,7 +2,10 @@ use crate::{install::Paths, Runtime};
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
-    sync::{atomic::Ordering, Arc},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
 };
 use tauri::{AppHandle, Manager, WebviewWindow};
 use tauri_plugin_autostart::ManagerExt as AutostartExt;
@@ -148,6 +151,15 @@ fn dispatch(window: WebviewWindow, action: &str, payload: Value) -> Result<Value
                 .map_err(|e| e.to_string())?;
             Ok(json!(true))
         }
+        "openWindow" => {
+            let url = tauri::Url::parse(payload.as_str().ok_or("A URL is required")?)
+                .map_err(|e| e.to_string())?;
+            if url.origin() != here.origin() {
+                return Err("Only backend pages open in an app window".into());
+            }
+            open_page(app, url)?;
+            Ok(json!(true))
+        }
         "ga:info" => Ok(paths.info()),
         "ga:choose" => {
             if Paths::locked() {
@@ -208,6 +220,32 @@ fn dispatch(window: WebviewWindow, action: &str, payload: Value) -> Result<Value
         _ if action.starts_with("update:") => crate::updates::dispatch(app, action, payload),
         _ => Err("Unknown desktop action".into()),
     }
+}
+
+/// Open a backend page (e.g. an attachment or `api/file`) in an in-app window that shares
+/// the main window's session cookie; other origins keep going to the system browser.
+pub fn open_page(app: &AppHandle, url: tauri::Url) -> Result<(), String> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let origin = url.origin();
+    let label = format!("page-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    tauri::WebviewWindowBuilder::new(app, label, tauri::WebviewUrl::External(url))
+        .title("GA Harness")
+        .inner_size(1000.0, 760.0)
+        .disable_drag_drop_handler()
+        .on_navigation(move |target| {
+            if target.origin() == origin {
+                return true;
+            }
+            crate::open_external(target);
+            false
+        })
+        .on_new_window(|target, _| {
+            crate::open_external(&target);
+            tauri::webview::NewWindowResponse::Deny
+        })
+        .build()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 pub fn restart(app: &AppHandle, force: bool) -> Result<Value, String> {

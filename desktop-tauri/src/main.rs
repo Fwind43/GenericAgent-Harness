@@ -445,6 +445,8 @@ fn main() {
             register_shortcut(app.handle());
             updates::background(app.handle().clone());
             let navigation_state = state.clone();
+            let popup_state = state.clone();
+            let popup_app = app.handle().clone();
             let window =
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                     .title("GA Harness")
@@ -452,6 +454,9 @@ fn main() {
                     .min_inner_size(640.0, 480.0)
                     .visible(!std::env::args().any(|arg| arg == "--autostart"))
                     .initialization_script(bridge::script())
+                    // Let files dropped from the OS reach the page as HTML5 drag events
+                    // (chat attachments); Tauri's native handler would swallow them.
+                    .disable_drag_drop_handler()
                     .on_navigation(move |url| {
                         let startup = matches!(
                             (url.scheme(), url.host_str(), url.port()),
@@ -470,8 +475,22 @@ fn main() {
                         open_external(url);
                         false
                     })
-                    .on_new_window(|url, _| {
-                        open_external(&url);
+                    .on_new_window(move |url, _| {
+                        // Backend pages need the session cookie the system browser lacks.
+                        let same = popup_state
+                            .backend_url
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|base| base.origin() == url.origin());
+                        if same {
+                            let app = popup_app.clone();
+                            thread::spawn(move || {
+                                let _ = bridge::open_page(&app, url);
+                            });
+                        } else {
+                            open_external(&url);
+                        }
                         tauri::webview::NewWindowResponse::Deny
                     })
                     .build()?;

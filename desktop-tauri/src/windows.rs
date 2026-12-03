@@ -164,6 +164,7 @@ fn create(app: &AppHandle, spec: &Spec) -> Result<WebviewWindow, String> {
         .focused(false)
         .focusable(spec.focusable)
         .initialization_script(bridge::script())
+        .disable_drag_drop_handler()
         .on_navigation(move |url| *url == allowed)
         .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny);
     if spec.overlay {

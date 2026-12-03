@@ -48,6 +48,7 @@
     try { url = new URL(a.href, location.href); } catch { return; }
     if (!['http:', 'https:', 'mailto:'].includes(url.protocol)) return;
     e.preventDefault();
-    send('openExternal', url.href);
+    // Backend pages (attachments, api/file) need this session's cookie: keep them in the app.
+    send(url.origin === location.origin ? 'openWindow' : 'openExternal', url.href);
   }, true);
 })();
