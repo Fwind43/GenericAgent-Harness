@@ -146,3 +146,10 @@ def test_run_now_route(tmp_path, monkeypatch):
     assert run({"body": {"id": "bad"}})[0] == 400
     code, body = run({"body": {"id": "t1"}})
     assert code == 200 and body["manual"] is True and body["run_id"] == "r1"
+
+
+def test_prompt_marks_harness_as_scheduler():
+    text = sched.prompt_for("t1", {"prompt": "do it"}, "R.md")
+    assert sched.HARNESS_NOTE in text and "reflect/scheduler.py" in sched.HARNESS_NOTE
+    assert text.index("[报告路径] R.md") < text.index(sched.HARNESS_NOTE) < text.index("do it")
+    assert text.endswith("完成后将执行报告写入 R.md。")

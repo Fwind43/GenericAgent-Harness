@@ -33,6 +33,10 @@ log = logging.getLogger("ga_harness.scheduler")
 SOURCE = "scheduler"
 DEFAULT_MAX_DELAY = 6
 STAMP = "%Y-%m-%d_%H%M"
+# GA's SOP asks to confirm reflect/scheduler.py via its log and offers a Windows Task Scheduler
+# fallback; tell the agent this run already comes from the harness so it does neither.
+HARNESS_NOTE = ("本次由 GA Harness 调度触发，无需检查或启动 reflect/scheduler.py，"
+                "也不要登记 Windows 计划任务。")
 
 
 def cooldown(repeat):
@@ -100,7 +104,8 @@ def due(task, now, last):
 
 def prompt_for(tid, task, report):
     return (f"[定时任务] {tid}\n"
-            f"[报告路径] {report}\n\n"
+            f"[报告路径] {report}\n"
+            f"[调度方] {HARNESS_NOTE}\n\n"
             f"先读 scheduled_task_sop 了解执行流程，然后执行以下任务：\n\n"
             f"{task.get('prompt', '')}\n\n"
             f"完成后将执行报告写入 {report}。")
