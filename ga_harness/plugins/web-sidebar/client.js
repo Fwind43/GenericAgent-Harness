@@ -34,6 +34,19 @@
     c: sdk.T("冲突", "Conflict"),
     u: sdk.T("未跟踪", "Untracked")
   })[STATUS[code] || "m"] || "";
+  const absPath = (root, rel) => {
+    if (!root) return "";
+    const sep = root.includes("\\") ? "\\" : "/", sub = rel.replace(/\/+$/, "");
+    return sub ? root.replace(/[\\/]+$/, "") + sep + sub.split("/").join(sep) : root;
+  };
+  const fileMenu = (event, root, rel) => {
+    var _a;
+    const menu = (_a = window.gahDesktop) == null ? void 0 : _a.fileMenu, abs = absPath(root, rel);
+    if (!menu || !abs) return;
+    event.preventDefault();
+    menu(abs).catch(() => {
+    });
+  };
   const isMarkdown = (path) => /\.(md|markdown|mdx)$/i.test(path);
   function Badge({ code }) {
     return code ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sb-badge" + statusClass(code), title: statusTitle(code), children: code === "?" ? "U" : code }) : null;
@@ -120,6 +133,7 @@
             style: { paddingLeft: 8 + depth * 14 },
             "aria-expanded": isDir ? isOpen : void 0,
             onClick: () => isDir ? toggle(full) : onOpen(full),
+            onContextMenu: (event) => fileMenu(event, tree2.root, full),
             children: [
               /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sb-twist" + (isOpen ? " open" : ""), children: isDir ? "›" : "" }),
               isDir ? /* @__PURE__ */ jsxRuntime.jsx(sdk.Icon, { name: isOpen ? "folder-open" : "folder" }) : null,
@@ -147,13 +161,24 @@
           onChange: (event) => setQuery(event.target.value)
         }
       ) }),
-      tree ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sb-root", title: tree.root, children: tree.root }) : null,
+      tree ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sb-root", title: tree.root, onContextMenu: (event) => fileMenu(event, tree.root, ""), children: tree.root }) : null,
       error ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sb-error", children: error }) : null,
       /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sb-list", children: found ? /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
-        found.files.map((path) => /* @__PURE__ */ jsxRuntime.jsxs("button", { type: "button", title: path, className: "gah-sb-row hit" + (path === active ? " on" : ""), onClick: () => onOpen(path), children: [
-          /* @__PURE__ */ jsxRuntime.jsx("span", { className: "name", children: baseName(path) }),
-          /* @__PURE__ */ jsxRuntime.jsx("span", { className: "dir", children: dirName(path) })
-        ] }, path)),
+        found.files.map((path) => /* @__PURE__ */ jsxRuntime.jsxs(
+          "button",
+          {
+            type: "button",
+            title: path,
+            className: "gah-sb-row hit" + (path === active ? " on" : ""),
+            onClick: () => onOpen(path),
+            onContextMenu: (event) => fileMenu(event, tree == null ? void 0 : tree.root, path),
+            children: [
+              /* @__PURE__ */ jsxRuntime.jsx("span", { className: "name", children: baseName(path) }),
+              /* @__PURE__ */ jsxRuntime.jsx("span", { className: "dir", children: dirName(path) })
+            ]
+          },
+          path
+        )),
         !found.files.length ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sb-note", children: sdk.T("没有匹配的文件", "No matching files") }) : null,
         found.truncated ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sb-note", children: sdk.T("结果已截断，请缩小范围", "Results truncated; refine the search") }) : null
       ] }) : error && !tree ? null : rows("", 0) })
@@ -197,6 +222,7 @@
               disabled: isDir,
               className: "gah-sb-row hit" + statusClass(file.status) + (file.path === active ? " on" : ""),
               onClick: () => onOpen(file.path),
+              onContextMenu: (event) => fileMenu(event, data == null ? void 0 : data.root, file.path),
               children: [
                 /* @__PURE__ */ jsxRuntime.jsx("span", { className: "name", children: baseName(file.path) + (isDir ? "/" : "") }),
                 /* @__PURE__ */ jsxRuntime.jsx("span", { className: "dir", children: dirName(file.path) }),

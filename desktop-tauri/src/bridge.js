@@ -15,6 +15,8 @@
     confirmMigrationReady: () => call('migration:ready'),
     pickDirectory: opts => call('directory', opts || {}),
     openPath: path => call('openPath', path),
+    // Native Show in folder / Open / Copy path menu for an absolute local path.
+    fileMenu: path => call('fileMenu', path),
     openExternal: url => call('openExternal', url),
     gaRoot: Object.freeze({
       info: () => call('ga:info'), choose: () => call('ga:choose'),

@@ -8,7 +8,7 @@ type Entry = { name: string; type: 'dir' | 'file'; size: number; status: string 
 type Tree = { root: string; path: string; git: boolean; entries: Entry[]; truncated: boolean };
 type FileData = { path: string; abs: string; kind: 'text' | 'image' | 'binary'; size: number; mtime: string; text: string; eol: string; bom: boolean; truncated: boolean };
 type Saved = { path: string; size: number; mtime: string };
-type GitData = { git: boolean; branch: string; files: { path: string; status: string }[] };
+type GitData = { root: string; git: boolean; branch: string; files: { path: string; status: string }[] };
 type DiffData = { path: string; diff: string; truncated: boolean };
 type BrowsingRoot = { sid: string; root: 'auto' | 'workspace' | 'project'; project_id: string };
 type View = { kind: 'file' | 'diff'; path: string; rootKey: string };
@@ -29,6 +29,19 @@ const statusTitle = (code: string) => ({
   m: T('\u5df2\u4fee\u6539', 'Modified'), a: T('\u5df2\u6dfb\u52a0', 'Added'), r: T('\u5df2\u91cd\u547d\u540d', 'Renamed'),
   d: T('\u5df2\u5220\u9664', 'Deleted'), c: T('\u51b2\u7a81', 'Conflict'), u: T('\u672a\u8ddf\u8e2a', 'Untracked'),
 })[STATUS[code] || 'm'] || '';
+// Desktop shells expose a native file menu (Show in folder / Open / Copy path); browsers keep their own menu.
+type Desktop = { fileMenu?: (path: string) => Promise<unknown> };
+const absPath = (root: string | undefined, rel: string) => {
+  if (!root) return '';
+  const sep = root.includes('\\') ? '\\' : '/', sub = rel.replace(/\/+$/, '');
+  return sub ? root.replace(/[\\/]+$/, '') + sep + sub.split('/').join(sep) : root;
+};
+const fileMenu = (event: { preventDefault(): void }, root: string | undefined, rel: string) => {
+  const menu = (window as unknown as { gahDesktop?: Desktop }).gahDesktop?.fileMenu, abs = absPath(root, rel);
+  if (!menu || !abs) return;
+  event.preventDefault();
+  menu(abs).catch(() => { /* path vanished or shell refused */ });
+};
 const isMarkdown = (path: string) => /\.(md|markdown|mdx)$/i.test(path);
 
 function Badge({ code }: { code: string }) {
@@ -89,7 +102,7 @@ function Files({ api, root, tick, active, onOpen }: { api: PluginAPI; root: Brow
       out.push(<button type="button" key={full} title={full}
         className={'gah-sb-row' + statusClass(entry.status) + (!isDir && full === active ? ' on' : '')}
         style={{ paddingLeft: 8 + depth * 14 }} aria-expanded={isDir ? isOpen : undefined}
-        onClick={() => isDir ? toggle(full) : onOpen(full)}>
+        onClick={() => isDir ? toggle(full) : onOpen(full)} onContextMenu={event => fileMenu(event, tree.root, full)}>
         <span className={'gah-sb-twist' + (isOpen ? ' open' : '')}>{isDir ? '\u203a' : ''}</span>
         {isDir ? <Icon name={isOpen ? 'folder-open' : 'folder'} /> : null}
         <span className="name">{entry.name}</span><Badge code={entry.status} />
@@ -105,11 +118,12 @@ function Files({ api, root, tick, active, onOpen }: { api: PluginAPI; root: Brow
   return <div className="gah-sb-pane">
     <div className="gah-sb-search"><input type="search" value={query} placeholder={T('\u641c\u7d22\u6587\u4ef6\u540d\u2026', 'Search files…')}
       aria-label={T('\u641c\u7d22\u6587\u4ef6', 'Search files')} onChange={event => setQuery(event.target.value)} /></div>
-    {tree ? <div className="gah-sb-root" title={tree.root}>{tree.root}</div> : null}
+    {tree ? <div className="gah-sb-root" title={tree.root} onContextMenu={event => fileMenu(event, tree.root, '')}>{tree.root}</div> : null}
     {error ? <div className="gah-sb-error">{error}</div> : null}
     <div className="gah-sb-list">
       {found ? <>
-        {found.files.map(path => <button type="button" key={path} title={path} className={'gah-sb-row hit' + (path === active ? ' on' : '')} onClick={() => onOpen(path)}>
+        {found.files.map(path => <button type="button" key={path} title={path} className={'gah-sb-row hit' + (path === active ? ' on' : '')} onClick={() => onOpen(path)}
+          onContextMenu={event => fileMenu(event, tree?.root, path)}>
           <span className="name">{baseName(path)}</span><span className="dir">{dirName(path)}</span>
         </button>)}
         {!found.files.length ? <div className="gah-sb-note">{T('\u6ca1\u6709\u5339\u914d\u7684\u6587\u4ef6', 'No matching files')}</div> : null}
@@ -138,7 +152,8 @@ function Changes({ api, root, tick, active, onOpen }: { api: PluginAPI; root: Br
       {data?.files.map(file => {
         const isDir = file.path.endsWith('/');
         return <button type="button" key={file.path} title={file.path} disabled={isDir}
-          className={'gah-sb-row hit' + statusClass(file.status) + (file.path === active ? ' on' : '')} onClick={() => onOpen(file.path)}>
+          className={'gah-sb-row hit' + statusClass(file.status) + (file.path === active ? ' on' : '')} onClick={() => onOpen(file.path)}
+          onContextMenu={event => fileMenu(event, data?.root, file.path)}>
           <span className="name">{baseName(file.path) + (isDir ? '/' : '')}</span><span className="dir">{dirName(file.path)}</span><Badge code={file.status} />
         </button>;
       })}

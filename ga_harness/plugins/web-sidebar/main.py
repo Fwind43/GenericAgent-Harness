@@ -319,10 +319,10 @@ def apply(ctx, config):
         root, _ = inside(workspace(req), "")
         status = git_status(root)
         if status is None:
-            return {"git": False, "branch": "", "files": []}
+            return {"root": str(root), "git": False, "branch": "", "files": []}
         branch = git(root, "symbolic-ref", "--short", "HEAD") or git(root, "rev-parse", "--short", "HEAD") or b""
         files = [{"path": key, "status": code} for key, code in sorted(status.items())]
-        return {"git": True, "branch": branch.decode("utf-8", "replace").strip(), "files": files}
+        return {"root": str(root), "git": True, "branch": branch.decode("utf-8", "replace").strip(), "files": files}
 
     def file_diff(req):
         root, target = inside(workspace(req), req["query"].get("path"), must_exist=False)
