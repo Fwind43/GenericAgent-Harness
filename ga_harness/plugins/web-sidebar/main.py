@@ -19,6 +19,9 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+from urllib.parse import quote
+
+from . import office
 
 HERE = Path(__file__).resolve().parent
 
@@ -159,6 +162,10 @@ def read_file(root, target):
     media = MEDIA_KIND.get(target.suffix.lower())
     if media:
         out["kind"] = media
+        return out
+    if target.suffix.lower() in office.OFFICE_EXT:
+        # Rendered on demand by the ``office`` route; ``convert`` says whether LibreOffice can make a PDF.
+        out.update(kind="office", convert=office.soffice() is not None)
         return out
     with open(target, "rb") as fh:
         data = fh.read(TEXT_LIMIT + 1)
@@ -337,7 +344,35 @@ def apply(ctx, config):
             raise Fence(400, "not a git repository")
         return diff(root, target, status)
 
+    def site_url(root, target):
+        """Capability URL for ``target`` served from ``root`` so relative links inside it resolve."""
+        if host is None or not hasattr(host, "site"):
+            raise Fence(501, "this host cannot serve previews")
+        return host.site(root) + quote(relpath(root, target))
+
+    def site(req):
+        root, target = inside(workspace(req), req["query"].get("path"))
+        if not target.is_file():
+            raise Fence(400, "not a file")
+        return {"url": site_url(root, target)}
+
+    def office_get(req):
+        root, target = inside(workspace(req), req["query"].get("path"))
+        if not target.is_file():
+            raise Fence(400, "not a file")
+        ext = target.suffix.lower()
+        if ext not in office.OFFICE_EXT:
+            raise Fence(415, "not an Office document")
+        try:
+            if ext in office.OOXML_EXT and req["query"].get("mode") != "pdf":
+                return {"kind": "html", "html": office.render(target)}
+            pdf = office.to_pdf(target)
+            return {"kind": "pdf", "abs": str(pdf)}   # plain file URL: Chrome refuses PDFs in CSP-sandboxed frames
+        except office.OfficeError as e:
+            raise Fence(422, str(e))
+
     routes = {("GET", "tree"): tree, ("GET", "file"): file_get, ("POST", "file"): file_post,
-              ("GET", "search"): find, ("GET", "git"): changes, ("GET", "diff"): file_diff}
+              ("GET", "search"): find, ("GET", "git"): changes, ("GET", "diff"): file_diff,
+              ("GET", "site"): site, ("GET", "office"): office_get}
     ctx.scope.add(host.register("web-sidebar", script=HERE / "client.js", style=HERE / "client.css", order=60,
                                 routes={key: guarded(fn) for key, fn in routes.items()}))

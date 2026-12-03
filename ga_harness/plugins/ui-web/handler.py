@@ -13,7 +13,7 @@ import zlib
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from ga_harness import uploads
 
@@ -244,40 +244,44 @@ class _Handler(BaseHTTPRequestHandler):
         with fh:
             if not inline and b"\0" not in fh.read(8192):
                 mime = "text/plain; charset=utf-8"     # never render HTML/JS from disk as active content
-            start, end = 0, size - 1
-            ranged = re.match(r"bytes=(\d*)-(\d*)$", self.headers.get("Range", "").strip())
-            if ranged and size and (ranged.group(1) or ranged.group(2)):
-                a, b = ranged.groups()
-                if a:
-                    start, end = int(a), (min(int(b), size - 1) if b else size - 1)
-                else:
-                    start = max(0, size - int(b))
-                if start > end or start >= size:
-                    self.send_response(416)
-                    self.send_header("Content-Range", f"bytes */{size}")
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                    return
+            self._stream(fh, size, mime, lambda: self._file_headers(query, target, mime, inline))
+
+    def _stream(self, fh, size, mime, finish_headers):
+        """Send ``fh`` (``size`` bytes) honouring a single ``Range``; ``finish_headers`` adds the rest."""
+        start, end = 0, size - 1
+        ranged = re.match(r"bytes=(\d*)-(\d*)$", self.headers.get("Range", "").strip())
+        if ranged and size and (ranged.group(1) or ranged.group(2)):
+            a, b = ranged.groups()
+            if a:
+                start, end = int(a), (min(int(b), size - 1) if b else size - 1)
             else:
-                ranged = None
-            self.send_response(206 if ranged else 200)
-            self.send_header("Content-Type", mime)
-            self.send_header("Content-Length", str(end - start + 1 if size else 0))
-            self.send_header("Accept-Ranges", "bytes")
-            if ranged:
-                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-            self._file_headers(query, target, mime, inline)
-            fh.seek(start)
-            left = end - start + 1 if size else 0
-            try:
-                while left > 0:
-                    chunk = fh.read(min(left, 1 << 20))
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    left -= len(chunk)
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                pass                                    # players abort ranges while seeking
+                start = max(0, size - int(b))
+            if start > end or start >= size:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+        else:
+            ranged = None
+        self.send_response(206 if ranged else 200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(end - start + 1 if size else 0))
+        self.send_header("Accept-Ranges", "bytes")
+        if ranged:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        finish_headers()
+        fh.seek(start)
+        left = end - start + 1 if size else 0
+        try:
+            while left > 0:
+                chunk = fh.read(min(left, 1 << 20))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                left -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass                                    # players abort ranges while seeking
 
     def _file_headers(self, query, target, mime, inline):
         self.send_header("Cache-Control", "no-store")
@@ -290,6 +294,49 @@ class _Handler(BaseHTTPRequestHandler):
         disposition = "attachment" if query.get("download", [""])[0] or (not inline and mime.startswith("application/")) else "inline"
         self.send_header("Content-Disposition", f"{disposition}; filename*=UTF-8''{quote(target.name)}")
         self.end_headers()
+
+    SITE_CSP = "sandbox allow-scripts allow-forms allow-modals allow-popups allow-downloads"   # opaque origin
+
+    def _site(self, path):
+        """``/api/site/<cap>/<rel>``: files under a ``WebHost.site`` directory for sandboxed previews.
+
+        The capability in the path is the credential (iframes in an opaque origin send no cookie);
+        the CSP sandbox keeps pages away from the host page and API, and paths stay inside the root.
+        """
+        cap, _, rel = path[len("/api/site/"):].partition("/")
+        root = self.frontend.web.site_root(cap)
+        if root is None:
+            return self._json(404, {"error": "not found"})
+        rel = unquote(rel)
+        if "\0" in rel or "\\" in rel:
+            return self._json(400, {"error": "bad path"})
+        target = (root / rel).resolve() if rel else root
+        if not target.is_relative_to(root):
+            return self._json(403, {"error": "outside the previewed directory"})
+        if target.is_dir():
+            target = target / "index.html"
+        if not target.is_file():
+            return self._json(404, {"error": "not found"})
+        mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        if mime.startswith("text/") or mime in ("application/javascript", "application/json", "image/svg+xml"):
+            mime += "; charset=utf-8" if "charset" not in mime and mime != "image/svg+xml" else ""
+        try:
+            size = target.stat().st_size
+            fh = target.open("rb")
+        except OSError as e:
+            return self._json(404, {"error": f"unreadable: {e}"})
+
+        def finish():
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", self.SITE_CSP)
+            self.send_header("Referrer-Policy", "no-referrer")
+            # Sandboxed pages have an opaque (null) origin: module scripts and fetch() of sibling files are
+            # CORS requests. The capability URL already grants these bytes, so any origin may read them.
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+        with fh:
+            self._stream(fh, size, mime, finish)
 
     def _plugin_route(self, method, path, body):
         name, _, sub = path[len("/api/p/"):].partition("/")
@@ -374,6 +421,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _serve_get(self):
         path = self.path.split("?", 1)[0]
+        if path.startswith("/api/site/"):         # capability URL: no cookie inside sandboxed frames
+            return self._site(path)
         if self._enter_with_token(path):
             return
         if not self._authorized():

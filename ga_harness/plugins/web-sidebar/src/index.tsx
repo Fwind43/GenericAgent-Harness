@@ -6,7 +6,7 @@ import { type PluginAPI, PluginSlot, Icon, T, errorText, defineReact, useHost } 
 // Inspired by omdsh-dev/DSH-better-sidebar (MIT); see NOTICE.md.
 type Entry = { name: string; type: 'dir' | 'file'; size: number; status: string };
 type Tree = { root: string; path: string; git: boolean; entries: Entry[]; truncated: boolean };
-type FileData = { path: string; abs: string; kind: 'text' | 'image' | 'video' | 'audio' | 'pdf' | 'binary'; size: number; mtime: string; text: string; eol: string; bom: boolean; truncated: boolean };
+type FileData = { path: string; abs: string; kind: 'text' | 'image' | 'video' | 'audio' | 'pdf' | 'office' | 'binary'; convert?: boolean; size: number; mtime: string; text: string; eol: string; bom: boolean; truncated: boolean };
 type Saved = { path: string; size: number; mtime: string };
 type GitData = { root: string; git: boolean; branch: string; files: { path: string; status: string }[] };
 type DiffData = { path: string; diff: string; truncated: boolean };
@@ -173,12 +173,61 @@ function Markdown({ text }: { text: string }) {
   return <div ref={ref} className="gah-sb-md md" />;
 }
 
+const OOXML = /\.(docx|docm|dotx|dotm|xlsx|xlsm|xltx|xltm|pptx|pptm|ppsx|potx)$/i;
+// Opaque-origin sandbox: page scripts run but cannot reach the host page or its API.
+const PAGE_SANDBOX = 'allow-scripts allow-forms allow-modals allow-popups allow-downloads';
+
+// HTML preview served from /api/site/<cap>/ so relative scripts, styles and images resolve;
+// falls back to srcdoc (no relative resources) when the host cannot serve sites.
+function HtmlPreview({ api, root, data }: { api: PluginAPI; root: BrowsingRoot; data: FileData }) {
+  const [url, setUrl] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let stale = false;
+    setUrl(null); setFailed(false);
+    api.get<{ url: string }>('site?' + qs({ ...root, path: data.path }))
+      .then(result => { if (!stale) setUrl(result.url); })
+      .catch(() => { if (!stale) setFailed(true); });
+    return () => { stale = true; };
+  }, [api, root, data.path, data.mtime]);
+  if (failed) return <iframe className="gah-sb-frame" sandbox={PAGE_SANDBOX} srcDoc={data.text} title={baseName(data.path)} />;
+  if (!url) return <div className="gah-sb-note">{T('\u52a0\u8f7d\u4e2d\u2026', 'Loading…')}</div>;
+  return <iframe key={data.mtime} className="gah-sb-frame" sandbox={PAGE_SANDBOX} src={url} title={baseName(data.path)} />;
+}
+
+type OfficeData = { kind: 'html'; html: string } | { kind: 'pdf'; abs: string };
+
+// Office documents: OOXML is rendered to static HTML by the backend (no scripts allowed in the
+// frame); with LibreOffice installed any supported format can also be converted to PDF.
+function OfficeView({ api, root, data, pdf }: { api: PluginAPI; root: BrowsingRoot; data: FileData; pdf: boolean }) {
+  const [out, setOut] = useState<OfficeData | null>(null);
+  const [error, setError] = useState('');
+  const native = OOXML.test(data.path);
+  const wantPdf = pdf || !native;
+  useEffect(() => {
+    let stale = false;
+    setOut(null); setError('');
+    if (wantPdf && !data.convert) return;
+    api.get<OfficeData>('office?' + qs({ ...root, path: data.path, mode: wantPdf ? 'pdf' : 'html' }))
+      .then(result => { if (!stale) setOut(result); })
+      .catch(e => { if (!stale) setError(errorText(e)); });
+    return () => { stale = true; };
+  }, [api, root, data.path, data.mtime, data.convert, wantPdf]);
+  if (wantPdf && !data.convert) return <div className="gah-sb-note">{T('\u9884\u89c8\u6b64\u683c\u5f0f\u9700\u8981\u5b89\u88c5 LibreOffice', 'Previewing this format requires LibreOffice')}</div>;
+  if (error) return <div className="gah-sb-error">{error}</div>;
+  if (!out) return <div className="gah-sb-note">{wantPdf ? T('\u6b63\u5728\u8f6c\u6362\u4e3a PDF\u2026', 'Converting to PDF…') : T('\u52a0\u8f7d\u4e2d\u2026', 'Loading…')}</div>;
+  return out.kind === 'pdf'
+    ? <iframe key={out.abs} className="gah-sb-frame" src={api.fileURL(out.abs)} title={baseName(data.path)} />
+    : <iframe className="gah-sb-frame" sandbox="" srcDoc={out.html} title={baseName(data.path)} />;
+}
+
 function FileView({ api, root, path, tick, leaveGuard, onClose }: { api: PluginAPI; root: BrowsingRoot; path: string; tick: number; leaveGuard: LeaveGuard; onClose: () => void }) {
   const [data, setData] = useState<FileData | null>(null);
   const [error, setError] = useState('');
   const [draft, setDraft] = useState<string | null>(null);   // non-null while editing
   const [saving, setSaving] = useState(false);
   const [raw, setRaw] = useState(false);
+  const [asPdf, setAsPdf] = useState(false);
   const [wrap, setWrap] = useState(() => load(K_WRAP) !== '0');
   const editing = useRef(false);
   editing.current = draft !== null;
@@ -190,7 +239,7 @@ function FileView({ api, root, path, tick, leaveGuard, onClose }: { api: PluginA
     return () => { if (leaveGuard.current === canLeave) leaveGuard.current = null; };
   }, [leaveGuard, canLeave]);
   useEffect(() => { store(K_WRAP, wrap ? '1' : '0'); }, [wrap]);
-  useEffect(() => { setData(null); setDraft(null); setRaw(false); }, [root, path]);
+  useEffect(() => { setData(null); setDraft(null); setRaw(false); setAsPdf(false); }, [root, path]);
   useEffect(() => {
     if (editing.current) return;   // never replace text under the user's cursor
     let stale = false;
@@ -222,6 +271,8 @@ function FileView({ api, root, path, tick, leaveGuard, onClose }: { api: PluginA
       {data?.kind === 'text' && (draft !== null || !(markdown || html)) ? <button type="button" className={'gah-sb-btn' + (wrap ? ' on' : '')}
         aria-pressed={wrap} title={T('\u81ea\u52a8\u6362\u884c', 'Word wrap')} onClick={() => setWrap(value => !value)}>{T('\u81ea\u52a8\u6362\u884c', 'Word wrap')}</button> : null}
       {draft === null && data?.kind === 'text' && (isMarkdown(path) || isHtml(path)) ? <button type="button" className="gah-sb-btn" onClick={() => setRaw(!raw)}>{raw ? T('\u9884\u89c8', 'Preview') : T('\u6e90\u7801', 'Source')}</button> : null}
+      {data?.kind === 'office' && data.convert && OOXML.test(path) ? <button type="button" className={'gah-sb-btn' + (asPdf ? ' on' : '')} aria-pressed={asPdf}
+        title={T('\u7528 LibreOffice \u8f6c\u6362\uff0c\u7248\u5f0f\u66f4\u51c6\u786e', 'Convert with LibreOffice for accurate layout')} onClick={() => setAsPdf(value => !value)}>PDF</button> : null}
       {draft === null && editable ? <button type="button" className="gah-sb-btn" onClick={() => setDraft(data!.text)}>{T('\u7f16\u8f91', 'Edit')}</button> : null}
       {draft !== null ? <>
         <button type="button" className="gah-sb-btn" disabled={saving} onClick={() => leave(() => setDraft(null))}>{T('\u53d6\u6d88', 'Cancel')}</button>
@@ -235,6 +286,7 @@ function FileView({ api, root, path, tick, leaveGuard, onClose }: { api: PluginA
       : data.kind === 'video' ? <div className="gah-sb-media"><video key={data.mtime} src={media} controls preload="metadata" /></div>
       : data.kind === 'audio' ? <div className="gah-sb-media"><audio key={data.mtime} src={media} controls preload="metadata" /></div>
       : data.kind === 'pdf' ? <iframe key={data.mtime} className="gah-sb-frame" src={media} title={baseName(path)} />
+      : data.kind === 'office' ? <OfficeView api={api} root={root} data={data} pdf={asPdf} />
       : data.kind === 'binary' ? <div className="gah-sb-note">{T('\u4e8c\u8fdb\u5236\u6216\u975e UTF-8 \u6587\u4ef6\uff0c\u65e0\u6cd5\u9884\u89c8', 'Binary or non-UTF-8 file; no preview')}</div>
       : draft !== null ? <textarea className={"gah-sb-edit" + (wrap ? " gah-sb-wrap" : "")} wrap={wrap ? "soft" : "off"} value={draft} spellCheck={false} autoFocus disabled={saving}
           aria-label={T('\u7f16\u8f91\u6587\u4ef6', 'Edit file')} onChange={event => setDraft(event.target.value)}
@@ -250,8 +302,7 @@ function FileView({ api, root, path, tick, leaveGuard, onClose }: { api: PluginA
       : <>
         {data.truncated ? <div className="gah-sb-note">{T('\u6587\u4ef6\u8d85\u8fc7 1 MB\uff0c\u4ec5\u663e\u793a\u5f00\u5934\u4e14\u4e0d\u53ef\u7f16\u8f91', 'File exceeds 1 MB: showing the beginning, read-only')}</div> : null}
         {markdown ? <Markdown text={data.text} />
-          // Opaque-origin sandbox: page scripts run but cannot reach the host page or its API.
-          : html ? <iframe className="gah-sb-frame" sandbox="allow-scripts allow-forms allow-modals allow-popups" srcDoc={data.text} title={baseName(path)} />
+          : html ? <HtmlPreview api={api} root={root} data={data} />
           : <pre className={"gah-sb-code" + (wrap ? " gah-sb-wrap" : "")}>{data.text}</pre>}
       </>}
   </div>;

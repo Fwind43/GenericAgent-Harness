@@ -39,6 +39,7 @@ import copy
 import hashlib
 import ipaddress
 import os
+import secrets
 import sys
 import html
 import json
@@ -358,6 +359,7 @@ class WebHost:
         self.lock = threading.Lock()
         self.items = {}
         self.seq = 0
+        self.sites = {}   # capability -> directory served at /api/site/<cap>/
 
     def register(self, name, *, script=None, style=None, head=None, routes=None, files=None, order=100, desktop=None):
         if not isinstance(name, str) or not NAME_RE.match(name):
@@ -432,6 +434,30 @@ class WebHost:
         with self.lock:
             item = self.items.get(name)
         return item and item["routes"].get((method, sub.strip("/")))
+
+    def site(self, root):
+        """URL prefix (``/api/site/<cap>/``) serving files under directory ``root`` without the login cookie.
+
+        For sandboxed previews (HTML pages with relative scripts/styles/images): the unguessable
+        capability is the credential, responses carry a ``sandbox`` CSP (opaque origin, no API access)
+        and paths are fenced to ``root``. Capabilities live until the server stops.
+        """
+        root = Path(root).resolve()
+        if not root.is_dir():
+            raise NotADirectoryError(str(root))
+        with self.lock:
+            for cap, path in self.sites.items():
+                if path == root:
+                    return f"/api/site/{cap}/"
+            if len(self.sites) >= 256:
+                self.sites.pop(next(iter(self.sites)))
+            cap = secrets.token_urlsafe(24)
+            self.sites[cap] = root
+        return f"/api/site/{cap}/"
+
+    def site_root(self, cap):
+        with self.lock:
+            return self.sites.get(cap)
 
     def head_html(self):
         out = []

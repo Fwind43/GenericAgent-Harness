@@ -247,12 +247,59 @@
     }, [text]);
     return /* @__PURE__ */ jsxRuntime.jsx("div", { ref, className: "gah-sb-md md" });
   }
+  const OOXML = /\.(docx|docm|dotx|dotm|xlsx|xlsm|xltx|xltm|pptx|pptm|ppsx|potx)$/i;
+  const PAGE_SANDBOX = "allow-scripts allow-forms allow-modals allow-popups allow-downloads";
+  function HtmlPreview({ api, root, data }) {
+    const [url, setUrl] = react.useState(null);
+    const [failed, setFailed] = react.useState(false);
+    react.useEffect(() => {
+      let stale = false;
+      setUrl(null);
+      setFailed(false);
+      api.get("site?" + qs({ ...root, path: data.path })).then((result) => {
+        if (!stale) setUrl(result.url);
+      }).catch(() => {
+        if (!stale) setFailed(true);
+      });
+      return () => {
+        stale = true;
+      };
+    }, [api, root, data.path, data.mtime]);
+    if (failed) return /* @__PURE__ */ jsxRuntime.jsx("iframe", { className: "gah-sb-frame", sandbox: PAGE_SANDBOX, srcDoc: data.text, title: baseName(data.path) });
+    if (!url) return /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sb-note", children: sdk.T("加载中…", "Loading…") });
+    return /* @__PURE__ */ jsxRuntime.jsx("iframe", { className: "gah-sb-frame", sandbox: PAGE_SANDBOX, src: url, title: baseName(data.path) }, data.mtime);
+  }
+  function OfficeView({ api, root, data, pdf }) {
+    const [out, setOut] = react.useState(null);
+    const [error, setError] = react.useState("");
+    const native = OOXML.test(data.path);
+    const wantPdf = pdf || !native;
+    react.useEffect(() => {
+      let stale = false;
+      setOut(null);
+      setError("");
+      if (wantPdf && !data.convert) return;
+      api.get("office?" + qs({ ...root, path: data.path, mode: wantPdf ? "pdf" : "html" })).then((result) => {
+        if (!stale) setOut(result);
+      }).catch((e) => {
+        if (!stale) setError(sdk.errorText(e));
+      });
+      return () => {
+        stale = true;
+      };
+    }, [api, root, data.path, data.mtime, data.convert, wantPdf]);
+    if (wantPdf && !data.convert) return /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sb-note", children: sdk.T("预览此格式需要安装 LibreOffice", "Previewing this format requires LibreOffice") });
+    if (error) return /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sb-error", children: error });
+    if (!out) return /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sb-note", children: wantPdf ? sdk.T("正在转换为 PDF…", "Converting to PDF…") : sdk.T("加载中…", "Loading…") });
+    return out.kind === "pdf" ? /* @__PURE__ */ jsxRuntime.jsx("iframe", { className: "gah-sb-frame", src: api.fileURL(out.abs), title: baseName(data.path) }, out.abs) : /* @__PURE__ */ jsxRuntime.jsx("iframe", { className: "gah-sb-frame", sandbox: "", srcDoc: out.html, title: baseName(data.path) });
+  }
   function FileView({ api, root, path, tick, leaveGuard, onClose }) {
     const [data, setData] = react.useState(null);
     const [error, setError] = react.useState("");
     const [draft, setDraft] = react.useState(null);
     const [saving, setSaving] = react.useState(false);
     const [raw, setRaw] = react.useState(false);
+    const [asPdf, setAsPdf] = react.useState(false);
     const [wrap, setWrap] = react.useState(() => load(K_WRAP) !== "0");
     const editing = react.useRef(false);
     editing.current = draft !== null;
@@ -271,6 +318,7 @@
       setData(null);
       setDraft(null);
       setRaw(false);
+      setAsPdf(false);
     }, [root, path]);
     react.useEffect(() => {
       if (editing.current) return;
@@ -321,6 +369,17 @@
           }
         ) : null,
         draft === null && (data == null ? void 0 : data.kind) === "text" && (isMarkdown(path) || isHtml(path)) ? /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sb-btn", onClick: () => setRaw(!raw), children: raw ? sdk.T("预览", "Preview") : sdk.T("源码", "Source") }) : null,
+        (data == null ? void 0 : data.kind) === "office" && data.convert && OOXML.test(path) ? /* @__PURE__ */ jsxRuntime.jsx(
+          "button",
+          {
+            type: "button",
+            className: "gah-sb-btn" + (asPdf ? " on" : ""),
+            "aria-pressed": asPdf,
+            title: sdk.T("用 LibreOffice 转换，版式更准确", "Convert with LibreOffice for accurate layout"),
+            onClick: () => setAsPdf((value) => !value),
+            children: "PDF"
+          }
+        ) : null,
         draft === null && editable ? /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sb-btn", onClick: () => setDraft(data.text), children: sdk.T("编辑", "Edit") }) : null,
         draft !== null ? /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
           /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sb-btn", disabled: saving, onClick: () => leave(() => setDraft(null)), children: sdk.T("取消", "Cancel") }),
@@ -329,7 +388,7 @@
         /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-icon-btn", "aria-label": sdk.T("关闭文件", "Close file"), title: sdk.T("关闭文件", "Close file"), onClick: () => leave(onClose), children: /* @__PURE__ */ jsxRuntime.jsx(sdk.Icon, { name: "x" }) })
       ] }),
       error ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sb-error", children: error }) : null,
-      !data ? error ? null : /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sb-note", children: sdk.T("加载中…", "Loading…") }) : data.kind === "image" ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sb-image", children: /* @__PURE__ */ jsxRuntime.jsx("img", { src: media, alt: baseName(path) }, data.mtime) }) : data.kind === "video" ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sb-media", children: /* @__PURE__ */ jsxRuntime.jsx("video", { src: media, controls: true, preload: "metadata" }, data.mtime) }) : data.kind === "audio" ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sb-media", children: /* @__PURE__ */ jsxRuntime.jsx("audio", { src: media, controls: true, preload: "metadata" }, data.mtime) }) : data.kind === "pdf" ? /* @__PURE__ */ jsxRuntime.jsx("iframe", { className: "gah-sb-frame", src: media, title: baseName(path) }, data.mtime) : data.kind === "binary" ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sb-note", children: sdk.T("二进制或非 UTF-8 文件，无法预览", "Binary or non-UTF-8 file; no preview") }) : draft !== null ? /* @__PURE__ */ jsxRuntime.jsx(
+      !data ? error ? null : /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sb-note", children: sdk.T("加载中…", "Loading…") }) : data.kind === "image" ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sb-image", children: /* @__PURE__ */ jsxRuntime.jsx("img", { src: media, alt: baseName(path) }, data.mtime) }) : data.kind === "video" ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sb-media", children: /* @__PURE__ */ jsxRuntime.jsx("video", { src: media, controls: true, preload: "metadata" }, data.mtime) }) : data.kind === "audio" ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sb-media", children: /* @__PURE__ */ jsxRuntime.jsx("audio", { src: media, controls: true, preload: "metadata" }, data.mtime) }) : data.kind === "pdf" ? /* @__PURE__ */ jsxRuntime.jsx("iframe", { className: "gah-sb-frame", src: media, title: baseName(path) }, data.mtime) : data.kind === "office" ? /* @__PURE__ */ jsxRuntime.jsx(OfficeView, { api, root, data, pdf: asPdf }) : data.kind === "binary" ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sb-note", children: sdk.T("二进制或非 UTF-8 文件，无法预览", "Binary or non-UTF-8 file; no preview") }) : draft !== null ? /* @__PURE__ */ jsxRuntime.jsx(
         "textarea",
         {
           className: "gah-sb-edit" + (wrap ? " gah-sb-wrap" : ""),
@@ -355,7 +414,7 @@
         }
       ) : /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
         data.truncated ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sb-note", children: sdk.T("文件超过 1 MB，仅显示开头且不可编辑", "File exceeds 1 MB: showing the beginning, read-only") }) : null,
-        markdown ? /* @__PURE__ */ jsxRuntime.jsx(Markdown, { text: data.text }) : html ? /* @__PURE__ */ jsxRuntime.jsx("iframe", { className: "gah-sb-frame", sandbox: "allow-scripts allow-forms allow-modals allow-popups", srcDoc: data.text, title: baseName(path) }) : /* @__PURE__ */ jsxRuntime.jsx("pre", { className: "gah-sb-code" + (wrap ? " gah-sb-wrap" : ""), children: data.text })
+        markdown ? /* @__PURE__ */ jsxRuntime.jsx(Markdown, { text: data.text }) : html ? /* @__PURE__ */ jsxRuntime.jsx(HtmlPreview, { api, root, data }) : /* @__PURE__ */ jsxRuntime.jsx("pre", { className: "gah-sb-code" + (wrap ? " gah-sb-wrap" : ""), children: data.text })
       ] })
     ] });
   }
