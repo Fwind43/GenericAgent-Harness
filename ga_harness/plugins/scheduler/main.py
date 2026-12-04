@@ -7,7 +7,9 @@ Task files keep GA's own format (see GA ``memory/scheduled_task_sop.md``)::
 
 ``repeat``: daily | weekday | weekly | monthly | once | every_Nh | every_Nm | every_Nd.
 Optional harness-only keys: ``session`` ("new" = fresh chat per run, "reuse" = keep
-one chat per task; default from the plugin setting) and ``title``.
+one chat per task; default from the plugin setting), ``autopilot`` (true/false: switch
+the chat to Autopilot before the run starts, so the agent keeps going until it calls
+``autopilot_finish``; default from the plugin setting, on) and ``title``.
 
 The prompt sent to the agent matches GA's ``reflect/scheduler.py`` (including the
 ``sche_tasks/done/<ts>_<id>.md`` report path), so GA's SOP keeps working. Unlike GA,
@@ -173,6 +175,29 @@ def apply(ctx, config):
     def _mode(task):
         return task.get("session") or _cfg("session_mode", "new")
 
+    def _autopilot(task):
+        value = task.get("autopilot")
+        return value if isinstance(value, bool) else bool(_cfg("autopilot", True))
+
+    def _set_autopilot(tid, task, sid):
+        """Switch the chat's Autopilot before the run starts (the first turn then already
+        runs as Autopilot). An explicit ``"autopilot": false`` also turns a reused chat off."""
+        want = _autopilot(task)
+        if not want and task.get("autopilot") is not False:
+            return False
+        mode = ctx.get("conductor.mode")   # looked up per run: conductor may load later or be off
+        if mode is None:
+            if want:
+                log.info("scheduler: %s: conductor plugin not loaded; running without autopilot", tid)
+            return False
+        try:
+            if want or mode.active(sid):
+                return bool(mode.set_active(sid, want))
+            return False
+        except Exception as error:
+            log.warning("scheduler: %s: could not set autopilot: %s", tid, error)
+            return False
+
     def _tasks():
         found = {}
         if not tasks_dir.is_dir():
@@ -226,6 +251,7 @@ def apply(ctx, config):
                 done_dir.mkdir(parents=True, exist_ok=True)
                 sid = _session(tid, task)
                 info["session_id"] = sid
+                entry["autopilot"] = _set_autopilot(tid, task, sid)
                 code, reply = host.frontend.submit(prompt_for(tid, task, report), session_id=sid, source=SOURCE)
                 if code >= 400:
                     raise RuntimeError((reply or {}).get("error") or f"HTTP {code}")
@@ -325,10 +351,12 @@ def apply(ctx, config):
             raise ValueError("enabled must be true or false")
         if task.get("session") not in (None, "", "new", "reuse"):
             raise ValueError("session must be new or reuse")
+        if task.get("autopilot") not in (None, "") and not isinstance(task["autopilot"], bool):
+            raise ValueError("autopilot must be true or false")
         delay = task.get("max_delay_hours")
         if delay is not None and (isinstance(delay, bool) or not isinstance(delay, (int, float)) or delay < 0):
             raise ValueError("max_delay_hours must be a non-negative number")
-        return {k: v for k, v in task.items() if not (k == "session" and not v)}
+        return {k: v for k, v in task.items() if not (k in ("session", "autopilot") and v in (None, ""))}
 
     def listing(request):
         now, done_files, rows = datetime.now(), _done_files(), []

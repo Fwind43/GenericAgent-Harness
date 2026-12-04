@@ -7,7 +7,7 @@ import { type PluginAPI, type HostState, type Message, PagePanel, ProcessLog, pa
 type Stamp = number | string | null | undefined;
 type Run = { id?: string; status?: string; error?: string | null; created?: Stamp; updated?: Stamp; finished?: Stamp } | null;
 type TaskBody = { schedule?: string; repeat?: string; enabled?: boolean; prompt?: string; max_delay_hours?: number;
-  session?: string; title?: string; [key: string]: unknown };
+  session?: string; autopilot?: boolean; title?: string; [key: string]: unknown };
 type Row = { id: string; enabled: boolean; schedule?: string; repeat?: string; error?: string | null; last_run?: string | null;
   due?: boolean; reason?: string; state?: { last_trigger?: number; session_id?: string; run_id?: string; error?: string | null;
   report?: string; manual?: boolean } | null; run?: Run; runs?: number; running: boolean; task?: TaskBody };
@@ -135,13 +135,13 @@ function History({ api, row, onOpen }: { api: PluginAPI; row: Row; onOpen: (sid?
 }
 
 type Draft = { id: string; schedule: string; repeat: string; enabled: boolean; prompt: string; max_delay_hours: string;
-  session: string; title: string };
+  session: string; autopilot: string; title: string };
 
 function toDraft(row?: Row): Draft {
   const t = row?.task || {};
   return { id: row?.id || '', schedule: t.schedule || '08:00', repeat: t.repeat || 'daily', enabled: row ? t.enabled === true : false,
     prompt: t.prompt || '', max_delay_hours: t.max_delay_hours == null ? '' : String(t.max_delay_hours),
-    session: t.session || '', title: t.title || '' };
+    session: t.session || '', autopilot: t.autopilot === true ? 'on' : t.autopilot === false ? 'off' : '', title: t.title || '' };
 }
 
 function Editor({ api, row, onDone, onCancel }: { api: PluginAPI; row?: Row; onDone: (id: string) => void; onCancel: () => void }) {
@@ -153,9 +153,10 @@ function Editor({ api, row, onDone, onCancel }: { api: PluginAPI; row?: Row; onD
     ev.preventDefault();
     // Keep keys the form does not know about (GA task files may carry extras).
     const task: TaskBody = { ...(row?.task || {}), schedule: d.schedule.trim(), repeat: d.repeat.trim(), enabled: d.enabled, prompt: d.prompt };
-    delete task.max_delay_hours; delete task.session; delete task.title;
+    delete task.max_delay_hours; delete task.session; delete task.autopilot; delete task.title;
     if (d.max_delay_hours.trim()) task.max_delay_hours = Number(d.max_delay_hours);
     if (d.session) task.session = d.session;
+    if (d.autopilot) task.autopilot = d.autopilot === 'on';
     if (d.title.trim()) task.title = d.title.trim();
     setBusy(true); setError('');
     try { const r = await api.post<{ id?: string }>('save', { id: d.id.trim(), original: row?.id, task }); onDone(r.id || d.id.trim()); }
@@ -179,6 +180,12 @@ function Editor({ api, row, onDone, onCancel }: { api: PluginAPI; row?: Row; onD
           <option value="">{T('默认（插件设置）', 'Default (plugin setting)')}</option>
           <option value="new">{T('每次新建', 'New each run')}</option>
           <option value="reuse">{T('复用同一个', 'Reuse one chat')}</option>
+        </select></label>
+      <label><span>{T('自主推进', 'Autopilot')}</span>
+        <select value={d.autopilot} onChange={e => set('autopilot', e.target.value)}>
+          <option value="">{T('默认（插件设置）', 'Default (plugin setting)')}</option>
+          <option value="on">{T('开启', 'On')}</option>
+          <option value="off">{T('关闭', 'Off')}</option>
         </select></label>
     </div>
     <label><span>{T('会话标题（可空）', 'Chat title (optional)')}</span>

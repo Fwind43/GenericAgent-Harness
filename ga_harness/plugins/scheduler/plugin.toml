@@ -22,6 +22,14 @@ label_zh = "会话方式"
 description = "Default for tasks without a \"session\" field."
 description_zh = "任务 JSON 未写 session 字段时的默认值。"
 
+[settings.autopilot]
+type = "boolean"
+default = true
+label = "Autopilot for runs"
+label_zh = "执行时开启自主推进"
+description = "Switch each task's chat to Autopilot before it runs, so the agent keeps going until it calls autopilot_finish. Tasks can override with \"autopilot\": true/false. Needs the conductor plugin."
+description_zh = "每次执行前把任务会话切到自主推进，代理会持续推进直到调用 autopilot_finish。任务 JSON 可用 \"autopilot\": true/false 单独覆盖；需要启用 conductor 插件。"
+
 [settings.interval]
 type = "integer"
 default = 60

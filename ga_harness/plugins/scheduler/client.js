@@ -155,6 +155,7 @@
       prompt: t.prompt || "",
       max_delay_hours: t.max_delay_hours == null ? "" : String(t.max_delay_hours),
       session: t.session || "",
+      autopilot: t.autopilot === true ? "on" : t.autopilot === false ? "off" : "",
       title: t.title || ""
     };
   }
@@ -168,9 +169,11 @@
       const task = { ...(row == null ? void 0 : row.task) || {}, schedule: d.schedule.trim(), repeat: d.repeat.trim(), enabled: d.enabled, prompt: d.prompt };
       delete task.max_delay_hours;
       delete task.session;
+      delete task.autopilot;
       delete task.title;
       if (d.max_delay_hours.trim()) task.max_delay_hours = Number(d.max_delay_hours);
       if (d.session) task.session = d.session;
+      if (d.autopilot) task.autopilot = d.autopilot === "on";
       if (d.title.trim()) task.title = d.title.trim();
       setBusy(true);
       setError("");
@@ -209,6 +212,14 @@
             /* @__PURE__ */ jsxRuntime.jsx("option", { value: "", children: sdk.T("默认（插件设置）", "Default (plugin setting)") }),
             /* @__PURE__ */ jsxRuntime.jsx("option", { value: "new", children: sdk.T("每次新建", "New each run") }),
             /* @__PURE__ */ jsxRuntime.jsx("option", { value: "reuse", children: sdk.T("复用同一个", "Reuse one chat") })
+          ] })
+        ] }),
+        /* @__PURE__ */ jsxRuntime.jsxs("label", { children: [
+          /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("自主推进", "Autopilot") }),
+          /* @__PURE__ */ jsxRuntime.jsxs("select", { value: d.autopilot, onChange: (e) => set("autopilot", e.target.value), children: [
+            /* @__PURE__ */ jsxRuntime.jsx("option", { value: "", children: sdk.T("默认（插件设置）", "Default (plugin setting)") }),
+            /* @__PURE__ */ jsxRuntime.jsx("option", { value: "on", children: sdk.T("开启", "On") }),
+            /* @__PURE__ */ jsxRuntime.jsx("option", { value: "off", children: sdk.T("关闭", "Off") })
           ] })
         ] })
       ] }),
