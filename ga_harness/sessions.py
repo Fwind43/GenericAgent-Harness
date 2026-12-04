@@ -270,6 +270,9 @@ class Sessions:
                 db.execute("ALTER TABLE sessions ADD COLUMN live INTEGER NOT NULL DEFAULT 0")
                 self._index_live(db)
             db.execute("CREATE INDEX IF NOT EXISTS session_parent ON sessions(parent_id)")
+            # live sits after the wide transcript column, so even a scan for live=1 would walk
+            # every legacy transcript's overflow pages; this tiny partial index holds only flagged rows.
+            db.execute("CREATE INDEX IF NOT EXISTS session_live ON sessions(id) WHERE live=1 AND deleted=0")
             # Cover the sidebar projection and its ordering without reading transcript/state
             # overflow pages from the wide sessions table. Also migrates existing databases.
             db.execute("CREATE INDEX IF NOT EXISTS session_listing ON sessions "
