@@ -22,7 +22,7 @@
 1. 保留原安装和数据，完成正在运行的任务。支持桌面更新的旧壳可先更新至 Electron `v0.1.5`。该过渡版检查更新时会从 `tauriMigrationV2` 选择对应平台的 Tauri 安装包，核对大小和 SHA-256，等待任务空闲并正常停止后端。
 2. 要手动交接，请在过渡版的“设置 → 更新”中选择“准备迁移到 Tauri”，再选择“退出并准备迁移”。待 Electron 退出后，安装并打开 Tauri。单独导出清单只用于查看。
 3. Tauri 在创建桌面配置和启动后端之前读取 `~/.ga-harness-migration/electron-to-tauri.json`。它先在临时目录复制 Harness 数据，再一次性提交到新的应用数据目录。独立 GenericAgent checkout 会原地复用。位于旧安装内或由旧壳提供的 checkout 会复制，跳过 `mykey.py`、`.git`、`temp` 和 `__pycache__`。请按原有配置流程为复制的 checkout 配置凭据。
-4. 在 Tauri 主界面检查会话、插件和 GenericAgent 目录。自动交接时，Windows 单独安装 Tauri。macOS 优先使用 Electron 所在目录，无写权限时使用 `~/Applications`。新版交接脚本遇到其他应用占用正式名称时，会改用 `GenericAgent-Harness (Tauri).app`。已发布的 Electron `v0.1.5` 桥接包会把应用拷贝为 `GA Harness Tauri Preview.app`，这个文件名由旧桥接包指定。Linux 使用 `~/Applications/GA-Harness-Tauri.AppImage`。旧启动入口在收到匹配的就绪回执后可转到 Tauri。
+4. 在 Tauri 主界面检查会话、插件和 GenericAgent 目录。自动交接时，Windows 单独安装 Tauri：`tauriMigrationV2` 指向免管理员权限的个人安装包 `GenericAgent-Harness-<版本>-win-x64-migration.exe`，默认装到 `%LOCALAPPDATA%\Programs\GenericAgent-Harness`。已发布的 `v0.1.5` 从隐藏窗口启动安装器，看不到 UAC 提示，因此不能用常规安装包交接。macOS 优先使用 Electron 所在目录，无写权限时使用 `~/Applications`。新版交接脚本遇到其他应用占用正式名称时，会改用 `GenericAgent-Harness (Tauri).app`。已发布的 Electron `v0.1.5` 桥接包会把应用拷贝为 `GA Harness Tauri Preview.app`，这个文件名由旧桥接包指定。Linux 使用 `~/Applications/GA-Harness-Tauri.AppImage`。旧启动入口在收到匹配的就绪回执后可转到 Tauri。
 
 ### 已有 Tauri 数据、重试和恢复
 

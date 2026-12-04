@@ -442,7 +442,8 @@ Function .onInit
         StrCpy $INSTDIR "$PROGRAMFILES\${COEXIST_NAME}"
       ${EndIf}
     !else if "${INSTALLMODE}" == "currentUser"
-      StrCpy $INSTDIR "$LOCALAPPDATA\${COEXIST_NAME}"
+      ; Match the per-user default of `both`, so later updates keep this location
+      StrCpy $INSTDIR "$LOCALAPPDATA\Programs\${COEXIST_NAME}"
     !endif
 
     Call RestorePreviousInstallLocation
@@ -541,6 +542,10 @@ Section Install
     ; Save install mode to be selected by default for the next installation such as updating
     ; or when uninstalling
     WriteRegStr SHCTX "${UNINSTKEY}" $MultiUser.InstallMode 1
+  !else if "${INSTALLMODE}" == "currentUser"
+    ; The Electron handoff package installs per user without UAC. Record the mode that
+    ; `both` reads, otherwise its updater would default an administrator to all users.
+    WriteRegStr HKCU "${UNINSTKEY}" "CurrentUser" 1
   !endif
 
   ; Remove old main binary if it doesn't match new main binary name
