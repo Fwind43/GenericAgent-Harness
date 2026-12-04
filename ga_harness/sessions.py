@@ -5,6 +5,7 @@ import copy
 from contextlib import contextmanager
 import hashlib
 import json
+import logging
 import sqlite3
 import threading
 import time
@@ -13,6 +14,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from . import model_keys, startup
+
+log = logging.getLogger(__name__)
 
 
 def capture(agent):
@@ -287,6 +290,7 @@ class Sessions:
                 self._select(db, self._new(db))
             # Recover all conversations, not only the one selected when the host died.
             self._recover(db)
+        self._compact()
         self._ready = True
         restore(self.agent, self.current()["state"])
 
@@ -306,6 +310,66 @@ class Sessions:
             return "(" + " OR ".join(f"instr({col}, '{t}')>0" for t in cls._RUNNING_TOKENS) + ")"
         db.execute(f"UPDATE sessions SET live=1 WHERE deleted=0 AND ({match('messages')} OR id IN "
                    f"(SELECT session_id FROM session_messages WHERE {match('body')}))")
+
+    def migrate_legacy(self, stop=None, pause=0.05):
+        """Move legacy single-column transcripts into session_messages, one chat per transaction.
+
+        A legacy row keeps its whole transcript ahead of every later column, so even reading its
+        state or workspace walks the overflow chain. Meant for a background thread after startup:
+        the store lock is held for one chat at a time and the content is unchanged (``updated``
+        stays put). When everything moved, the next start compacts the freed space once.
+        Returns the number of chats migrated.
+        """
+        if not self._ready:
+            return 0
+        with self._db() as db:   # one read-only scan, outside the store lock
+            try:   # octet_length (SQLite 3.43+) reads the size from the record header only
+                ids = [r[0] for r in db.execute("SELECT id FROM sessions WHERE deleted=0 AND octet_length(messages)>0")]
+            except sqlite3.OperationalError:
+                ids = [r[0] for r in db.execute("SELECT id FROM sessions WHERE deleted=0 AND messages<>''")]
+        moved = failed = 0
+        for sid in ids:
+            if stop is not None and stop.wait(pause):
+                return moved
+            try:
+                with self.lock, self._db() as db:
+                    row = db.execute("SELECT messages FROM sessions WHERE id=? AND deleted=0", (sid,)).fetchone()
+                    if row is None or not row[0]:
+                        continue   # deleted or rewritten since the scan
+                    messages = json.loads(row[0])
+                    if not isinstance(messages, list):
+                        raise ValueError("transcript is not a list")
+                    self._store_messages(db, sid, self._bodies(messages), messages=messages)
+                moved += 1
+            except Exception:
+                failed += 1   # left as-is; still readable, retried on the next start
+                log.warning("legacy transcript migration skipped chat %s", sid, exc_info=True)
+        if moved and not failed:
+            with self._db() as db:
+                db.execute("INSERT OR REPLACE INTO meta VALUES ('compact', '1')")
+        return moved
+
+    _COMPACT_MIN = 256 << 20   # free bytes worth a one-time VACUUM
+
+    def _compact(self):
+        """Reclaim the space a finished legacy migration freed: one VACUUM on the next start."""
+        with self._db() as db:
+            if not db.execute("SELECT 1 FROM meta WHERE key='compact'").fetchone():
+                return
+            db.execute("DELETE FROM meta WHERE key='compact'")
+            size = db.execute("PRAGMA page_size").fetchone()[0]
+            free = db.execute("PRAGMA freelist_count").fetchone()[0] * size
+            total = db.execute("PRAGMA page_count").fetchone()[0] * size
+        if free < self._COMPACT_MIN or free * 4 < total:
+            return
+        startup.progress("sessions", "compact")
+        db = self._connect()
+        try:
+            db.execute("VACUUM")
+        except Exception:   # e.g. disk full: the database stays valid, only larger
+            log.warning("session database compaction failed", exc_info=True)
+        finally:
+            db.close()
 
     @classmethod
     def _recover(cls, db):

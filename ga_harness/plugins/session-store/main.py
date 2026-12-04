@@ -1,6 +1,11 @@
+import logging
 import os
+import threading
+
 from ga_harness import ownerlock, paths
 from ga_harness.sessions import Sessions
+
+log = logging.getLogger(__name__)
 
 
 def apply(ctx, config):
@@ -17,8 +22,29 @@ def apply(ctx, config):
     # still shutting down; the OS drops the lock when a host is killed.
     lock = ownerlock.acquire(path, wait=float(config.get("owner_wait", 15)))
     try:
-        ctx.provide("sessions", Sessions(ctx.get("ga.agent"), path))
+        sessions = Sessions(ctx.get("ga.agent"), path)
+        ctx.provide("sessions", sessions)
     except BaseException:
         lock.release()
         raise
-    return lock.release
+    # Old chats still stored as one JSON column slow every read of their row; move them in
+    # the background once startup has settled, one chat per transaction.
+    stop = threading.Event()
+    worker = threading.Thread(target=_migrate, args=(sessions, stop, float(config.get("migrate_delay", 20))),
+                              name="gah-session-migrate", daemon=True)
+    worker.start()
+
+    def close():
+        stop.set()
+        worker.join(timeout=10)   # at most one chat's transaction to finish
+        lock.release()
+    return close
+
+
+def _migrate(sessions, stop, delay):
+    if stop.wait(delay):
+        return
+    try:
+        sessions.migrate_legacy(stop)
+    except Exception:
+        log.warning("legacy transcript migration stopped", exc_info=True)
