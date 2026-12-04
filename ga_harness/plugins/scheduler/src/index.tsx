@@ -280,6 +280,38 @@ function Editor({ api, row, onDone, onCancel }: { api: PluginAPI; row?: Row; onD
   </form>;
 }
 
+// Plugin-level default model / effort for tasks that do not pick their own. Saved through the
+// scheduler's own route so a running task does not block it and the plugin is not remounted.
+function DefaultsBar({ api, setError }: { api: PluginAPI; setError: (e: string) => void }) {
+  const [models, setModels] = useState<ModelList | null>(null);
+  const [saving, setSaving] = useState(false);
+  const load = useCallback(() => api.get<ModelList>('models').then(setModels, e => setError(errorText(e))), [api, setError]);
+  useEffect(() => { load(); }, [load]);
+  if (!models) return null;
+  const model = models.default_model || '';
+  const effort = models.default_effort || '';
+  const keyed = models.items.filter(m => m.key);
+  const save = async (next: { model: string; effort: string }) => {
+    setSaving(true); setError('');
+    try { await api.post('defaults', next); await load(); } catch (e) { setError(errorText(e)); } finally { setSaving(false); }
+  };
+  return <div className="gah-sched-defaults">
+    <label>{T('默认模型', 'Default model')}
+      <select value={model} disabled={saving} onChange={e => save({ model: e.target.value, effort })}>
+        <option value="">{models.current_name ? T('跟随当前模型（', 'Follow current model (') + models.current_name + T('）', ')')
+          : T('跟随当前模型', 'Follow current model')}</option>
+        {keyed.map(m => <option key={m.key!} value={m.key!}>{m.name}{m.provider ? ' · ' + m.provider : ''}</option>)}
+        {model && !keyed.some(m => m.key === model) ? <option value={model}>{model + T('（不可用）', ' (unavailable)')}</option> : null}
+      </select></label>
+    <label>{T('默认推理强度', 'Default effort')}
+      <select value={effort} disabled={saving} onChange={e => save({ model, effort: e.target.value })}>
+        <option value="">{T('跟随模型设置', 'Model setting')}</option>
+        {(models.efforts.length ? models.efforts : ['low', 'medium', 'high', 'xhigh', 'max']).map(v => <option key={v} value={v}>{v}</option>)}
+      </select></label>
+    <span className="gah-sched-muted">{T('任务未单独选择模型/强度时使用', 'Used by tasks that do not pick a model / effort')}</span>
+  </div>;
+}
+
 function Manager({ api }: { api: PluginAPI }) {
   const [data, setData] = useState<Listing | null>(null);
   const [error, setError] = useState('');
@@ -320,6 +352,7 @@ function Manager({ api }: { api: PluginAPI }) {
         <button type="button" onClick={load}>{T('刷新', 'Refresh')}</button>
       </div>
     </div>
+    <DefaultsBar api={api} setError={setError} />
     {error && <div className="gah-sched-error">{error}</div>}
     {!data && !error && <div className="gah-sched-empty">{T('加载中…', 'Loading…')}</div>}
     {data && !data.tasks.length && <div className="gah-sched-empty">{T('还没有任务。', 'No tasks yet.')}</div>}

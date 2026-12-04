@@ -517,6 +517,37 @@ class PluginManager:
                     result["hot_error"] = f"hot apply failed ({type(error).__name__}); restart to apply"
             return {**self.catalog(), **result}
 
+    def update_config(self, name, values):
+        """Merge ``values`` into ``name``'s saved settings without remounting it.
+
+        For a plugin that edits its own settings from its page (and applies them
+        live itself): validates, writes under the settings lock and keeps the
+        running entry in step so no pending restart is reported."""
+        p = self.preferences
+        with p.lock:
+            manifest = p.manifests.get(name)
+            if manifest is None or protected(manifest):
+                raise ValueError("unknown or protected plugin")
+            values = validate_values(manifest, values)
+            p.path.parent.mkdir(parents=True, exist_ok=True)
+            lock_path = p.path.with_name(p.path.name + ".lock")
+            try:
+                fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                raise RuntimeError("plugin settings are locked by another writer") from None
+            try:
+                os.close(fd)
+                data, _revision = p.read()
+                entry = data["profiles"].setdefault(p.profile, {}).setdefault(name, {})
+                entry["config"] = {**entry.get("config", {}), **values}
+                p.write(data)
+            finally:
+                lock_path.unlink()
+            for item in self.running_tree:
+                if item.get("name") == name:
+                    item["config"] = {**item.get("config", {}), **values}
+            return values
+
     @staticmethod
     def _merge_secrets(manifest, saved, config, clear):
         """Validate ``config``; an omitted or empty secret keeps the saved value and

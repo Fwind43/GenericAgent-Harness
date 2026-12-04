@@ -340,6 +340,51 @@
       ] })
     ] });
   }
+  function DefaultsBar({ api, setError }) {
+    const [models, setModels] = react.useState(null);
+    const [saving, setSaving] = react.useState(false);
+    const load = react.useCallback(() => api.get("models").then(setModels, (e) => setError(sdk.errorText(e))), [api, setError]);
+    react.useEffect(() => {
+      load();
+    }, [load]);
+    if (!models) return null;
+    const model = models.default_model || "";
+    const effort = models.default_effort || "";
+    const keyed = models.items.filter((m) => m.key);
+    const save = async (next) => {
+      setSaving(true);
+      setError("");
+      try {
+        await api.post("defaults", next);
+        await load();
+      } catch (e) {
+        setError(sdk.errorText(e));
+      } finally {
+        setSaving(false);
+      }
+    };
+    return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sched-defaults", children: [
+      /* @__PURE__ */ jsxRuntime.jsxs("label", { children: [
+        sdk.T("默认模型", "Default model"),
+        /* @__PURE__ */ jsxRuntime.jsxs("select", { value: model, disabled: saving, onChange: (e) => save({ model: e.target.value, effort }), children: [
+          /* @__PURE__ */ jsxRuntime.jsx("option", { value: "", children: models.current_name ? sdk.T("跟随当前模型（", "Follow current model (") + models.current_name + sdk.T("）", ")") : sdk.T("跟随当前模型", "Follow current model") }),
+          keyed.map((m) => /* @__PURE__ */ jsxRuntime.jsxs("option", { value: m.key, children: [
+            m.name,
+            m.provider ? " · " + m.provider : ""
+          ] }, m.key)),
+          model && !keyed.some((m) => m.key === model) ? /* @__PURE__ */ jsxRuntime.jsx("option", { value: model, children: model + sdk.T("（不可用）", " (unavailable)") }) : null
+        ] })
+      ] }),
+      /* @__PURE__ */ jsxRuntime.jsxs("label", { children: [
+        sdk.T("默认推理强度", "Default effort"),
+        /* @__PURE__ */ jsxRuntime.jsxs("select", { value: effort, disabled: saving, onChange: (e) => save({ model, effort: e.target.value }), children: [
+          /* @__PURE__ */ jsxRuntime.jsx("option", { value: "", children: sdk.T("跟随模型设置", "Model setting") }),
+          (models.efforts.length ? models.efforts : ["low", "medium", "high", "xhigh", "max"]).map((v) => /* @__PURE__ */ jsxRuntime.jsx("option", { value: v, children: v }, v))
+        ] })
+      ] }),
+      /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sched-muted", children: sdk.T("任务未单独选择模型/强度时使用", "Used by tasks that do not pick a model / effort") })
+    ] });
+  }
   function Manager({ api }) {
     var _a, _b;
     const [data, setData] = react.useState(null);
@@ -416,6 +461,7 @@
           /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", onClick: load, children: sdk.T("刷新", "Refresh") })
         ] })
       ] }),
+      /* @__PURE__ */ jsxRuntime.jsx(DefaultsBar, { api, setError }),
       error && /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sched-error", children: error }),
       !data && !error && /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sched-empty", children: sdk.T("加载中…", "Loading…") }),
       data && !data.tasks.length && /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sched-empty", children: sdk.T("还没有任务。", "No tasks yet.") }),

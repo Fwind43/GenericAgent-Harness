@@ -12,6 +12,9 @@
 .gah-sched-actions{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
 .gah-sched-muted{color:var(--muted,#666);font-size:12px}
 .gah-sched-warn{color:#b26a00;font-weight:400}
+.gah-sched-defaults{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:-4px 0 12px}
+.gah-sched-defaults label{display:flex;align-items:center;gap:6px;font-size:13px}
+.gah-sched-defaults select{max-width:280px}
 .gah-sched-error{margin:10px 0;color:#c0392b}
 .gah-sched-empty{margin:14px 0;color:var(--muted,#666)}
 .gah-sched-table{width:100%;border-collapse:collapse}

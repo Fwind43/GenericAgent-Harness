@@ -547,10 +547,40 @@ def apply(ctx, config):
                      "default_model": _default_model() or None, "default_effort": _default_effort() or None,
                      "efforts": list(EFFORTS)}
 
+    def defaults(request):
+        """Set the plugin-level default model / effort from the scheduler page.
+
+        Unlike a plugin-settings save this does not remount the plugin (which a
+        running task would block): the live config is updated in place and the
+        values are written to the saved plugin settings."""
+        body = request.get("body") or {}
+        model = str(body.get("model") or "").strip()
+        effort = str(body.get("effort") or "").strip()
+        if effort and effort not in EFFORTS:
+            return 400, {"error": "effort must be one of " + ", ".join(EFFORTS)}
+        if model and model != str(config.get("model") or ""):
+            service = ctx.get("models")
+            try:
+                keys = {m.get("key") for m in (service.catalog().get("items") or []) if m.get("key")}
+            except Exception:
+                keys = set()
+            if model not in keys:
+                return 400, {"error": f"unknown model: {model}"}
+        values = {"model": model, "effort": effort}
+        manager = ctx.get("plugin.manager")
+        if manager is not None and hasattr(manager, "update_config"):
+            try:
+                manager.update_config("scheduler", values)
+            except (ValueError, RuntimeError) as error:
+                return 409 if isinstance(error, RuntimeError) else 400, {"error": str(error)}
+        config.update(values)
+        return 200, {"ok": True, "default_model": model or None, "default_effort": effort or None,
+                     "persisted": manager is not None}
+
     ctx.scope.add(ctx.provide("scheduler.tick", tick))
     routes = {("GET", ""): listing, ("POST", "run"): run_now, ("GET", "history"): history,
               ("GET", "output"): output, ("GET", "report"): report, ("POST", "save"): save, ("GET", "models"): models,
-              ("POST", "delete"): delete}
+              ("POST", "delete"): delete, ("POST", "defaults"): defaults}
     ctx.scope.add(host.register("scheduler", script=HERE / "client.js", style=HERE / "client.css",
                                 order=47, routes=routes))
     ctx.scope.add(stop.set)
