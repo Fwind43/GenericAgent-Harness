@@ -93,6 +93,23 @@ def settle(messages, status, error=None):
     return changed
 
 
+def has_running(messages):
+    """True when settle() would change something: any message/turn/tool still "running"."""
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        if message.get("status") == "running":
+            return True
+        for turn in message.get("turns") or ():
+            if not isinstance(turn, dict):
+                continue
+            if turn.get("status") == "running":
+                return True
+            if any(isinstance(t, dict) and t.get("status") == "running" for t in turn.get("tools") or ()):
+                return True
+    return False
+
+
 class Sessions:
     """SQLite conversations. Selection is UI state, never a running task's identity.
 
@@ -247,6 +264,11 @@ class Sessions:
             if "read_at" not in columns:  # last time the user saw the chat; existing chats start read
                 db.execute("ALTER TABLE sessions ADD COLUMN read_at REAL NOT NULL DEFAULT 0")
                 db.execute("UPDATE sessions SET read_at=updated")
+            if "live" not in columns:
+                # 1 = the chat may hold a "running" status, so startup recovery reads only these
+                # rows instead of scanning every transcript (GBs of history) on each launch.
+                db.execute("ALTER TABLE sessions ADD COLUMN live INTEGER NOT NULL DEFAULT 0")
+                self._index_live(db)
             db.execute("CREATE INDEX IF NOT EXISTS session_parent ON sessions(parent_id)")
             # Cover the sidebar projection and its ordering without reading transcript/state
             # overflow pages from the wide sessions table. Also migrates existing databases.
@@ -265,27 +287,43 @@ class Sessions:
         self._ready = True
         restore(self.agent, self.current()["state"])
 
+    # Encodings of a "running" status: json.dumps' default separators, plus compact JSON.
+    _RUNNING_TOKENS = ('"status": "running"', '"status":"running"')
+
+    @classmethod
+    def _index_live(cls, db):
+        """One-time backfill of sessions.live for a database created before the column.
+
+        SQLite matches the status tokens without Python decoding anything; a false hit (the
+        token inside some text) only costs one decode at the next recovery, which clears it.
+        """
+        startup.progress("sessions", "index")
+
+        def match(col):
+            return "(" + " OR ".join(f"instr({col}, '{t}')>0" for t in cls._RUNNING_TOKENS) + ")"
+        db.execute(f"UPDATE sessions SET live=1 WHERE deleted=0 AND ({match('messages')} OR id IN "
+                   f"(SELECT session_id FROM session_messages WHERE {match('body')}))")
+
     @classmethod
     def _recover(cls, db):
         """Mark work left "running" by a dead host as interrupted.
 
-        Every JSON encoding of a "running" status contains the token "running" (quotes
-        included), so SQLite skips the other transcripts without Python decoding them: a cold
-        start over hundreds of MB of history must not parse it all (issue #2). A false hit (the
-        token elsewhere) only costs one decode. Long recoveries report startup progress so a
-        supervising shell does not take them for a hang.
+        Only chats flagged ``live`` (written with a running status) are read, so a cold start
+        over GBs of history no longer scans or decodes it all (issue #2). Every visited chat is
+        cleared afterwards, including false hits and undecodable rows, so none is revisited.
+        Long recoveries report startup progress so a supervising shell does not take them for
+        a hang.
         """
-        rows = db.execute("SELECT id FROM sessions WHERE deleted=0 AND instr(messages, '\"running\"')>0"
-                          " UNION SELECT s.id FROM sessions s JOIN session_messages m ON m.session_id=s.id"
-                          " WHERE s.deleted=0 AND instr(m.body, '\"running\"')>0").fetchall()
+        rows = db.execute("SELECT id FROM sessions WHERE live=1 AND deleted=0").fetchall()
         total, last = len(rows), time.monotonic()
         for i, (sid,) in enumerate(rows, 1):
             try:
                 messages = cls._load(db, sid)
             except ValueError:
-                continue
-            if settle(messages, "interrupted", "Service interrupted; not automatically retried"):
-                cls._store_messages(db, sid, cls._bodies(messages))
+                messages = None
+            if messages is not None and settle(messages, "interrupted", "Service interrupted; not automatically retried"):
+                cls._store_messages(db, sid, cls._bodies(messages), messages=messages)
+            db.execute("UPDATE sessions SET live=0 WHERE id=?", (sid,))
             if time.monotonic() - last >= 2:
                 last = time.monotonic()
                 startup.progress("sessions", f"recover {i}/{total}")
@@ -406,6 +444,11 @@ class Sessions:
         if old and max(old) >= len(bodies):
             db.execute("DELETE FROM session_messages WHERE session_id=? AND idx>=?", (sid, len(bodies)))
         db.execute("UPDATE sessions SET messages='' WHERE id=? AND messages<>''", (sid,))
+        if messages is not None:
+            live = int(has_running(messages))
+        else:   # bodies only: the token test may over-flag, which recovery later clears
+            live = int(any(t in b for b in bodies for t in cls._RUNNING_TOKENS))
+        db.execute("UPDATE sessions SET live=? WHERE id=? AND live<>?", (live, sid, live))
 
     @staticmethod
     def _blank(db, sid, legacy):
