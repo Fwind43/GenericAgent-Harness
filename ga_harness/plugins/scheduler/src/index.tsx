@@ -18,7 +18,18 @@ type Output = { session_id: string; running: boolean; run_id?: string; message: 
 type Report = { path: string; text: string; truncated: boolean };
 
 const POLL_MS = 1500;
-const REPEATS = ['once', 'daily', 'weekday', 'weekly', 'monthly', 'every_30m', 'every_2h', 'every_1d'];
+const repeats = (): [string, string][] => [['daily', T('每天', 'Every day')], ['weekday', T('工作日（周一至周五）', 'Weekdays (Mon-Fri)')],
+  ['weekly', T('每周', 'Every week')], ['monthly', T('每月', 'Every month')], ['once', T('仅一次', 'Once')]];
+const units = (): [string, string][] => [['m', T('分钟', 'minutes')], ['h', T('小时', 'hours')], ['d', T('天', 'days')]];
+const EVERY = /^every_(\d+)([mhd])$/;
+// GA accepts "8:00"; <input type="time"> needs a zero-padded "08:00".
+const padTime = (v: string) => { const m = /^(\d{1,2}):(\d{2})$/.exec(v.trim()); return m ? m[1].padStart(2, '0') + ':' + m[2] : v; };
+function repeatLabel(r?: string) {
+  const fixed = repeats().find(([v]) => v === r);
+  if (fixed) return fixed[1];
+  const m = EVERY.exec(r || '');
+  return m ? T('每隔 ', 'Every ') + m[1] + ' ' + units().find(([u]) => u === m[2])![1] : r || '-';
+}
 const q = (v: string) => encodeURIComponent(v);
 const base = (p?: string) => p ? p.split(/[\\/]/).pop() : '';
 
@@ -134,12 +145,32 @@ function History({ api, row, onOpen }: { api: PluginAPI; row: Row; onOpen: (sid?
   </>;
 }
 
+function RepeatField({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  const every = EVERY.exec(value);
+  const known = repeats().some(([v]) => v === value);
+  const mode = known ? value : every ? 'every' : 'custom';
+  const pick = (m: string) => onChange(m === 'every' ? (every ? value : 'every_2h') : m === 'custom' ? value : m);
+  return <label><span>{T('重复', 'Repeat')}</span>
+    <select value={mode} onChange={e => pick(e.target.value)}>
+      {repeats().map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+      <option value="every">{T('每隔…', 'Every…')}</option>
+      {mode === 'custom' && <option value="custom">{value || T('（空）', '(empty)')}</option>}
+    </select>
+    {every && <span className="gah-sched-every">
+      <input type="number" min={1} step={1} required value={every[1]} aria-label={T('间隔', 'Interval')}
+        onChange={e => onChange('every_' + Math.max(1, Math.floor(Number(e.target.value) || 1)) + every[2])} />
+      <select value={every[2]} aria-label={T('单位', 'Unit')} onChange={e => onChange('every_' + every[1] + e.target.value)}>
+        {units().map(([u, l]) => <option key={u} value={u}>{l}</option>)}
+      </select></span>}
+  </label>;
+}
+
 type Draft = { id: string; schedule: string; repeat: string; enabled: boolean; prompt: string; max_delay_hours: string;
   session: string; autopilot: string; title: string };
 
 function toDraft(row?: Row): Draft {
   const t = row?.task || {};
-  return { id: row?.id || '', schedule: t.schedule || '08:00', repeat: t.repeat || 'daily', enabled: row ? t.enabled === true : false,
+  return { id: row?.id || '', schedule: padTime(t.schedule || '08:00'), repeat: t.repeat || 'daily', enabled: row ? t.enabled === true : false,
     prompt: t.prompt || '', max_delay_hours: t.max_delay_hours == null ? '' : String(t.max_delay_hours),
     session: t.session || '', autopilot: t.autopilot === true ? 'on' : t.autopilot === false ? 'off' : '', title: t.title || '' };
 }
@@ -168,11 +199,9 @@ function Editor({ api, row, onDone, onCancel }: { api: PluginAPI; row?: Row; onD
     <label><span>{T('任务 ID（文件名）', 'Task ID (file name)')}</span>
       <input value={d.id} required maxLength={80} onChange={e => set('id', e.target.value)} /></label>
     <div className="gah-sched-grid">
-      <label><span>{T('时间 (HH:MM)', 'Time (HH:MM)')}</span>
-        <input value={d.schedule} required pattern="\d{1,2}:\d{2}" onChange={e => set('schedule', e.target.value)} /></label>
-      <label><span>{T('重复', 'Repeat')}</span>
-        <input value={d.repeat} list="gah-sched-repeats" required onChange={e => set('repeat', e.target.value)} />
-        <datalist id="gah-sched-repeats">{REPEATS.map(r => <option key={r} value={r} />)}</datalist></label>
+      <label><span>{T('时间', 'Time')}</span>
+        <input type="time" value={d.schedule} required onChange={e => set('schedule', e.target.value)} /></label>
+      <RepeatField value={d.repeat} onChange={v => set('repeat', v)} />
       <label><span>{T('最大延迟（小时，可空）', 'Max delay (hours, optional)')}</span>
         <input type="number" min={0} step="any" value={d.max_delay_hours} onChange={e => set('max_delay_hours', e.target.value)} /></label>
       <label><span>{T('会话', 'Chat')}</span>
@@ -194,8 +223,8 @@ function Editor({ api, row, onDone, onCancel }: { api: PluginAPI; row?: Row; onD
       <textarea value={d.prompt} required rows={8} onChange={e => set('prompt', e.target.value)} /></label>
     <label className="gah-sched-check"><input type="checkbox" checked={d.enabled} onChange={e => set('enabled', e.target.checked)} />
       {T('启用', 'Enabled')}</label>
-    <p className="gah-sched-muted">{T('repeat 可用 once / daily / weekday / weekly / monthly / every_Nm / every_Nh / every_Nd。保存时旧文件会备份到 sche_tasks/.backup。',
-      'repeat accepts once / daily / weekday / weekly / monthly / every_Nm / every_Nh / every_Nd. Saving backs up the old file to sche_tasks/.backup.')}</p>
+    <p className="gah-sched-muted">{T('每天从设定时间开始、在最大延迟（默认 6 小时）内触发；「每隔」也从设定时间起算，间隔未满不重复触发。保存时旧文件会备份到 sche_tasks/.backup。',
+      'Runs from the set time within the max delay (6 hours by default); "Every N" also starts at the set time and waits out the interval. Saving backs up the old file to sche_tasks/.backup.')}</p>
     {error && <div className="gah-sched-error">{error}</div>}
     <div className="gah-sched-actions">
       <button type="submit" className="primary" disabled={busy}>{busy ? T('保存中…', 'Saving…') : T('保存', 'Save')}</button>
@@ -252,7 +281,7 @@ function Manager({ api }: { api: PluginAPI }) {
       <th>{T('状态', 'Status')}</th><th>{T('说明', 'Note')}</th><th />
     </tr></thead><tbody>{data.tasks.map(r => <tr key={r.id} className={r.id === picked ? 'picked' : ''} onClick={() => setPicked(r.id)}>
       <td><b>{r.id}</b>{r.task?.title ? <div className="gah-sched-muted">{r.task.title}</div> : null}</td>
-      <td>{r.task ? <>{r.schedule || '00:00'} · {r.repeat}</> : <span className="gah-sched-warn">{r.error}</span>}</td>
+      <td>{r.task ? <>{r.schedule || '00:00'} · {repeatLabel(r.repeat)}</> : <span className="gah-sched-warn">{r.error}</span>}</td>
       <td onClick={e => e.stopPropagation()}><input type="checkbox" checked={r.enabled} disabled={!r.task || !!busy} onChange={() => toggle(r)} /></td>
       <td>{r.state?.last_trigger ? when(r.state.last_trigger) : (r.last_run || '-')}{r.runs ? <span className="gah-sched-muted"> ×{r.runs}</span> : null}</td>
       <td><Badge run={r.run} running={r.running} error={r.state?.error} /></td>

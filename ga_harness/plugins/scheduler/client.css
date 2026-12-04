@@ -40,5 +40,8 @@
 .gah-sched-form input:not([type=checkbox]),.gah-sched-form select,.gah-sched-form textarea{border:1px solid var(--border,#ddd);border-radius:7px;padding:6px 8px;font:inherit;background:transparent;color:inherit}
 .gah-sched-form textarea{resize:vertical;min-height:140px;font-family:ui-monospace,Consolas,monospace;font-size:12px}
 .gah-sched-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:12px}
+.gah-sched-every{display:flex;gap:6px;margin-top:6px}
+.gah-sched-every input{width:5em;flex:none}
+.gah-sched-every select{flex:1}
 .gah-sched-form .gah-sched-check{flex-direction:row;align-items:center;gap:6px}
 @media (max-width:720px){.gah-sched{padding:12px}.gah-sched-tasks th:nth-child(6),.gah-sched-tasks td:nth-child(6){display:none}}

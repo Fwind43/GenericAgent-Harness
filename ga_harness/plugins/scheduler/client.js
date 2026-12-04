@@ -1,7 +1,25 @@
 (function(jsxRuntime, react, sdk) {
   "use strict";
   const POLL_MS = 1500;
-  const REPEATS = ["once", "daily", "weekday", "weekly", "monthly", "every_30m", "every_2h", "every_1d"];
+  const repeats = () => [
+    ["daily", sdk.T("每天", "Every day")],
+    ["weekday", sdk.T("工作日（周一至周五）", "Weekdays (Mon-Fri)")],
+    ["weekly", sdk.T("每周", "Every week")],
+    ["monthly", sdk.T("每月", "Every month")],
+    ["once", sdk.T("仅一次", "Once")]
+  ];
+  const units = () => [["m", sdk.T("分钟", "minutes")], ["h", sdk.T("小时", "hours")], ["d", sdk.T("天", "days")]];
+  const EVERY = /^every_(\d+)([mhd])$/;
+  const padTime = (v) => {
+    const m = /^(\d{1,2}):(\d{2})$/.exec(v.trim());
+    return m ? m[1].padStart(2, "0") + ":" + m[2] : v;
+  };
+  function repeatLabel(r) {
+    const fixed = repeats().find(([v]) => v === r);
+    if (fixed) return fixed[1];
+    const m = EVERY.exec(r || "");
+    return m ? sdk.T("每隔 ", "Every ") + m[1] + " " + units().find(([u]) => u === m[2])[1] : r || "-";
+  }
   const q = (v) => encodeURIComponent(v);
   const base = (p) => p ? p.split(/[\\/]/).pop() : "";
   function when(value) {
@@ -145,11 +163,40 @@
       ] })
     ] });
   }
+  function RepeatField({ value, onChange }) {
+    const every = EVERY.exec(value);
+    const known = repeats().some(([v]) => v === value);
+    const mode = known ? value : every ? "every" : "custom";
+    const pick = (m) => onChange(m === "every" ? every ? value : "every_2h" : m === "custom" ? value : m);
+    return /* @__PURE__ */ jsxRuntime.jsxs("label", { children: [
+      /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("重复", "Repeat") }),
+      /* @__PURE__ */ jsxRuntime.jsxs("select", { value: mode, onChange: (e) => pick(e.target.value), children: [
+        repeats().map(([v, l]) => /* @__PURE__ */ jsxRuntime.jsx("option", { value: v, children: l }, v)),
+        /* @__PURE__ */ jsxRuntime.jsx("option", { value: "every", children: sdk.T("每隔…", "Every…") }),
+        mode === "custom" && /* @__PURE__ */ jsxRuntime.jsx("option", { value: "custom", children: value || sdk.T("（空）", "(empty)") })
+      ] }),
+      every && /* @__PURE__ */ jsxRuntime.jsxs("span", { className: "gah-sched-every", children: [
+        /* @__PURE__ */ jsxRuntime.jsx(
+          "input",
+          {
+            type: "number",
+            min: 1,
+            step: 1,
+            required: true,
+            value: every[1],
+            "aria-label": sdk.T("间隔", "Interval"),
+            onChange: (e) => onChange("every_" + Math.max(1, Math.floor(Number(e.target.value) || 1)) + every[2])
+          }
+        ),
+        /* @__PURE__ */ jsxRuntime.jsx("select", { value: every[2], "aria-label": sdk.T("单位", "Unit"), onChange: (e) => onChange("every_" + every[1] + e.target.value), children: units().map(([u, l]) => /* @__PURE__ */ jsxRuntime.jsx("option", { value: u, children: l }, u)) })
+      ] })
+    ] });
+  }
   function toDraft(row) {
     const t = (row == null ? void 0 : row.task) || {};
     return {
       id: (row == null ? void 0 : row.id) || "",
-      schedule: t.schedule || "08:00",
+      schedule: padTime(t.schedule || "08:00"),
       repeat: t.repeat || "daily",
       enabled: row ? t.enabled === true : false,
       prompt: t.prompt || "",
@@ -194,14 +241,10 @@
       ] }),
       /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sched-grid", children: [
         /* @__PURE__ */ jsxRuntime.jsxs("label", { children: [
-          /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("时间 (HH:MM)", "Time (HH:MM)") }),
-          /* @__PURE__ */ jsxRuntime.jsx("input", { value: d.schedule, required: true, pattern: "\\d{1,2}:\\d{2}", onChange: (e) => set("schedule", e.target.value) })
+          /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("时间", "Time") }),
+          /* @__PURE__ */ jsxRuntime.jsx("input", { type: "time", value: d.schedule, required: true, onChange: (e) => set("schedule", e.target.value) })
         ] }),
-        /* @__PURE__ */ jsxRuntime.jsxs("label", { children: [
-          /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("重复", "Repeat") }),
-          /* @__PURE__ */ jsxRuntime.jsx("input", { value: d.repeat, list: "gah-sched-repeats", required: true, onChange: (e) => set("repeat", e.target.value) }),
-          /* @__PURE__ */ jsxRuntime.jsx("datalist", { id: "gah-sched-repeats", children: REPEATS.map((r) => /* @__PURE__ */ jsxRuntime.jsx("option", { value: r }, r)) })
-        ] }),
+        /* @__PURE__ */ jsxRuntime.jsx(RepeatField, { value: d.repeat, onChange: (v) => set("repeat", v) }),
         /* @__PURE__ */ jsxRuntime.jsxs("label", { children: [
           /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("最大延迟（小时，可空）", "Max delay (hours, optional)") }),
           /* @__PURE__ */ jsxRuntime.jsx("input", { type: "number", min: 0, step: "any", value: d.max_delay_hours, onChange: (e) => set("max_delay_hours", e.target.value) })
@@ -236,8 +279,8 @@
         sdk.T("启用", "Enabled")
       ] }),
       /* @__PURE__ */ jsxRuntime.jsx("p", { className: "gah-sched-muted", children: sdk.T(
-        "repeat 可用 once / daily / weekday / weekly / monthly / every_Nm / every_Nh / every_Nd。保存时旧文件会备份到 sche_tasks/.backup。",
-        "repeat accepts once / daily / weekday / weekly / monthly / every_Nm / every_Nh / every_Nd. Saving backs up the old file to sche_tasks/.backup."
+        "每天从设定时间开始、在最大延迟（默认 6 小时）内触发；「每隔」也从设定时间起算，间隔未满不重复触发。保存时旧文件会备份到 sche_tasks/.backup。",
+        'Runs from the set time within the max delay (6 hours by default); "Every N" also starts at the set time and waits out the interval. Saving backs up the old file to sche_tasks/.backup.'
       ) }),
       error && /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sched-error", children: error }),
       /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sched-actions", children: [
@@ -345,7 +388,7 @@
             /* @__PURE__ */ jsxRuntime.jsx("td", { children: r.task ? /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
               r.schedule || "00:00",
               " · ",
-              r.repeat
+              repeatLabel(r.repeat)
             ] }) : /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sched-warn", children: r.error }) }),
             /* @__PURE__ */ jsxRuntime.jsx("td", { onClick: (e) => e.stopPropagation(), children: /* @__PURE__ */ jsxRuntime.jsx("input", { type: "checkbox", checked: r.enabled, disabled: !r.task || !!busy, onChange: () => toggle(r) }) }),
             /* @__PURE__ */ jsxRuntime.jsxs("td", { children: [
