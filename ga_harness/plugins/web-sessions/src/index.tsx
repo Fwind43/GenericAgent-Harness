@@ -70,7 +70,7 @@ const pinFirst = (items: Session[]) => [...items].sort((a, b) => (b.pinned || 0)
 export function Sessions({ api }: { api: PluginAPI }) {
   const { state } = useHost(), { busy, run } = useOperation(api, !!state.parallel_runs);
   const drafts = useDraftSessions();
-  const [toggled, setToggled] = useState(loadToggles), [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [toggled, setToggled] = useState(loadToggles), [more, setMore] = useState<Record<string, number>>({});
   const [projectMore, setProjectMore] = useState(0), projectsRef = useRef<HTMLDivElement | null>(null);
   const [query, setQuery] = useState(''), [moving, setMoving] = useState('');
   const [layout, setLayout] = useState(loadLayout), [menu, setMenu] = useState<string>('');
@@ -283,13 +283,22 @@ export function Sessions({ api }: { api: PluginAPI }) {
         <option value="">{T('\u65e0\u9879\u76ee', 'No project')}</option>{projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select>}
     </div>;
   };
-  // Long groups show the latest few (plus the open chat); searching always shows every match.
+  // Long groups show the latest few (plus the open chat and pinned ones) and page in more on demand; searching always shows every match.
   const list = (key: string, items: Session[], home: string | undefined, limit: number, recent = false) => {
-    const rows = nest(pinFirst(items)).filter(r => r.up.every(kidsOpen)), all = !!q || !!expanded[key];
-    const shown = all ? rows : rows.filter((r, i) => i < limit || r.session.id === state.session_id || !!r.session.pinned);
+    const rows = nest(pinFirst(items)).filter(r => r.up.every(kidsOpen)), extra = more[key] ?? 0, step = Math.max(limit, 10);
+    const shown = q ? rows : rows.filter((r, i) => i < limit + extra || r.session.id === state.session_id || !!r.session.pinned);
+    const hidden = rows.length - shown.length;
+    const collapse = (event: { currentTarget: HTMLElement }) => {
+      const group = event.currentTarget.closest('.gah-group');
+      setMore(old => ({ ...old, [key]: 0 }));
+      requestAnimationFrame(() => group?.scrollIntoView({ block: 'nearest' }));
+    };
     return <div className="gah-sess-items" role="list">
       {rows.length ? shown.map(r => row(r.session, r.depth, home, recent, r.kids)) : <div className="gah-sess-empty">{q ? T('\u65e0\u5339\u914d\u4f1a\u8bdd', 'No matching chats') : T('\u6682\u65e0\u4f1a\u8bdd', 'No chats yet')}</div>}
-      {!q && rows.length > limit && <button type="button" className="gah-sess-more" onClick={() => setExpanded(old => ({ ...old, [key]: !all }))}>{all ? T('\u6536\u8d77', 'Show less') : `${T('\u663e\u793a\u5168\u90e8', 'Show all')} (${rows.length})`}</button>}
+      {!q && (hidden > 0 || extra > 0) && <div className={`gah-sess-more-bar${recent ? '' : ' inline'}`}>
+        {hidden > 0 && <button type="button" className="gah-sess-more" onClick={() => setMore(old => ({ ...old, [key]: extra + step }))}>{T(`\u663e\u793a\u66f4\u591a\u4f1a\u8bdd\uff08\u8fd8\u6709 ${hidden} \u4e2a\uff09`, `Show more chats (${hidden} more)`)}</button>}
+        {extra > 0 && <button type="button" className="gah-sess-more" onClick={collapse}>{T('\u6536\u8d77\u4f1a\u8bdd', 'Show fewer chats')}</button>}
+      </div>}
     </div>;
   };
   // Projects matching the search; the Projects count caps how many groups render (the open project always stays).

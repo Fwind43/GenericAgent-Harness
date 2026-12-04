@@ -69,7 +69,7 @@ var GAHPlugin_web_sessions = (function(exports, jsxRuntime, react, sdk) {
   function Sessions({ api }) {
     const { state } = sdk.useHost(), { busy, run } = sdk.useOperation(api, !!state.parallel_runs);
     const drafts = sdk.useDraftSessions();
-    const [toggled, setToggled] = react.useState(loadToggles), [expanded, setExpanded] = react.useState({});
+    const [toggled, setToggled] = react.useState(loadToggles), [more, setMore] = react.useState({});
     const [projectMore, setProjectMore] = react.useState(0), projectsRef = react.useRef(null);
     const [query, setQuery] = react.useState(""), [moving, setMoving] = react.useState("");
     const [layout, setLayout] = react.useState(loadLayout), [menu, setMenu] = react.useState("");
@@ -383,11 +383,20 @@ var GAHPlugin_web_sessions = (function(exports, jsxRuntime, react, sdk) {
       ] }, session.id);
     };
     const list = (key, items, home, limit, recent = false) => {
-      const rows = nest(pinFirst(items)).filter((r) => r.up.every(kidsOpen)), all = !!q || !!expanded[key];
-      const shown = all ? rows : rows.filter((r, i) => i < limit || r.session.id === state.session_id || !!r.session.pinned);
+      const rows = nest(pinFirst(items)).filter((r) => r.up.every(kidsOpen)), extra = more[key] ?? 0, step = Math.max(limit, 10);
+      const shown = q ? rows : rows.filter((r, i) => i < limit + extra || r.session.id === state.session_id || !!r.session.pinned);
+      const hidden = rows.length - shown.length;
+      const collapse = (event) => {
+        const group = event.currentTarget.closest(".gah-group");
+        setMore((old) => ({ ...old, [key]: 0 }));
+        requestAnimationFrame(() => group == null ? void 0 : group.scrollIntoView({ block: "nearest" }));
+      };
       return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sess-items", role: "list", children: [
         rows.length ? shown.map((r) => row(r.session, r.depth, home, recent, r.kids)) : /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sess-empty", children: q ? sdk.T("无匹配会话", "No matching chats") : sdk.T("暂无会话", "No chats yet") }),
-        !q && rows.length > limit && /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sess-more", onClick: () => setExpanded((old) => ({ ...old, [key]: !all })), children: all ? sdk.T("收起", "Show less") : `${sdk.T("显示全部", "Show all")} (${rows.length})` })
+        !q && (hidden > 0 || extra > 0) && /* @__PURE__ */ jsxRuntime.jsxs("div", { className: `gah-sess-more-bar${recent ? "" : " inline"}`, children: [
+          hidden > 0 && /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sess-more", onClick: () => setMore((old) => ({ ...old, [key]: extra + step })), children: sdk.T(`显示更多会话（还有 ${hidden} 个）`, `Show more chats (${hidden} more)`) }),
+          extra > 0 && /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sess-more", onClick: collapse, children: sdk.T("收起会话", "Show fewer chats") })
+        ] })
       ] });
     };
     const sorting = reordering && layout.projectSort === "custom" && !q;

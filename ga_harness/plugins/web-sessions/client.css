@@ -77,6 +77,7 @@
 .gah-sess-more:hover{color:var(--text);background:var(--hover)}
 /* Project paging controls stay reachable while a long expanded list scrolls. */
 .gah-sess-more-bar{position:sticky;bottom:0;z-index:1;display:flex;flex-wrap:wrap;gap:2px;padding:2px 0;background:var(--surface-muted)}
+.gah-sess-more-bar.inline{position:static;background:transparent}
 .gah-group.recent .gah-sess-items,.gah-sess-items.flat{padding-left:0}
 /* relative age on each chat row; hides while the row's action buttons are showing */
 .gah-sess-age{flex:none;margin-left:auto;padding:0 6px 0 4px;font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
