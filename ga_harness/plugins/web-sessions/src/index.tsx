@@ -208,10 +208,12 @@ export function Sessions({ api }: { api: PluginAPI }) {
   const conductorOn = new Set<string>(conductorState?.enabled ?? []);
   const known = new Set(projects.map(p => p.id)), byProject = new Map<string, Session[]>(), recentAll: Session[] = [];
   const projectName = new Map(projects.map(p => [p.id, p.name]));
+  // Search also matches projects by name or folder; a matching project lists all of its chats.
+  const projectHit = new Set(q ? projects.filter(p => p.name.toLowerCase().includes(q) || (p.workspace ?? '').toLowerCase().includes(q)).map(p => p.id) : []);
   for (const s of state.sessions ?? []) {
-    if (q && !label(s).toLowerCase().includes(q) && !(s.workspace ?? '').toLowerCase().includes(q)) continue;
-    recentAll.push(s);
-    if (s.project_id && known.has(s.project_id)) byProject.set(s.project_id, [...(byProject.get(s.project_id) ?? []), s]);
+    const hit = !q || label(s).toLowerCase().includes(q) || (s.workspace ?? '').toLowerCase().includes(q);
+    if (hit) recentAll.push(s);
+    if ((hit || projectHit.has(s.project_id ?? '')) && s.project_id && known.has(s.project_id)) byProject.set(s.project_id, [...(byProject.get(s.project_id) ?? []), s]);
   }
   // Sub-chats start collapsed under their parent; the open chat's ancestors stay expanded and search shows all.
   const byId = new Map((state.sessions ?? []).map(s => [s.id, s] as const)), lineage = new Set<string>();
@@ -304,7 +306,7 @@ export function Sessions({ api }: { api: PluginAPI }) {
   // Projects matching the search; the Projects count caps how many groups render (the open project always stays).
   const sorting = reordering && layout.projectSort === 'custom' && !q;
   const projectCap = layout.sections.projects.count, allProjects = !!q || sorting, projectStep = Math.max(projectCap, 10);
-  const matchedProjects = projects.filter(p => !q || (byProject.get(p.id) ?? []).length || p.name.toLowerCase().includes(q));
+  const matchedProjects = projects.filter(p => !q || projectHit.has(p.id) || (byProject.get(p.id) ?? []).length);
   const pinnedCount = matchedProjects.filter(p => p.pinned).length;
   const cappedProjects = allProjects ? matchedProjects : matchedProjects.filter((p, i) => p.pinned || i - pinnedCount < projectCap + projectMore || `p:${p.id}` === current);
   const hiddenProjects = matchedProjects.length - cappedProjects.length;
@@ -387,7 +389,7 @@ export function Sessions({ api }: { api: PluginAPI }) {
   const shownSections = layout.order.filter(key => layout.sections[key].show);
   return <PluginSlot api={api} name="sidebar"><div className="gah-sessions" hidden={!state.sessions}>
     <button type="button" className="side-item gah-sess-new" disabled={busy} title={T('\u65b0\u5efa\u672a\u7ed1\u5b9a\u9879\u76ee\u7684\u5bf9\u8bdd', 'New chat without a project')} data-gah-close="" onClick={() => void act('new')}><Icon name="pen" />{T('\u65b0\u4f1a\u8bdd', 'New chat')}</button><PageNav />
-    <input type="search" className="gah-sess-search" value={query} placeholder={T('\u641c\u7d22\u4f1a\u8bdd', 'Search chats')} aria-label={T('\u641c\u7d22\u4f1a\u8bdd', 'Search chats')} onChange={event => setQuery(event.target.value)} onKeyDown={event => { if (event.key === 'Escape') setQuery(''); }} />
+    <input type="search" className="gah-sess-search" value={query} placeholder={T('\u641c\u7d22\u4f1a\u8bdd\u6216\u9879\u76ee', 'Search chats or projects')} aria-label={T('\u641c\u7d22\u4f1a\u8bdd\u6216\u9879\u76ee', 'Search chats or projects')} onChange={event => setQuery(event.target.value)} onKeyDown={event => { if (event.key === 'Escape') setQuery(''); }} />
     <div className="gah-sess-list" aria-label={T('\u4f1a\u8bdd\u5217\u8868', 'Chats')}>
       {scope ? <>
         {shownSections.map(key => sections[key]())}

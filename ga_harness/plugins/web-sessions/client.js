@@ -241,10 +241,11 @@ var GAHPlugin_web_sessions = (function(exports, jsxRuntime, react, sdk) {
     const conductorOn = new Set((conductorState == null ? void 0 : conductorState.enabled) ?? []);
     const known = new Set(projects.map((p) => p.id)), byProject = /* @__PURE__ */ new Map(), recentAll = [];
     const projectName = new Map(projects.map((p) => [p.id, p.name]));
+    const projectHit = new Set(q ? projects.filter((p) => p.name.toLowerCase().includes(q) || (p.workspace ?? "").toLowerCase().includes(q)).map((p) => p.id) : []);
     for (const s of state.sessions ?? []) {
-      if (q && !label(s).toLowerCase().includes(q) && !(s.workspace ?? "").toLowerCase().includes(q)) continue;
-      recentAll.push(s);
-      if (s.project_id && known.has(s.project_id)) byProject.set(s.project_id, [...byProject.get(s.project_id) ?? [], s]);
+      const hit = !q || label(s).toLowerCase().includes(q) || (s.workspace ?? "").toLowerCase().includes(q);
+      if (hit) recentAll.push(s);
+      if ((hit || projectHit.has(s.project_id ?? "")) && s.project_id && known.has(s.project_id)) byProject.set(s.project_id, [...byProject.get(s.project_id) ?? [], s]);
     }
     const byId = new Map((state.sessions ?? []).map((s) => [s.id, s])), lineage = /* @__PURE__ */ new Set();
     for (let s = byId.get(state.session_id ?? ""); (s == null ? void 0 : s.parent_id) && !lineage.has(s.parent_id); s = byId.get(s.parent_id)) lineage.add(s.parent_id);
@@ -401,7 +402,7 @@ var GAHPlugin_web_sessions = (function(exports, jsxRuntime, react, sdk) {
     };
     const sorting = reordering && layout.projectSort === "custom" && !q;
     const projectCap = layout.sections.projects.count, allProjects = !!q || sorting, projectStep = Math.max(projectCap, 10);
-    const matchedProjects = projects.filter((p) => !q || (byProject.get(p.id) ?? []).length || p.name.toLowerCase().includes(q));
+    const matchedProjects = projects.filter((p) => !q || projectHit.has(p.id) || (byProject.get(p.id) ?? []).length);
     const pinnedCount = matchedProjects.filter((p) => p.pinned).length;
     const cappedProjects = allProjects ? matchedProjects : matchedProjects.filter((p, i) => p.pinned || i - pinnedCount < projectCap + projectMore || `p:${p.id}` === current);
     const hiddenProjects = matchedProjects.length - cappedProjects.length;
@@ -539,7 +540,7 @@ var GAHPlugin_web_sessions = (function(exports, jsxRuntime, react, sdk) {
         sdk.T("新会话", "New chat")
       ] }),
       /* @__PURE__ */ jsxRuntime.jsx(sdk.PageNav, {}),
-      /* @__PURE__ */ jsxRuntime.jsx("input", { type: "search", className: "gah-sess-search", value: query, placeholder: sdk.T("搜索会话", "Search chats"), "aria-label": sdk.T("搜索会话", "Search chats"), onChange: (event) => setQuery(event.target.value), onKeyDown: (event) => {
+      /* @__PURE__ */ jsxRuntime.jsx("input", { type: "search", className: "gah-sess-search", value: query, placeholder: sdk.T("搜索会话或项目", "Search chats or projects"), "aria-label": sdk.T("搜索会话或项目", "Search chats or projects"), onChange: (event) => setQuery(event.target.value), onKeyDown: (event) => {
         if (event.key === "Escape") setQuery("");
       } }),
       /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sess-list", "aria-label": sdk.T("会话列表", "Chats"), children: scope ? /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
