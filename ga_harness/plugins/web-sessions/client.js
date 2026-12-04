@@ -70,6 +70,7 @@ var GAHPlugin_web_sessions = (function(exports, jsxRuntime, react, sdk) {
     const { state } = sdk.useHost(), { busy, run } = sdk.useOperation(api, !!state.parallel_runs);
     const drafts = sdk.useDraftSessions();
     const [toggled, setToggled] = react.useState(loadToggles), [expanded, setExpanded] = react.useState({});
+    const [projectMore, setProjectMore] = react.useState(0), projectsRef = react.useRef(null);
     const [query, setQuery] = react.useState(""), [moving, setMoving] = react.useState("");
     const [layout, setLayout] = react.useState(loadLayout), [menu, setMenu] = react.useState("");
     const [reordering, setReordering] = react.useState(false);
@@ -390,10 +391,18 @@ var GAHPlugin_web_sessions = (function(exports, jsxRuntime, react, sdk) {
       ] });
     };
     const sorting = reordering && layout.projectSort === "custom" && !q;
-    const projectCap = layout.sections.projects.count, allProjects = !!q || sorting || !!expanded["projects:all"];
+    const projectCap = layout.sections.projects.count, allProjects = !!q || sorting, projectStep = Math.max(projectCap, 10);
     const matchedProjects = projects.filter((p) => !q || (byProject.get(p.id) ?? []).length || p.name.toLowerCase().includes(q));
     const pinnedCount = matchedProjects.filter((p) => p.pinned).length;
-    const cappedProjects = allProjects ? matchedProjects : matchedProjects.filter((p, i) => p.pinned || i - pinnedCount < projectCap || `p:${p.id}` === current);
+    const cappedProjects = allProjects ? matchedProjects : matchedProjects.filter((p, i) => p.pinned || i - pinnedCount < projectCap + projectMore || `p:${p.id}` === current);
+    const hiddenProjects = matchedProjects.length - cappedProjects.length;
+    const collapseProjects = () => {
+      setProjectMore(0);
+      requestAnimationFrame(() => {
+        var _a;
+        return (_a = projectsRef.current) == null ? void 0 : _a.scrollIntoView({ block: "nearest" });
+      });
+    };
     const projectGroups = cappedProjects.map((p) => {
       var _a, _b, _c;
       const key = `p:${p.id}`, items = byProject.get(p.id) ?? [];
@@ -495,11 +504,14 @@ var GAHPlugin_web_sessions = (function(exports, jsxRuntime, react, sdk) {
     const sections = {
       projects: () => {
         const open = !!q || layout.sections.projects.open;
-        return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sess-section", "data-section": "projects", children: [
+        return /* @__PURE__ */ jsxRuntime.jsxs("div", { ref: projectsRef, className: "gah-sess-section", "data-section": "projects", children: [
           sectionHead("projects", open, sorting ? /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sess-head-btn gah-sess-done", "aria-label": sdk.T("完成排序", "Done reordering"), title: sdk.T("完成排序", "Done reordering"), onClick: () => setReordering(false), children: sdk.T("完成", "Done") }) : /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sess-head-btn", disabled: busy, "aria-label": sdk.T("新建项目", "New project"), onClick: () => dialog("create"), children: /* @__PURE__ */ jsxRuntime.jsx(sdk.Icon, { name: "folder-plus" }) })),
           open && (projects.length ? /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
             projectGroups,
-            !q && !sorting && matchedProjects.length - pinnedCount > projectCap && /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sess-more", onClick: () => setExpanded((old) => ({ ...old, "projects:all": !allProjects })), children: allProjects ? sdk.T("收起项目", "Show fewer projects") : `${sdk.T("显示全部项目", "Show all projects")} (${matchedProjects.length})` })
+            !allProjects && (hiddenProjects > 0 || projectMore > 0) && /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sess-more-bar", children: [
+              hiddenProjects > 0 && /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sess-more", onClick: () => setProjectMore((n) => n + projectStep), children: sdk.T(`显示更多项目（还有 ${hiddenProjects} 个）`, `Show more projects (${hiddenProjects} more)`) }),
+              projectMore > 0 && /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sess-more", onClick: collapseProjects, children: sdk.T("收起项目", "Show fewer projects") })
+            ] })
           ] }) : /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sess-empty", children: sdk.T("还没有项目", "No projects yet") }))
         ] }, "projects");
       },

@@ -71,6 +71,7 @@ export function Sessions({ api }: { api: PluginAPI }) {
   const { state } = useHost(), { busy, run } = useOperation(api, !!state.parallel_runs);
   const drafts = useDraftSessions();
   const [toggled, setToggled] = useState(loadToggles), [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [projectMore, setProjectMore] = useState(0), projectsRef = useRef<HTMLDivElement | null>(null);
   const [query, setQuery] = useState(''), [moving, setMoving] = useState('');
   const [layout, setLayout] = useState(loadLayout), [menu, setMenu] = useState<string>('');
   // Project reorder mode: the move arrows only appear after it is switched on from the Projects menu.
@@ -293,10 +294,15 @@ export function Sessions({ api }: { api: PluginAPI }) {
   };
   // Projects matching the search; the Projects count caps how many groups render (the open project always stays).
   const sorting = reordering && layout.projectSort === 'custom' && !q;
-  const projectCap = layout.sections.projects.count, allProjects = !!q || sorting || !!expanded['projects:all'];
+  const projectCap = layout.sections.projects.count, allProjects = !!q || sorting, projectStep = Math.max(projectCap, 10);
   const matchedProjects = projects.filter(p => !q || (byProject.get(p.id) ?? []).length || p.name.toLowerCase().includes(q));
   const pinnedCount = matchedProjects.filter(p => p.pinned).length;
-  const cappedProjects = allProjects ? matchedProjects : matchedProjects.filter((p, i) => p.pinned || i - pinnedCount < projectCap || `p:${p.id}` === current);
+  const cappedProjects = allProjects ? matchedProjects : matchedProjects.filter((p, i) => p.pinned || i - pinnedCount < projectCap + projectMore || `p:${p.id}` === current);
+  const hiddenProjects = matchedProjects.length - cappedProjects.length;
+  const collapseProjects = () => {
+    setProjectMore(0);
+    requestAnimationFrame(() => projectsRef.current?.scrollIntoView({ block: 'nearest' }));
+  };
   const projectGroups = cappedProjects.map(p => {
     const key = `p:${p.id}`, items = byProject.get(p.id) ?? [];
     const peers = projects.filter(item => !!item.pinned === !!p.pinned);
@@ -351,10 +357,13 @@ export function Sessions({ api }: { api: PluginAPI }) {
   const sections: Record<SectionKey, () => ReactNode> = {
     projects: () => {
       const open = !!q || layout.sections.projects.open;
-      return <div key="projects" className="gah-sess-section" data-section="projects">
+      return <div key="projects" ref={projectsRef} className="gah-sess-section" data-section="projects">
         {sectionHead('projects', open, sorting ? <button type="button" className="gah-sess-head-btn gah-sess-done" aria-label={T('\u5b8c\u6210\u6392\u5e8f', 'Done reordering')} title={T('\u5b8c\u6210\u6392\u5e8f', 'Done reordering')} onClick={() => setReordering(false)}>{T('\u5b8c\u6210', 'Done')}</button> : <button type="button" className="gah-sess-head-btn" disabled={busy} aria-label={T('\u65b0\u5efa\u9879\u76ee', 'New project')} onClick={() => dialog('create')}><Icon name="folder-plus" /></button>)}
         {open && (projects.length ? <>{projectGroups}
-          {!q && !sorting && matchedProjects.length - pinnedCount > projectCap && <button type="button" className="gah-sess-more" onClick={() => setExpanded(old => ({ ...old, 'projects:all': !allProjects }))}>{allProjects ? T('\u6536\u8d77\u9879\u76ee', 'Show fewer projects') : `${T('\u663e\u793a\u5168\u90e8\u9879\u76ee', 'Show all projects')} (${matchedProjects.length})`}</button>}</>
+          {!allProjects && (hiddenProjects > 0 || projectMore > 0) && <div className="gah-sess-more-bar">
+            {hiddenProjects > 0 && <button type="button" className="gah-sess-more" onClick={() => setProjectMore(n => n + projectStep)}>{T(`\u663e\u793a\u66f4\u591a\u9879\u76ee\uff08\u8fd8\u6709 ${hiddenProjects} \u4e2a\uff09`, `Show more projects (${hiddenProjects} more)`)}</button>}
+            {projectMore > 0 && <button type="button" className="gah-sess-more" onClick={collapseProjects}>{T('\u6536\u8d77\u9879\u76ee', 'Show fewer projects')}</button>}
+          </div>}</>
           : <div className="gah-sess-empty">{T('\u8fd8\u6ca1\u6709\u9879\u76ee', 'No projects yet')}</div>)}
       </div>;
     },

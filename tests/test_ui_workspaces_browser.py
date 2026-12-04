@@ -249,3 +249,42 @@ def test_english_locale_has_no_chinese_ui_text(workspace_app, browser, tmp_path)
         assert errors == []
     finally:
         page.close()
+
+
+def test_project_list_pages_and_collapse_stays_reachable(workspace_app, browser, tmp_path):
+    _, _, _, base = workspace_app
+    total = 30
+    for i in range(total):
+        status, _ = _req(base + "api/p/web-workspaces", {
+            "action": "create", "name": f"proj-{i:02d}", "workspace": str(tmp_path),
+        })
+        assert status == 200
+    page = browser.new_page(locale="en-US", viewport={"width": 1280, "height": 600})
+    try:
+        page.goto(base)
+        section = page.locator('.gah-sess-section[data-section="projects"]')
+        groups = section.locator(".gah-group.project")
+        more = section.get_by_role("button", name=re.compile(r"^Show more projects"))
+        fewer = section.get_by_role("button", name="Show fewer projects")
+        pw.expect(more).to_be_visible()
+        pw.expect(fewer).to_have_count(0)
+        first = groups.count()
+        assert 0 < first < total
+        pw.expect(more).to_have_text(f"Show more projects ({total - first} more)")
+        more.click()
+        second = min(total, first + max(first, 10))
+        pw.expect(groups).to_have_count(second)
+        # One click no longer expands everything, and collapse is offered right away.
+        assert second < total
+        pw.expect(fewer).to_be_visible()
+        assert section.locator(".gah-sess-more-bar").evaluate("e => getComputedStyle(e).position") == "sticky"
+        while more.count():
+            more.click()
+        pw.expect(groups).to_have_count(total)
+        pw.expect(fewer).to_be_in_viewport()
+        fewer.click()
+        pw.expect(groups).to_have_count(first)
+        pw.expect(fewer).to_have_count(0)
+        pw.expect(more).to_be_visible()
+    finally:
+        page.close()
