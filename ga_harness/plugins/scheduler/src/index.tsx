@@ -7,7 +7,8 @@ import { type PluginAPI, type HostState, type Message, PagePanel, ProcessLog, pa
 type Stamp = number | string | null | undefined;
 type Run = { id?: string; status?: string; error?: string | null; created?: Stamp; updated?: Stamp; finished?: Stamp } | null;
 type TaskBody = { schedule?: string; repeat?: string; enabled?: boolean; prompt?: string; max_delay_hours?: number;
-  session?: string; autopilot?: boolean; title?: string; [key: string]: unknown };
+  session?: string; autopilot?: boolean; title?: string; model?: string; model_key?: string; effort?: string;
+  [key: string]: unknown };
 type Row = { id: string; enabled: boolean; schedule?: string; repeat?: string; error?: string | null; last_run?: string | null;
   due?: boolean; reason?: string; state?: { last_trigger?: number; session_id?: string; run_id?: string; error?: string | null;
   report?: string; manual?: boolean } | null; run?: Run; runs?: number; running: boolean; task?: TaskBody };
@@ -16,6 +17,10 @@ type Entry = { at: number; manual?: boolean; report?: string; session_id?: strin
   run?: Run; report_exists?: boolean };
 type Output = { session_id: string; running: boolean; run_id?: string; message: Message | null };
 type Report = { path: string; text: string; truncated: boolean };
+type ModelItem = { key?: string | null; name: string; model?: string; provider?: string };
+type ModelList = { items: ModelItem[]; current?: string | null; efforts: string[] };
+// A model is identified by its mykey.py key when it has one, else by its name.
+const modelId = (m: { key?: string | null; name?: string }) => m.key || m.name || '';
 
 const POLL_MS = 1500;
 const repeats = (): [string, string][] => [['daily', T('每天', 'Every day')], ['weekday', T('工作日（周一至周五）', 'Weekdays (Mon-Fri)')],
@@ -166,29 +171,44 @@ function RepeatField({ value, onChange }: { value: string; onChange: (v: string)
 }
 
 type Draft = { id: string; schedule: string; repeat: string; enabled: boolean; prompt: string; max_delay_hours: string;
-  session: string; autopilot: string; title: string };
+  session: string; autopilot: string; title: string; model: string; effort: string };
 
 function toDraft(row?: Row): Draft {
   const t = row?.task || {};
   return { id: row?.id || '', schedule: padTime(t.schedule || '08:00'), repeat: t.repeat || 'daily', enabled: row ? t.enabled === true : false,
     prompt: t.prompt || '', max_delay_hours: t.max_delay_hours == null ? '' : String(t.max_delay_hours),
-    session: t.session || '', autopilot: t.autopilot === true ? 'on' : t.autopilot === false ? 'off' : '', title: t.title || '' };
+    session: t.session || '', autopilot: t.autopilot === true ? 'on' : t.autopilot === false ? 'off' : '', title: t.title || '',
+    model: t.model_key || t.model || '', effort: t.effort || '' };
 }
 
 function Editor({ api, row, onDone, onCancel }: { api: PluginAPI; row?: Row; onDone: (id: string) => void; onCancel: () => void }) {
   const [d, setD] = useState<Draft>(() => toDraft(row));
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [models, setModels] = useState<ModelList | null>(null);
+  useEffect(() => { api.get<ModelList>('models').then(setModels, () => setModels({ items: [], efforts: [] })); }, [api]);
   const set = <K extends keyof Draft>(k: K, v: Draft[K]) => setD(prev => ({ ...prev, [k]: v }));
   const submit = async (ev: { preventDefault(): void }) => {
     ev.preventDefault();
     // Keep keys the form does not know about (GA task files may carry extras).
     const task: TaskBody = { ...(row?.task || {}), schedule: d.schedule.trim(), repeat: d.repeat.trim(), enabled: d.enabled, prompt: d.prompt };
     delete task.max_delay_hours; delete task.session; delete task.autopilot; delete task.title;
+    delete task.model; delete task.model_key; delete task.effort;
     if (d.max_delay_hours.trim()) task.max_delay_hours = Number(d.max_delay_hours);
     if (d.session) task.session = d.session;
     if (d.autopilot) task.autopilot = d.autopilot === 'on';
     if (d.title.trim()) task.title = d.title.trim();
+    if (d.model) {
+      const item = models?.items.find(m => modelId(m) === d.model);
+      if (item) { task.model = item.name; if (item.key) task.model_key = item.key; }
+      else {   // not in the current catalog: keep what the task file had
+        const t = row?.task || {};
+        if (t.model) task.model = t.model;
+        if (t.model_key) task.model_key = t.model_key;
+        if (!t.model && !t.model_key) task.model = d.model;
+      }
+    }
+    if (d.effort) task.effort = d.effort;
     setBusy(true); setError('');
     try { const r = await api.post<{ id?: string }>('save', { id: d.id.trim(), original: row?.id, task }); onDone(r.id || d.id.trim()); }
     catch (e) { setError(errorText(e)); }
@@ -215,6 +235,19 @@ function Editor({ api, row, onDone, onCancel }: { api: PluginAPI; row?: Row; onD
           <option value="">{T('默认（插件设置）', 'Default (plugin setting)')}</option>
           <option value="on">{T('开启', 'On')}</option>
           <option value="off">{T('关闭', 'Off')}</option>
+        </select></label>
+      <label><span>{T('模型', 'Model')}</span>
+        <select value={d.model} onChange={e => set('model', e.target.value)}>
+          <option value="">{T('默认（当前模型）', 'Default (current model)')}</option>
+          {models?.items.map(m => <option key={modelId(m)} value={modelId(m)}>{m.name}{m.provider ? ' · ' + m.provider : ''}</option>)}
+          {d.model && models && !models.items.some(m => modelId(m) === d.model)
+            && <option value={d.model}>{(row?.task?.model || d.model) + T('（不可用）', ' (unavailable)')}</option>}
+        </select></label>
+      <label><span>{T('推理强度', 'Reasoning effort')}</span>
+        <select value={d.effort} onChange={e => set('effort', e.target.value)}>
+          <option value="">{T('默认（模型设置）', 'Default (model setting)')}</option>
+          {(models?.efforts.length ? models.efforts : ['low', 'medium', 'high', 'xhigh', 'max']).map(v => <option key={v} value={v}>{v}</option>)}
+          {d.effort && models?.efforts.length && !models.efforts.includes(d.effort) ? <option value={d.effort}>{d.effort}</option> : null}
         </select></label>
     </div>
     <label><span>{T('会话标题（可空）', 'Chat title (optional)')}</span>

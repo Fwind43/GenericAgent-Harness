@@ -9,7 +9,10 @@ Task files keep GA's own format (see GA ``memory/scheduled_task_sop.md``)::
 Optional harness-only keys: ``session`` ("new" = fresh chat per run, "reuse" = keep
 one chat per task; default from the plugin setting), ``autopilot`` (true/false: switch
 the chat to Autopilot before the run starts, so the agent keeps going until it calls
-``autopilot_finish``; default from the plugin setting, on) and ``title``.
+``autopilot_finish``; default from the plugin setting, on), ``model`` / ``model_key``
+(the chat's model, by name and mykey.py key; empty keeps the default model) and
+``effort`` (low | medium | high | xhigh | max; empty keeps the model's own setting), and
+``title``.
 
 The prompt sent to the agent matches GA's ``reflect/scheduler.py`` (including the
 ``sche_tasks/done/<ts>_<id>.md`` report path), so GA's SOP keeps working. Unlike GA,
@@ -20,7 +23,7 @@ report waits for the next cooldown instead of being re-sent every poll.
 Routes (under ``/api/p/scheduler/``): ``GET`` lists tasks with their live run state,
 ``GET history?id=`` the recorded triggers, ``GET output?id=[&session_id=]`` the newest
 assistant message of a task's chat (live while it runs), ``GET report?path=`` a report
-file from ``done/``; ``POST run`` / ``save`` / ``delete`` with ``{"id": ...}`` start a task
+file from ``done/``, ``GET models`` the selectable models and efforts; ``POST run`` / ``save`` / ``delete`` with ``{"id": ...}`` start a task
 now, create or edit a task file, or move it to ``sche_tasks/.trash``. The management page
 is ``client.js`` (source in ``src/``).
 """
@@ -35,8 +38,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from ga_harness import paths
+from ga_harness.sessions import EFFORTS
 
 log = logging.getLogger("ga_harness.scheduler")
+OPTIONAL = ("session", "autopilot", "model", "model_key", "effort")   # empty -> dropped on save
 SOURCE = "scheduler"
 DEFAULT_MAX_DELAY = 6
 STAMP = "%Y-%m-%d_%H%M"
@@ -198,6 +203,21 @@ def apply(ctx, config):
             log.warning("scheduler: %s: could not set autopilot: %s", tid, error)
             return False
 
+    def _set_model(tid, task, sid):
+        """Store the task's model / effort on the chat before the run starts (the run
+        loads them from the chat state, like a /model or /effort choice)."""
+        values = {}
+        if task.get("model") or task.get("model_key"):
+            values.update(model=task.get("model") or None, model_key=task.get("model_key") or None)
+        if task.get("effort"):
+            values["effort"] = task["effort"]
+        if not values:
+            return
+        try:
+            sessions.remember_for(sid, **values)
+        except Exception as error:
+            log.warning("scheduler: %s: could not set model/effort: %s", tid, error)
+
     def _tasks():
         found = {}
         if not tasks_dir.is_dir():
@@ -251,6 +271,7 @@ def apply(ctx, config):
                 done_dir.mkdir(parents=True, exist_ok=True)
                 sid = _session(tid, task)
                 info["session_id"] = sid
+                _set_model(tid, task, sid)
                 entry["autopilot"] = _set_autopilot(tid, task, sid)
                 code, reply = host.frontend.submit(prompt_for(tid, task, report), session_id=sid, source=SOURCE)
                 if code >= 400:
@@ -353,10 +374,15 @@ def apply(ctx, config):
             raise ValueError("session must be new or reuse")
         if task.get("autopilot") not in (None, "") and not isinstance(task["autopilot"], bool):
             raise ValueError("autopilot must be true or false")
+        for name in ("model", "model_key"):
+            if task.get(name) not in (None, "") and not isinstance(task[name], str):
+                raise ValueError(f"{name} must be a string")
+        if task.get("effort") not in (None, "") and task["effort"] not in EFFORTS:
+            raise ValueError("effort must be one of " + ", ".join(EFFORTS))
         delay = task.get("max_delay_hours")
         if delay is not None and (isinstance(delay, bool) or not isinstance(delay, (int, float)) or delay < 0):
             raise ValueError("max_delay_hours must be a non-negative number")
-        return {k: v for k, v in task.items() if not (k in ("session", "autopilot") and v in (None, ""))}
+        return {k: v for k, v in task.items() if not (k in OPTIONAL and v in (None, ""))}
 
     def listing(request):
         now, done_files, rows = datetime.now(), _done_files(), []
@@ -493,9 +519,22 @@ def apply(ctx, config):
         log.info("scheduler: deleted task %s -> %s", path.stem, moved)
         return 200, {"ok": True, "trash": str(moved)}
 
+    def models(request):
+        """The models a task can pick (the same catalog as the chat's model picker)."""
+        service = ctx.get("models")
+        catalog = {"items": [], "current": None}
+        if service is not None and hasattr(service, "catalog"):
+            try:
+                catalog = service.catalog()
+            except Exception as error:
+                log.warning("scheduler: model catalog failed: %s", error)
+        items = [{k: m.get(k) for k in ("key", "name", "model", "provider")}
+                 for m in catalog.get("items") or []]
+        return 200, {"items": items, "current": catalog.get("current"), "efforts": list(EFFORTS)}
+
     ctx.scope.add(ctx.provide("scheduler.tick", tick))
     routes = {("GET", ""): listing, ("POST", "run"): run_now, ("GET", "history"): history,
-              ("GET", "output"): output, ("GET", "report"): report, ("POST", "save"): save,
+              ("GET", "output"): output, ("GET", "report"): report, ("POST", "save"): save, ("GET", "models"): models,
               ("POST", "delete"): delete}
     ctx.scope.add(host.register("scheduler", script=HERE / "client.js", style=HERE / "client.css",
                                 order=47, routes=routes))

@@ -1,5 +1,6 @@
 (function(jsxRuntime, react, sdk) {
   "use strict";
+  const modelId = (m) => m.key || m.name || "";
   const POLL_MS = 1500;
   const repeats = () => [
     ["daily", sdk.T("每天", "Every day")],
@@ -203,13 +204,20 @@
       max_delay_hours: t.max_delay_hours == null ? "" : String(t.max_delay_hours),
       session: t.session || "",
       autopilot: t.autopilot === true ? "on" : t.autopilot === false ? "off" : "",
-      title: t.title || ""
+      title: t.title || "",
+      model: t.model_key || t.model || "",
+      effort: t.effort || ""
     };
   }
   function Editor({ api, row, onDone, onCancel }) {
+    var _a;
     const [d, setD] = react.useState(() => toDraft(row));
     const [error, setError] = react.useState("");
     const [busy, setBusy] = react.useState(false);
+    const [models, setModels] = react.useState(null);
+    react.useEffect(() => {
+      api.get("models").then(setModels, () => setModels({ items: [], efforts: [] }));
+    }, [api]);
     const set = (k, v) => setD((prev) => ({ ...prev, [k]: v }));
     const submit = async (ev) => {
       ev.preventDefault();
@@ -218,10 +226,26 @@
       delete task.session;
       delete task.autopilot;
       delete task.title;
+      delete task.model;
+      delete task.model_key;
+      delete task.effort;
       if (d.max_delay_hours.trim()) task.max_delay_hours = Number(d.max_delay_hours);
       if (d.session) task.session = d.session;
       if (d.autopilot) task.autopilot = d.autopilot === "on";
       if (d.title.trim()) task.title = d.title.trim();
+      if (d.model) {
+        const item = models == null ? void 0 : models.items.find((m) => modelId(m) === d.model);
+        if (item) {
+          task.model = item.name;
+          if (item.key) task.model_key = item.key;
+        } else {
+          const t = (row == null ? void 0 : row.task) || {};
+          if (t.model) task.model = t.model;
+          if (t.model_key) task.model_key = t.model_key;
+          if (!t.model && !t.model_key) task.model = d.model;
+        }
+      }
+      if (d.effort) task.effort = d.effort;
       setBusy(true);
       setError("");
       try {
@@ -263,6 +287,25 @@
             /* @__PURE__ */ jsxRuntime.jsx("option", { value: "", children: sdk.T("默认（插件设置）", "Default (plugin setting)") }),
             /* @__PURE__ */ jsxRuntime.jsx("option", { value: "on", children: sdk.T("开启", "On") }),
             /* @__PURE__ */ jsxRuntime.jsx("option", { value: "off", children: sdk.T("关闭", "Off") })
+          ] })
+        ] }),
+        /* @__PURE__ */ jsxRuntime.jsxs("label", { children: [
+          /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("模型", "Model") }),
+          /* @__PURE__ */ jsxRuntime.jsxs("select", { value: d.model, onChange: (e) => set("model", e.target.value), children: [
+            /* @__PURE__ */ jsxRuntime.jsx("option", { value: "", children: sdk.T("默认（当前模型）", "Default (current model)") }),
+            models == null ? void 0 : models.items.map((m) => /* @__PURE__ */ jsxRuntime.jsxs("option", { value: modelId(m), children: [
+              m.name,
+              m.provider ? " · " + m.provider : ""
+            ] }, modelId(m))),
+            d.model && models && !models.items.some((m) => modelId(m) === d.model) && /* @__PURE__ */ jsxRuntime.jsx("option", { value: d.model, children: (((_a = row == null ? void 0 : row.task) == null ? void 0 : _a.model) || d.model) + sdk.T("（不可用）", " (unavailable)") })
+          ] })
+        ] }),
+        /* @__PURE__ */ jsxRuntime.jsxs("label", { children: [
+          /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("推理强度", "Reasoning effort") }),
+          /* @__PURE__ */ jsxRuntime.jsxs("select", { value: d.effort, onChange: (e) => set("effort", e.target.value), children: [
+            /* @__PURE__ */ jsxRuntime.jsx("option", { value: "", children: sdk.T("默认（模型设置）", "Default (model setting)") }),
+            ((models == null ? void 0 : models.efforts.length) ? models.efforts : ["low", "medium", "high", "xhigh", "max"]).map((v) => /* @__PURE__ */ jsxRuntime.jsx("option", { value: v, children: v }, v)),
+            d.effort && (models == null ? void 0 : models.efforts.length) && !models.efforts.includes(d.effort) ? /* @__PURE__ */ jsxRuntime.jsx("option", { value: d.effort, children: d.effort }) : null
           ] })
         ] })
       ] }),
