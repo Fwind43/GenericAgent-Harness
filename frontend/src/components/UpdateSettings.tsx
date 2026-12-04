@@ -58,6 +58,9 @@ const LOG_ZH: [RegExp, (...m: string[]) => string][] = [
   [/^Downloading (.+)$/, (_, u) => `正在下载 ${u}`],
   [/^Download cancelled$/, () => '已取消下载'],
   [/^Cancelling the download$/, () => '正在取消下载'],
+  [/^Cancelled; you can switch the source and try again$/, () => '已取消，可切换下载源后重试（代码包下载会从断点继续）'],
+  [/^Resuming code (\S+) at (\S+) of (\S+) MB$/, (_, v, a, b) => `从断点继续下载代码 ${v}（${a} / ${b} MB）`],
+  [/^This source cannot resume; downloading from the start$/, () => '当前下载源不支持断点续传，将从头下载'],
   [/^Code (\S+) verified and installed; restart to apply$/, (_, v) => `代码 ${v} 已校验并安装，重启后生效`],
   [/^Version (\S+) installed; restart to use it$/, (_, v) => `版本 ${v} 已安装，重启后生效`],
   [/^Opening the release page to download the desktop installer$/, () => '正在打开发布页下载桌面安装包'],
@@ -191,7 +194,7 @@ export function UpdateSettings() {
             <div className="gah-update-actions">
               {s.phase === 'available' && <button type="button" className="gah-update-btn primary" disabled={working} onClick={() => run(api.install())}>
                 {s.kind === 'manual' ? T('下载桌面安装包', 'Download desktop installer') : s.kind === 'shell' ? T('更新桌面壳', 'Update desktop shell') : T('更新代码', 'Update code')}</button>}
-              {s.cancellable && api.cancel && <button type="button" className="gah-update-btn" onClick={() => run(api.cancel!())}>{T('取消下载', 'Cancel download')}</button>}
+              {s.cancellable && api.cancel && <button type="button" className="gah-update-btn" onClick={() => run(api.cancel!())}>{s.phase === 'checking' ? T('取消检查', 'Cancel check') : T('取消下载', 'Cancel download')}</button>}
               {s.phase === 'ready' && <button type="button" className="gah-update-btn primary" onClick={() => run(api.restart())}>{T('立即重启', 'Restart now')}</button>}
               {s.phase === 'error' && <button type="button" className="gah-update-btn" disabled={working} onClick={() => run(api.check())}>{T('重试', 'Retry')}</button>}
               <button type="button" className="gah-update-link" onClick={openReleases}>{T('查看发布说明', 'Release notes')}</button>

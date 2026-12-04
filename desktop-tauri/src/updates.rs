@@ -3,12 +3,14 @@ use semver::Version;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::RefCell,
     fs,
-    io::{self, Read},
+    future::Future,
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Mutex,
+        atomic::{AtomicU8, Ordering},
+        mpsc, Arc, Mutex,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -33,12 +35,81 @@ pub struct Updates {
     view: Mutex<Value>,
     offer: Mutex<Option<Value>>,
     native: Mutex<Option<tauri_plugin_updater::Update>>,
-    cancel: AtomicBool,
+    op: Mutex<Option<Arc<Op>>>,
+    /// Serialises writes to the resumable `.part` download between an abandoned worker and the
+    /// next attempt.
+    part: Mutex<()>,
     running: Mutex<Option<Version>>,
     log: Mutex<Vec<Value>>,
 }
 
 const LOG_MAX: usize = 200;
+
+const RUNNING: u8 = 0;
+const CANCELLED: u8 = 1;
+const COMMITTED: u8 = 2;
+
+/// One check or download run. Cancelling abandons its worker thread right away (it may still be
+/// blocked on a slow mirror); anything a cancelled worker would publish afterwards is dropped.
+/// Once the run commits (verification/installation started) it can no longer be cancelled.
+#[derive(Default)]
+struct Op(AtomicU8);
+
+impl Op {
+    fn cancel(&self) -> bool {
+        self.0
+            .compare_exchange(RUNNING, CANCELLED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+    fn commit(&self) -> bool {
+        match self
+            .0
+            .compare_exchange(RUNNING, COMMITTED, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => true,
+            Err(state) => state == COMMITTED,
+        }
+    }
+    fn cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire) == CANCELLED
+    }
+}
+
+thread_local! {
+    static OP: RefCell<Option<Arc<Op>>> = const { RefCell::new(None) };
+}
+fn current() -> Option<Arc<Op>> {
+    OP.with(|o| o.borrow().clone())
+}
+/// True on a worker thread whose run was cancelled.
+fn stale() -> bool {
+    current().is_some_and(|op| op.cancelled())
+}
+/// Make the current run non-cancellable; false if it was cancelled first.
+fn commit() -> bool {
+    current().is_none_or(|op| op.commit())
+}
+
+/// Run a future on the async runtime, aborting it when the current run is cancelled.
+fn wait_async<T: Send + 'static>(fut: impl Future<Output = T> + Send + 'static) -> Option<T> {
+    let op = current();
+    let (tx, rx) = mpsc::channel();
+    let task = tauri::async_runtime::spawn(async move {
+        let _ = tx.send(fut.await);
+    });
+    loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(v) => return Some(v),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if op.as_ref().is_some_and(|op| op.cancelled()) {
+                    task.abort();
+                    return None;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
 
 fn version(s: &str) -> Option<Version> {
     Version::parse(s.trim().trim_start_matches('v')).ok()
@@ -104,6 +175,9 @@ fn snapshot(app: &AppHandle) -> Value {
 
 /// Append one line to the activity log shown under Settings > Updates and push the new state.
 fn note(app: &AppHandle, level: &str, msg: impl Into<String>) {
+    if stale() {
+        return;
+    }
     {
         let u = app.state::<Updates>();
         let mut log = u.log.lock().unwrap();
@@ -115,6 +189,9 @@ fn note(app: &AppHandle, level: &str, msg: impl Into<String>) {
 }
 
 fn set(app: &AppHandle, patch: Value) {
+    if stale() {
+        return;
+    }
     let u = app.state::<Updates>();
     {
         let mut v = u.view.lock().unwrap();
@@ -163,6 +240,40 @@ fn client() -> Result<reqwest::blocking::Client, String> {
         .build()
         .map_err(|e| e.to_string())
 }
+/// Fetch `file` starting at byte `offset`. Returns whether the response resumes at `offset`;
+/// mirrors that ignore or reject the range get a full download instead.
+fn fetch_from(
+    client: &reqwest::blocking::Client,
+    mirror: &str,
+    file: &str,
+    offset: u64,
+) -> Result<(reqwest::blocking::Response, bool), String> {
+    use reqwest::{header, StatusCode};
+    if offset > 0 {
+        let res = client
+            .get(asset(mirror, file)?)
+            .header(header::RANGE, format!("bytes={offset}-"))
+            .send()
+            .map_err(|e| e.without_url().to_string())?;
+        if res.status() == StatusCode::OK {
+            return Ok((res, false));
+        }
+        let resumed = res.status() == StatusCode::PARTIAL_CONTENT
+            && res
+                .headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with(&format!("bytes {offset}-")));
+        if resumed {
+            return Ok((res, true));
+        }
+        if stale() {
+            return Err("cancelled".into());
+        }
+    }
+    fetch(client, mirror, file).map(|r| (r, false))
+}
+
 fn fetch(
     client: &reqwest::blocking::Client,
     mirror: &str,
@@ -227,10 +338,8 @@ fn check(app: &AppHandle) -> Result<(), String> {
     }
     set(
         app,
-        json!({"phase":"checking","kind":null,"error":null,"version":null,"shellUpdate":null,"received":0,"total":0}),
+        json!({"phase":"checking","kind":null,"error":null,"version":null,"shellUpdate":null,"received":0,"total":0,"cancellable":true}),
     );
-    *u.offer.lock().unwrap() = None;
-    *u.native.lock().unwrap() = None;
     let mirror = p.settings.lock().unwrap().mirror.clone();
     note(
         app,
@@ -275,16 +384,20 @@ fn check(app: &AppHandle) -> Result<(), String> {
             .endpoints(vec![endpoint])
             .and_then(|b| b.timeout(Duration::from_secs(30)).build())
             .map_err(|e| e.to_string())?;
-        match tauri::async_runtime::block_on(updater.check()) {
-            Ok(update) => update,
-            Err(e) => {
+        match wait_async(async move { updater.check().await }) {
+            Some(Ok(update)) => update,
+            Some(Err(e)) => {
                 note(app, "warn", format!("Native update feed: {e}"));
                 None
             }
+            None => return Ok(()),
         }
     } else {
         None
     };
+    if stale() {
+        return Ok(());
+    }
     let hint = native
         .as_ref()
         .map(|n| json!({"version":n.version,"kind":"shell","required":required}))
@@ -302,9 +415,7 @@ fn check(app: &AppHandle) -> Result<(), String> {
     let pending = staged(&p).filter(|(v, _)| v > &current);
     let available =
         !required && v > current && pending.as_ref().is_none_or(|(installed, _)| &v > installed);
-    if available {
-        *u.offer.lock().unwrap() = Some(info);
-    }
+    *u.offer.lock().unwrap() = available.then_some(info);
     let summary = if let Some((ready, _)) = &pending {
         format!("Code {ready} is already installed; restart to apply")
     } else if available {
@@ -393,7 +504,6 @@ fn extract(file: fs::File, dir: &Path) -> Result<(), String> {
 }
 
 fn install(app: &AppHandle) -> Result<(), String> {
-    use std::io::{Seek, Write};
     let p = app.state::<Paths>();
     let u = app.state::<Updates>();
     let info = u
@@ -415,77 +525,163 @@ fn install(app: &AppHandle) -> Result<(), String> {
         .as_str()
         .filter(|s| s.len() == 64)
         .ok_or("Missing SHA-256")?;
+    let sha = sha.to_ascii_lowercase();
     let mirror = p.settings.lock().unwrap().mirror.clone();
+    let root = root(&p);
+    let downloads = root.join("download");
+    fs::create_dir_all(&downloads).map_err(|e| e.to_string())?;
+    let part = downloads.join(format!("{sha}.part"));
+    // Only one partial download is kept: drop leftovers from other releases.
+    if let Ok(entries) = fs::read_dir(&downloads) {
+        for e in entries.flatten() {
+            if e.path() != part {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+    let mut file = {
+        let _lock = u.part.lock().unwrap();
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&part)
+            .map_err(|e| e.to_string())?
+    };
+    let mut offset = file.metadata().map_err(|e| e.to_string())?.len();
+    if offset > size {
+        file.set_len(0).map_err(|e| e.to_string())?;
+        offset = 0;
+    }
     set(
         app,
-        json!({"phase":"downloading","kind":"app","version":v.to_string(),"received":0,"total":size,"cancellable":true}),
+        json!({"phase":"downloading","kind":"app","version":v.to_string(),"received":offset,"total":size,"cancellable":true}),
     );
-    note(
-        app,
-        "info",
-        format!("Downloading code {v} ({:.1} MB)", size as f64 / 1048576.0),
-    );
+    if offset > 0 {
+        note(
+            app,
+            "info",
+            format!(
+                "Resuming code {v} at {:.1} of {:.1} MB",
+                offset as f64 / 1048576.0,
+                size as f64 / 1048576.0
+            ),
+        );
+    } else {
+        note(
+            app,
+            "info",
+            format!("Downloading code {v} ({:.1} MB)", size as f64 / 1048576.0),
+        );
+    }
     let client = client()?;
     // The mirror is a transport only: trust metadata from GitHub, not the mirror.
     let official: Value =
         serde_json::from_reader(fetch(&client, "", "update.json")?.take(64 * 1024))
             .map_err(|e| e.to_string())?;
+    if stale() {
+        return Ok(());
+    }
     if official != info {
         return Err("Mirror metadata differs from the official release".into());
     }
-    let mut res = fetch(
-        &client,
-        &mirror,
-        entry["file"].as_str().ok_or("Missing update file")?,
-    )?;
-    let mut file = tempfile::tempfile().map_err(|e| e.to_string())?;
-    let mut hash = Sha256::new();
-    let mut received = 0_u64;
-    let mut last = 0;
-    let mut buf = [0; 64 * 1024];
-    loop {
-        if u.cancel.load(Ordering::Acquire) {
-            note(app, "warn", "Download cancelled");
+    let mut received = offset;
+    if offset < size {
+        let (mut res, resumed) = fetch_from(
+            &client,
+            &mirror,
+            entry["file"].as_str().ok_or("Missing update file")?,
+            offset,
+        )?;
+        if stale() {
             return Ok(());
         }
-        let n = res.read(&mut buf).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
+        if !resumed {
+            received = 0;
+            if offset > 0 {
+                note(app, "info", "This source cannot resume; downloading from the start");
+            }
         }
-        received += n as u64;
-        if received > size {
-            return Err("Download exceeds declared size".into());
+        {
+            let _lock = u.part.lock().unwrap();
+            if stale() {
+                return Ok(());
+            }
+            file.set_len(received).map_err(|e| e.to_string())?;
+            file.seek(SeekFrom::Start(received))
+                .map_err(|e| e.to_string())?;
         }
-        file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
-        hash.update(&buf[..n]);
-        if received - last >= 512 * 1024 {
-            last = received;
-            set(app, json!({"received":received}));
+        set(app, json!({"received":received}));
+        let mut last = received;
+        let mut buf = [0; 64 * 1024];
+        loop {
+            if stale() {
+                return Ok(());
+            }
+            let n = res.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            if received + n as u64 > size {
+                drop(file);
+                let _ = fs::remove_file(&part);
+                return Err("Download exceeds declared size".into());
+            }
+            {
+                // An abandoned (cancelled) worker must never touch the file again.
+                let _lock = u.part.lock().unwrap();
+                if stale() {
+                    return Ok(());
+                }
+                file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            }
+            received += n as u64;
+            if received - last >= 512 * 1024 {
+                last = received;
+                set(app, json!({"received":received}));
+            }
         }
+    }
+    if !commit() {
+        return Ok(());
     }
     set(
         app,
         json!({"phase":"verifying","received":received,"cancellable":false}),
     );
+    file.flush().map_err(|e| e.to_string())?;
+    file.rewind().map_err(|e| e.to_string())?;
+    let mut hash = Sha256::new();
+    {
+        let mut buf = [0; 64 * 1024];
+        let mut reader = (&file).take(size + 1);
+        loop {
+            let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buf[..n]);
+        }
+    }
     if received != size
         || hash
             .finalize()
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
-            != sha.to_ascii_lowercase()
+            != sha
     {
+        drop(file);
+        let _ = fs::remove_file(&part);
         return Err("Update SHA-256 or size mismatch".into());
     }
-    if u.cancel.load(Ordering::Acquire) {
-        return Ok(());
-    }
-    let root = root(&p);
-    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     let tmp = tempfile::tempdir_in(&root).map_err(|e| e.to_string())?;
     file.rewind().map_err(|e| e.to_string())?;
     set(app, json!({"phase":"installing"}));
-    extract(file, tmp.path())?;
+    let extracted = extract(file, tmp.path());
+    let _ = fs::remove_file(&part);
+    extracted?;
     let dest = root.join(v.to_string());
     if dest.exists() {
         fs::remove_dir_all(&dest).map_err(|e| e.to_string())?;
@@ -523,17 +719,41 @@ fn install_shell(app: &AppHandle) -> Result<(), String> {
     };
     set(
         app,
-        json!({"phase":"downloading","kind":"shell","version":update.version,"received":0,"total":0}),
+        json!({"phase":"downloading","kind":"shell","version":update.version,"received":0,"total":0,"cancellable":true}),
     );
+    let op = current();
+    let (progress, verifying) = (app.clone(), app.clone());
+    let (op_progress, op_verifying) = (op.clone(), op);
     let mut received = 0_u64;
-    let bytes = tauri::async_runtime::block_on(update.download(
-        |n, total| {
-            received += n as u64;
-            set(app, json!({"received":received,"total":total.unwrap_or(0)}));
-        },
-        || set(app, json!({"phase":"verifying"})),
-    ))
-    .map_err(|e| e.to_string())?;
+    let pending = update.clone();
+    let Some(bytes) = wait_async(async move {
+        pending
+            .download(
+                move |n, total| {
+                    if op_progress.as_ref().is_some_and(|o| o.cancelled()) {
+                        return;
+                    }
+                    received += n as u64;
+                    set(
+                        &progress,
+                        json!({"received":received,"total":total.unwrap_or(0)}),
+                    );
+                },
+                move || {
+                    if !op_verifying.as_ref().is_some_and(|o| o.cancelled()) {
+                        set(&verifying, json!({"phase":"verifying"}));
+                    }
+                },
+            )
+            .await
+    }) else {
+        return Ok(());
+    };
+    let bytes = bytes.map_err(|e| e.to_string())?;
+    if !commit() {
+        return Ok(());
+    }
+    set(app, json!({"cancellable":false}));
     if bridge::running(app)? {
         return Err("Wait for running tasks to finish before installing the shell".into());
     }
@@ -554,8 +774,9 @@ pub fn dispatch(app: &AppHandle, action: &str, payload: Value) -> Result<Value, 
     match action {
         "update:state" => return Ok(snapshot(app)),
         "update:cancel" => {
-            if snapshot(app)["cancellable"] == true {
-                u.cancel.store(true, Ordering::Release);
+            let op = u.op.lock().unwrap().clone();
+            if op.is_some_and(|op| op.cancel()) {
+                note(app, "warn", "Cancelled; you can switch the source and try again");
             }
             return Ok(snapshot(app));
         }
@@ -584,20 +805,56 @@ pub fn dispatch(app: &AppHandle, action: &str, payload: Value) -> Result<Value, 
         .busy
         .try_lock()
         .map_err(|_| "An update operation is already running")?;
-    u.cancel.store(false, Ordering::Release);
+    // Restored when the run is cancelled, so cancelling leaves the previous result in place.
+    let before = snapshot(app);
+    let op = Arc::new(Op::default());
+    *u.op.lock().unwrap() = Some(op.clone());
     set(app, json!({"busy":true,"error":null}));
-    let result = match action {
-        "update:check" => check(app),
-        "update:install" => install(app),
-        _ => install_shell(app),
+    // The work runs on its own thread so a cancel takes effect at once, even while a slow
+    // source is stuck in a read; the abandoned thread is muted and ends on its own.
+    let (tx, rx) = mpsc::channel();
+    let (worker_app, worker_op, worker_action) = (app.clone(), op.clone(), action.to_string());
+    let spawned = std::thread::Builder::new()
+        .name("gah-update".into())
+        .spawn(move || {
+            OP.with(|o| *o.borrow_mut() = Some(worker_op));
+            let app = &worker_app;
+            let result = match worker_action.as_str() {
+                "update:check" => check(app),
+                "update:install" => install(app),
+                _ => install_shell(app),
+            };
+            let _ = tx.send(result);
+        });
+    let result = match spawned {
+        Err(e) => Err(e.to_string()),
+        Ok(_) => loop {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(r) => break r,
+                Err(mpsc::RecvTimeoutError::Timeout) if op.cancelled() => break Ok(()),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    break Err("Update operation stopped unexpectedly".into())
+                }
+            }
+        },
     };
+    *u.op.lock().unwrap() = None;
     let mut patch = json!({"busy":false,"cancellable":false});
+    if op.cancelled() {
+        for k in ["phase", "kind", "version", "shellUpdate", "received", "total", "error"] {
+            patch[k] = before[k].clone();
+        }
+        if patch["phase"] == "checking" || patch["phase"] == "downloading" {
+            patch["phase"] = json!("idle");
+        }
+        set(app, patch);
+        return Ok(snapshot(app));
+    }
     if let Err(e) = &result {
         note(app, "error", e.clone());
         patch["phase"] = json!("error");
         patch["error"] = json!(e);
-    } else if u.cancel.load(Ordering::Acquire) {
-        patch["phase"] = json!("available");
     }
     set(app, patch);
     result.map(|_| snapshot(app))
