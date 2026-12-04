@@ -30,6 +30,25 @@ label_zh = "执行时开启自主推进"
 description = "Switch each task's chat to Autopilot before it runs, so the agent keeps going until it calls autopilot_finish. Tasks can override with \"autopilot\": true/false. Needs the conductor plugin."
 description_zh = "每次执行前把任务会话切到自主推进，代理会持续推进直到调用 autopilot_finish。任务 JSON 可用 \"autopilot\": true/false 单独覆盖；需要启用 conductor 插件。"
 
+[settings.model]
+type = "choice"
+default = ""
+options = [{ value = "", label = "Follow current model", label_zh = "跟随当前模型" }]
+options_from = "mykey-models"
+label = "Default model"
+label_zh = "默认模型"
+description = "Model for tasks that do not pick one. Follow current model uses whatever model the harness is on when the task fires."
+description_zh = "任务未单独选择模型时使用；跟随当前模型时，使用任务触发那一刻 harness 正在用的模型。"
+
+[settings.effort]
+type = "choice"
+default = ""
+options = [{ value = "", label = "Model setting", label_zh = "跟随模型设置" }, { value = "low", label = "low" }, { value = "medium", label = "medium" }, { value = "high", label = "high" }, { value = "xhigh", label = "xhigh" }, { value = "max", label = "max" }]
+label = "Default reasoning effort"
+label_zh = "默认推理强度"
+description = "Reasoning effort for tasks that do not pick one."
+description_zh = "任务未单独选择推理强度时使用。"
+
 [settings.interval]
 type = "integer"
 default = 60

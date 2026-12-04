@@ -1,6 +1,14 @@
 (function(jsxRuntime, react, sdk) {
   "use strict";
   const modelId = (m) => m.key || m.name || "";
+  function defaultModelLabel(models) {
+    const key = models == null ? void 0 : models.default_model;
+    if (key) {
+      const m = models == null ? void 0 : models.items.find((x) => modelId(x) === key);
+      return sdk.T("默认（插件设置：", "Default (plugin setting: ") + (m ? m.name : key + sdk.T("，不可用", ", unavailable")) + sdk.T("）", ")");
+    }
+    return (models == null ? void 0 : models.current_name) ? sdk.T("默认（当前：", "Default (current: ") + models.current_name + sdk.T("）", ")") : sdk.T("默认（当前模型）", "Default (current model)");
+  }
   const POLL_MS = 1500;
   const repeats = () => [
     ["daily", sdk.T("每天", "Every day")],
@@ -292,7 +300,7 @@
         /* @__PURE__ */ jsxRuntime.jsxs("label", { children: [
           /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("模型", "Model") }),
           /* @__PURE__ */ jsxRuntime.jsxs("select", { value: d.model, onChange: (e) => set("model", e.target.value), children: [
-            /* @__PURE__ */ jsxRuntime.jsx("option", { value: "", children: sdk.T("默认（当前模型）", "Default (current model)") }),
+            /* @__PURE__ */ jsxRuntime.jsx("option", { value: "", children: defaultModelLabel(models) }),
             models == null ? void 0 : models.items.map((m) => /* @__PURE__ */ jsxRuntime.jsxs("option", { value: modelId(m), children: [
               m.name,
               m.provider ? " · " + m.provider : ""
@@ -303,7 +311,7 @@
         /* @__PURE__ */ jsxRuntime.jsxs("label", { children: [
           /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("推理强度", "Reasoning effort") }),
           /* @__PURE__ */ jsxRuntime.jsxs("select", { value: d.effort, onChange: (e) => set("effort", e.target.value), children: [
-            /* @__PURE__ */ jsxRuntime.jsx("option", { value: "", children: sdk.T("默认（模型设置）", "Default (model setting)") }),
+            /* @__PURE__ */ jsxRuntime.jsx("option", { value: "", children: (models == null ? void 0 : models.default_effort) ? sdk.T("默认（插件设置：", "Default (plugin setting: ") + models.default_effort + sdk.T("）", ")") : sdk.T("默认（模型设置）", "Default (model setting)") }),
             ((models == null ? void 0 : models.efforts.length) ? models.efforts : ["low", "medium", "high", "xhigh", "max"]).map((v) => /* @__PURE__ */ jsxRuntime.jsx("option", { value: v, children: v }, v)),
             d.effort && (models == null ? void 0 : models.efforts.length) && !models.efforts.includes(d.effort) ? /* @__PURE__ */ jsxRuntime.jsx("option", { value: d.effort, children: d.effort }) : null
           ] })

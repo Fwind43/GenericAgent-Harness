@@ -203,14 +203,25 @@ def apply(ctx, config):
             log.warning("scheduler: %s: could not set autopilot: %s", tid, error)
             return False
 
+    def _default_model():
+        """Plugin-level default model (a mykey.py key); "" follows the current model."""
+        return str(_cfg("model", "") or "").strip()
+
+    def _default_effort():
+        value = str(_cfg("effort", "") or "").strip()
+        return value if value in EFFORTS else ""
+
     def _set_model(tid, task, sid):
         """Store the task's model / effort on the chat before the run starts (the run
         loads them from the chat state, like a /model or /effort choice)."""
         values = {}
         if task.get("model") or task.get("model_key"):
             values.update(model=task.get("model") or None, model_key=task.get("model_key") or None)
-        if task.get("effort"):
-            values["effort"] = task["effort"]
+        elif _default_model():
+            values.update(model=None, model_key=_default_model())
+        effort = task.get("effort") or _default_effort()
+        if effort:
+            values["effort"] = effort
         if not values:
             return
         try:
@@ -528,9 +539,13 @@ def apply(ctx, config):
                 catalog = service.catalog()
             except Exception as error:
                 log.warning("scheduler: model catalog failed: %s", error)
-        items = [{k: m.get(k) for k in ("key", "name", "model", "provider")}
-                 for m in catalog.get("items") or []]
-        return 200, {"items": items, "current": catalog.get("current"), "efforts": list(EFFORTS)}
+        rows = catalog.get("items") or []
+        items = [{k: m.get(k) for k in ("key", "name", "model", "provider")} for m in rows]
+        current = next((m for m in rows if m.get("id") == catalog.get("current")), None)
+        return 200, {"items": items, "current": catalog.get("current"),
+                     "current_name": (current or {}).get("name") or None,
+                     "default_model": _default_model() or None, "default_effort": _default_effort() or None,
+                     "efforts": list(EFFORTS)}
 
     ctx.scope.add(ctx.provide("scheduler.tick", tick))
     routes = {("GET", ""): listing, ("POST", "run"): run_now, ("GET", "history"): history,

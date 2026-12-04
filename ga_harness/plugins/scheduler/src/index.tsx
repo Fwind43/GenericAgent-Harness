@@ -18,9 +18,21 @@ type Entry = { at: number; manual?: boolean; report?: string; session_id?: strin
 type Output = { session_id: string; running: boolean; run_id?: string; message: Message | null };
 type Report = { path: string; text: string; truncated: boolean };
 type ModelItem = { key?: string | null; name: string; model?: string; provider?: string };
-type ModelList = { items: ModelItem[]; current?: string | null; efforts: string[] };
+type ModelList = { items: ModelItem[]; current?: string | null; current_name?: string | null;
+  default_model?: string | null; default_effort?: string | null; efforts: string[] };
 // A model is identified by its mykey.py key when it has one, else by its name.
 const modelId = (m: { key?: string | null; name?: string }) => m.key || m.name || '';
+
+// What the "default" model option resolves to: the plugin's default model, else the current one.
+function defaultModelLabel(models: ModelList | null | undefined) {
+  const key = models?.default_model;
+  if (key) {
+    const m = models?.items.find(x => modelId(x) === key);
+    return T('默认（插件设置：', 'Default (plugin setting: ') + (m ? m.name : key + T('，不可用', ', unavailable')) + T('）', ')');
+  }
+  return models?.current_name ? T('默认（当前：', 'Default (current: ') + models.current_name + T('）', ')')
+    : T('默认（当前模型）', 'Default (current model)');
+}
 
 const POLL_MS = 1500;
 const repeats = (): [string, string][] => [['daily', T('每天', 'Every day')], ['weekday', T('工作日（周一至周五）', 'Weekdays (Mon-Fri)')],
@@ -238,14 +250,16 @@ function Editor({ api, row, onDone, onCancel }: { api: PluginAPI; row?: Row; onD
         </select></label>
       <label><span>{T('模型', 'Model')}</span>
         <select value={d.model} onChange={e => set('model', e.target.value)}>
-          <option value="">{T('默认（当前模型）', 'Default (current model)')}</option>
+          <option value="">{defaultModelLabel(models)}</option>
           {models?.items.map(m => <option key={modelId(m)} value={modelId(m)}>{m.name}{m.provider ? ' · ' + m.provider : ''}</option>)}
           {d.model && models && !models.items.some(m => modelId(m) === d.model)
             && <option value={d.model}>{(row?.task?.model || d.model) + T('（不可用）', ' (unavailable)')}</option>}
         </select></label>
       <label><span>{T('推理强度', 'Reasoning effort')}</span>
         <select value={d.effort} onChange={e => set('effort', e.target.value)}>
-          <option value="">{T('默认（模型设置）', 'Default (model setting)')}</option>
+          <option value="">{models?.default_effort
+            ? T('默认（插件设置：', 'Default (plugin setting: ') + models.default_effort + T('）', ')')
+            : T('默认（模型设置）', 'Default (model setting)')}</option>
           {(models?.efforts.length ? models.efforts : ['low', 'medium', 'high', 'xhigh', 'max']).map(v => <option key={v} value={v}>{v}</option>)}
           {d.effort && models?.efforts.length && !models.efforts.includes(d.effort) ? <option value={d.effort}>{d.effort}</option> : null}
         </select></label>
