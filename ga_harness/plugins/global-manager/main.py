@@ -15,6 +15,58 @@ SOURCE = "global-manager"
 log = logging.getLogger(__name__)
 
 
+def _ask_question(tool):
+    name = str((tool or {}).get("name") or "")
+    if not (name == "ask_user" or name.endswith(".ask_user")):
+        return ""
+    if tool.get("status") == "done" and not tool.get("ok", True):
+        return ""
+    for raw in (tool.get("args"), tool.get("data")):
+        val = raw
+        if isinstance(val, str):
+            try:
+                val = json.loads(val)
+            except ValueError:
+                val = None
+        if isinstance(val, dict):
+            q = val.get("question") or val.get("prompt")
+            if isinstance(q, str) and q.strip():
+                return q.strip()
+    return ""
+
+
+def _standalone_outcome(sessions, sid, rid):
+    """Extract a standalone worker's outcome when its run ends without calling manager_report."""
+    try:
+        try:
+            session = sessions.get(sid, tail=4)
+        except TypeError:
+            session = sessions.get(sid)
+    except Exception:
+        return "failed", "Execution finished, but its result could not be read."
+    messages = (session or {}).get("messages") or []
+    msg = next((m for m in reversed(messages) if m.get("role") == "assistant" and m.get("run_id") == rid), None)
+    if msg is None:
+        msg = next((m for m in reversed(messages) if m.get("role") == "assistant"), None)
+    if not isinstance(msg, dict):
+        return "failed", "Execution finished without producing a reply."
+    turns = [t for t in (msg.get("turns") or []) if isinstance(t, dict)]
+    if turns:
+        for tool in turns[-1].get("tools") or []:
+            question = _ask_question(tool)
+            if question:
+                return "waiting", question[:4000]
+        for turn in reversed(turns):
+            reply = (turn.get("reply") or "").strip()
+            if reply:
+                return "reported", reply[:4000]
+    else:
+        body = (msg.get("text") or "").strip()
+        if body:
+            return "reported", body[:4000]
+    return "failed", "Execution finished without producing a reply."
+
+
 def text(body, key, limit):
     value = body.get(key)
     if not isinstance(value, str) or not 0 < len(value.strip()) <= limit:
@@ -221,7 +273,10 @@ def apply(ctx, config):
                         item.update(status="running", updated=time.time())
                 save()
         for ident, rid in running:
-            run = runs.get(rid)
+            try:
+                run = runs.get(rid)
+            except ValueError:
+                continue
             with lock:
                 item = items[ident]
                 if rid != item["run_id"] or item["status"] != "running":
@@ -229,10 +284,41 @@ def apply(ctx, config):
                 if run["status"] in ("error", "aborted", "interrupted"):
                     failed(item, run.get("error") or run["status"])
                     save()
-                elif run["status"] == "done":
+                    continue
+                if run["status"] != "done":
+                    continue
+                if any(e["item"] == item["id"] and e["kind"] == "reply" for e in outbox):
+                    continue
+                is_conductor = bool(item.get("project_id")) or bool(mode.enabled(item["session_id"]))
+                if is_conductor:
                     # A conductor turn may end while its children work. Only an explicit report is delivery.
                     item.update(status="awaiting_report", updated=time.time())
                     save()
+                    continue
+                child_sid = item["session_id"]
+            # Standalone execution has no conductor children: deliver its final output if it skipped manager_report.
+            status, summary = _standalone_outcome(sessions, child_sid, rid)
+            with lock:
+                item = items[ident]
+                if rid != item["run_id"] or item["status"] != "running":
+                    continue
+                if any(e["item"] == item["id"] and e["kind"] == "reply" for e in outbox):
+                    continue
+                if status == "failed":
+                    failed(item, summary)
+                else:
+                    item.update(status=status, summary=summary, updated=time.time())
+                    enqueue("notice", item, json.dumps({"status": status, "report": summary}, ensure_ascii=False))
+                save()
+
+    def on_finished(data, nxt=None):
+        sid = (data or {}).get("session_id")
+        if sid:
+            with lock:
+                relevant = sid == state["manager"] or any(i["session_id"] == sid for i in items.values())
+            if relevant:
+                wake.set()
+        return nxt(data) if nxt else None
 
     def loop():
         while not stop.is_set():
@@ -245,6 +331,7 @@ def apply(ctx, config):
 
     # Read-only identity probe: queue lookups must not create or select a manager.
     ctx.provide("global_manager.is_manager", lambda sid: bool(sid) and sid == state["manager"])
+    ctx.scope.add(ctx.on("run.finished", on_finished))
     ctx.scope.add(runs.register_rpc(SOURCE, rpc))
     ctx.scope.add(runs.register_worker_plugin("global-manager-worker"))
     ctx.scope.add(host.register(SOURCE, script=HERE / "client.js", style=HERE / "client.css", order=31, routes={

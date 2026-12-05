@@ -79,6 +79,7 @@ export function App() {
     if (!snapshot.switchingSession) sessionDrafts.set(snapshot.state.session_id, value);
   };
   const [sending, setSending] = useState(false);
+  const [sendFailed, setSendFailed] = useState<string | null>(null);
   const [stopping, setStopping] = useState(false), [sidebar, setSidebar] = useState(false);
   // Narrow screens fold the header controls (mode + plugin `header` slot) into one "more" menu; the slot stays mounted while closed.
   const [headMenu, setHeadMenu] = useState(false);
@@ -149,7 +150,8 @@ export function App() {
     return () => document.removeEventListener('paste', onPaste);
   }, []);
   useEffect(() => host.on('reset', () => { stick.current = true; setSidebar(false); }), []);
-  useEffect(() => { setHeadMenu(false); }, [state.session_id, switching]);
+  useEffect(() => { setHeadMenu(false); setSendFailed(null); }, [state.session_id, switching]);
+  useEffect(() => { if (!notice) setSendFailed(null); }, [notice]);
   useEffect(() => {
     if (!headMenu) return;
     const away = (event: PointerEvent) => { const target = event.target as Node; if (!headSlot.current?.contains(target) && !headMore.current?.contains(target)) setHeadMenu(false); };
@@ -242,17 +244,18 @@ export function App() {
     const task = draft.trim(), attachments = ready.map(p => p.file!);
     // While a task runs, plugins (e.g. run-queue) may claim the message; otherwise it is refused.
     if ((!task && !attachments.length) || host.getSnapshot().switchingSession || uploading || changing || sending || submitting.current) return;
-    submitting.current = true; setSending(true); host.notice();
+    submitting.current = true; setSending(true); setSendFailed(null); host.notice();
     try {
       // Plugins only carry text, so a message with attachments always goes to /api/run.
       if (attachments.length || !(await plugins.claim(task))) {
         if (state.running) { host.notice(T('任务运行中，请稍候', 'A task is running; please wait')); return; }
         await request('/api/run', { task, session_id: state.session_id, attachments });
+        if (!host.getSnapshot().connected) void host.refresh().catch(() => {});
       }
       sessionDrafts.sent(state.session_id, draft);
       attachmentDrafts.remove(state.session_id, ready.map(p => p.key));
       stick.current = true;
-    } catch (error) { host.report(error); }
+    } catch (error) { host.report(error); setSendFailed(state.session_id ?? ''); }
     finally { submitting.current = false; setSending(false); input.current?.focus(); }
   }
   async function abort() {
@@ -277,7 +280,7 @@ export function App() {
       </header>
       <div className="gah-chat-only" hidden={!!page} inert={switching}><ViewTabs /></div>
       <nav className="toolbar gah-bar" hidden={!!page} inert={switching} aria-label={T('工具栏', 'Toolbar')}><Slot name="toolbar" /></nav>
-      <div id="notice" role="status" hidden={!notice}>{notice}</div>
+      <div id="notice" role="status" hidden={!notice}><span className="notice-text">{notice}</span>{sendFailed !== null && sendFailed === (state.session_id ?? '') && !sending && (draft.trim() || ready.length > 0) ? <button type="button" className="notice-retry" onClick={() => input.current?.form?.requestSubmit()}>{T('重试发送', 'Retry')}</button> : null}</div>
       <div className="gah-session-loading" hidden={!!page || !switching}>
         <div className="gah-session-loading-label" role="status"><span className="gah-session-spinner" aria-hidden="true" />{T('正在打开会话…', 'Opening chat…')}</div>
         <div className="gah-session-skeleton" aria-hidden="true"><i /><i /><i /><i /><i /></div>

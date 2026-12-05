@@ -189,7 +189,7 @@ export class PluginRuntime {
   }
   async claim(text: string) {
     for (const fn of [...this.interceptors]) {
-      try { if (await fn(text)) return true; } catch (error) { host.report(error); return true; }
+      if (await fn(text)) return true;
     }
     return false;
   }

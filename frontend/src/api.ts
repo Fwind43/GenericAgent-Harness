@@ -1,3 +1,5 @@
+import { T } from './i18n';
+
 const serverSnapshots = new WeakSet<object>();
 
 // Track wire objects, not a property copied by local {...state} updates. Plugins may
@@ -20,13 +22,42 @@ export function setViewing(id: string | null | undefined) {
 }
 export const viewHeaders = (): Record<string, string> => (viewed ? { 'X-GAH-Session': viewed } : {});
 
-export async function request<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
-  const response = await fetch(path, {
-    method: body === undefined ? 'GET' : 'POST',
-    headers: body === undefined ? viewHeaders() : { 'Content-Type': 'application/json', ...viewHeaders() },
-    body: body === undefined ? undefined : JSON.stringify(body), signal,
-  });
-  const data: unknown = await response.json().catch(() => null);
+export const REQUEST_TIMEOUT_MS = 30000;
+// Package installs and model connectivity checks can legitimately take longer than a chat request.
+const SLOW_PATHS = ['/api/plugins', '/api/models/test', '/api/models/remote'];
+export interface RequestOptions { signal?: AbortSignal; timeoutMs?: number }
+const isAbortSignal = (value: unknown): value is AbortSignal =>
+  !!value && typeof value === 'object' && 'aborted' in value && typeof (value as AbortSignal).addEventListener === 'function';
+
+export async function request<T>(path: string, body?: unknown, signalOrOptions?: AbortSignal | RequestOptions): Promise<T> {
+  const callerSignal = isAbortSignal(signalOrOptions) ? signalOrOptions : signalOrOptions?.signal;
+  const explicitTimeout = signalOrOptions && !isAbortSignal(signalOrOptions) ? signalOrOptions.timeoutMs : undefined;
+  const timeoutMs = explicitTimeout !== undefined ? explicitTimeout
+    : SLOW_PATHS.some(prefix => path.startsWith(prefix)) ? 0 : REQUEST_TIMEOUT_MS;
+  const controller = timeoutMs > 0 ? new AbortController() : null;
+  let timedOut = false;
+  const onCallerAbort = () => controller?.abort(callerSignal?.reason);
+  if (controller && callerSignal) {
+    if (callerSignal.aborted) controller.abort(callerSignal.reason);
+    else callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+  }
+  const timer = controller ? setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs) : undefined;
+  let response: Response, data: unknown;
+  try {
+    response = await fetch(path, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: body === undefined ? viewHeaders() : { 'Content-Type': 'application/json', ...viewHeaders() },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: controller ? controller.signal : callerSignal,
+    });
+    data = await response.json().catch(() => null);
+  } catch (error) {
+    if (timedOut) throw new Error(T('请求超时，请检查网络后重试', 'Request timed out. Check your connection and try again.'));
+    throw error;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (controller && callerSignal) callerSignal.removeEventListener('abort', onCallerAbort);
+  }
   if (!response.ok) {
     const message = data && typeof data === 'object' && 'error' in data ? String(data.error) : `HTTP ${response.status}`;
     throw new Error(message);

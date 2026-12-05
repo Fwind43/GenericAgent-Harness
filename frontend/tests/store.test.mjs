@@ -6,14 +6,14 @@ import { fileURLToPath } from 'node:url';
 
 // Compile the real store and request layer; only React/i18n are irrelevant here.
 const built = await build({
-  stdin: { contents: "export { HostStore } from './store'; export { setViewing, viewing } from './api';", resolveDir: fileURLToPath(new URL('../src/', import.meta.url)) },
+  stdin: { contents: "export { HostStore } from './store'; export { request, REQUEST_TIMEOUT_MS, setViewing, viewing } from './api';", resolveDir: fileURLToPath(new URL('../src/', import.meta.url)) },
   bundle: true, write: false, platform: 'node', format: 'esm',
   plugins: [{ name: 'ui-stubs', setup(b) {
     b.onResolve({ filter: /^(react|\.\/i18n)$/ }, args => ({ path: args.path, namespace: 'ui-stubs' }));
     b.onLoad({ filter: /.*/, namespace: 'ui-stubs' }, () => ({ contents: 'export const useSyncExternalStore = () => {}; export const T = (zh, en) => en; export const errorText = e => String(e);' }));
   } }],
 });
-const { HostStore, setViewing, viewing } = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}`);
+const { HostStore, request, REQUEST_TIMEOUT_MS, setViewing, viewing } = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}`);
 let requests, timers, nextTimer, sources, originals;
 const drain = async () => { for (let i = 0; i < 12; ++i) await Promise.resolve(); };
 const state = (id = 'a', extra = {}) => ({ session_id: id, running: false, parallel_runs: true, messages: [], runs: [], ...extra });
@@ -182,5 +182,59 @@ test('gap recovery preserves newer same-chat snapshots', async () => {
   await answer(0, state());
   assert.equal(store.getSnapshot().state.messages[0].text, 'newer');
   assert.equal(requests.length, 1);
+  off();
+});
+
+test('failed gap resync still applies pending run.finished instead of leaving running stuck', async () => {
+  const { store, source, off } = connect();
+  store.setState(state('a', {
+    running: true, run_id: 'r1',
+    runs: [{ id: 'r1', session_id: 'a', status: 'running', seq: 1 }],
+    messages: [
+      { role: 'user', text: '今天天气如何', run_id: 'r1' },
+      { role: 'assistant', text: '', status: 'running', turns: [], run_id: 'r1' },
+    ],
+  }));
+  // Missing seq 2 triggers resync GET /api/state; run.finished arrives while it is in flight.
+  source.emit('run.event', { run_id: 'r1', session_id: 'a', seq: 3, name: 'assistant.delta', data: { turn: 1, part: 'reply', text: 'hi' } });
+  source.emit('run.finished', {
+    run_id: 'r1', session_id: 'a', seq: 4,
+    run: { id: 'r1', session_id: 'a', status: 'done', seq: 4 },
+    message: { role: 'assistant', status: 'done', run_id: 'r1', turns: [{ turn: 1, status: 'done', reply: '北京今天晴', tools: [] }] },
+  });
+  requests[0].reject(new Error('network blip'));
+  await drain();
+  assert.equal(store.getSnapshot().state.running, false);
+  assert.equal(store.getSnapshot().state.run_id, null);
+  assert.equal(store.getSnapshot().state.messages[1].status, 'done');
+  assert.equal(store.getSnapshot().state.messages[1].turns[0].reply, '北京今天晴');
+  off();
+});
+
+test('request rejects with timeout error when fetch hangs past timeout', async () => {
+  globalThis.fetch = (url, options) => new Promise((resolve, reject) => {
+    requests.push({ url, options, resolve, reject });
+    options.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+  });
+  const pending = request('/api/run', { task: '今天天气如何', session_id: 'a' });
+  assert.equal(requests.length, 1);
+  tick(REQUEST_TIMEOUT_MS);
+  await assert.rejects(pending, /timed out/i);
+});
+
+test('visibility wake refreshes state immediately while a run is active', async () => {
+  const listeners = new Map();
+  globalThis.document = {
+    visibilityState: 'visible',
+    addEventListener(type, fn) { listeners.set(type, fn); },
+    removeEventListener(type) { listeners.delete(type); },
+  };
+  const { store, off } = connect();
+  store.setState(state('a', { running: true, run_id: 'r1' }));
+  listeners.get('visibilitychange')?.();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, '/api/state');
+  await answer(0, state('a', { running: false, run_id: null }));
+  assert.equal(store.getSnapshot().state.running, false);
   off();
 });

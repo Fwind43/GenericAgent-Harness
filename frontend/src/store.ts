@@ -176,7 +176,24 @@ export class HostStore {
       // A switch or a newer snapshot can finish while this request is in flight.
       // Replay against that newer state, never restore the previously viewed chat.
       if (state && current) { this.lastId = ''; this.setState(state); }
-      if (!state && current) return;
+      if (!state && current) {
+        // Never discard terminal or full-transcript events when a gap resync fails:
+        // dropping run.finished leaves the UI permanently stuck in "running".
+        let needsRefresh = false;
+        for (const [k, e] of pending) {
+          if (k === 'run.finished' || e.messages) {
+            const prev = this.snapshot.state;
+            const canApply = !!e.messages || e.session_id !== prev.session_id
+              || prev.messages.some(item => item.role === 'assistant' && item.run_id === e.run_id);
+            if (canApply) this.acceptRun(k, e);
+            else needsRefresh = true;
+          } else {
+            needsRefresh = true;
+          }
+        }
+        if (needsRefresh && this.snapshot.connected) this.queueRefresh();
+        return;
+      }
       for (const [k, e] of pending) this.acceptRun(k, e);
     };
     request<HostState>('/api/state').then(done, error => { done(); this.report(error); });
@@ -211,9 +228,11 @@ export class HostStore {
       if (stopped || unauthorized || document.visibilityState === 'hidden') return;
       const es = this.source;
       if (!es || es.readyState === EventSource.CLOSED || Date.now() - seen > STALE_MS) { delay = 1000; es?.close(); reopen(0); }
+      else if (this.snapshot.state.running || Date.now() - seen > 15000) { this.refresh().catch(() => {}); }
     };
     const watchdog = window.setInterval(() => {
       if (this.source?.readyState === EventSource.OPEN && Date.now() - seen > STALE_MS) fail();
+      else if (this.snapshot.state.running && Date.now() - seen > 20000) this.refresh().catch(() => {});
     }, 10000);
     const open = () => {
       if (stopped) return;

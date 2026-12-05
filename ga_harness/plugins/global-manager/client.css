@@ -12,7 +12,11 @@ body:has(.gah-manager-board:not([hidden])) :is(.gah-chat-head .gah-mode, .new-ch
 body:has(.gah-manager-board:not([hidden])) #thread .empty::before { content: '有什么要交给总管？'; }
 html:lang(en) body:has(.gah-manager-board:not([hidden])) #thread .empty::before { content: 'What would you like the manager to handle?'; }
 .gah-manager-message > .talk-say + .talk-say { margin-block-start: .75em; }
-.gah-manager-pending { color: var(--muted); font-size: .9em; }
+.gah-manager-pending { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; color: var(--muted); font-size: .9em; }
+.gah-manager-pending.warn { color: var(--danger); }
+.gah-manager-message .status { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.gah-manager-action { padding: 3px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); font: inherit; font-size: 12px; cursor: pointer; }
+.gah-manager-action:disabled { opacity: .6; cursor: default; }
 .gah-manager-board { min-width: 0; color: var(--text); font-size: 13px; }
 .gah-manager-board summary { padding: 6px 0; cursor: pointer; }
 .gah-manager-board ul { max-height: 32vh; overflow: auto; list-style: none; padding: 0; margin: 0; }

@@ -53,27 +53,103 @@ window.GAH.define('global-manager', api => {
       h('div', { key: item.id, className: 'talk-user' }, h('div', { className: 'body' }, item.text),
         h('small', { role: 'status' }, T('发送中…', 'Sending…'))));
   }
+  const TOOL_LABELS = {
+    manager_assign: () => T('正在派发后台任务…', 'Starting background task…'),
+    manager_reply: () => T('正在传达给执行任务…', 'Sending update to task…'),
+    manager_projects: () => T('正在查看项目列表…', 'Checking projects…'),
+    manager_board: () => T('正在查看任务进度…', 'Checking assignments…'),
+    manager_memory_find: () => T('正在检索总管记忆…', 'Searching manager memory…'),
+    manager_memory_read: () => T('正在读取总管记忆…', 'Reading manager memory…'),
+    manager_memory_sources: () => T('正在核对任务依据…', 'Checking task evidence…'),
+    manager_memory_save: () => T('正在记录总管记忆…', 'Saving manager memory…'),
+    manager_memory_forget: () => T('正在更新总管记忆…', 'Updating manager memory…'),
+  };
+  function syntheticSummary(turn) {
+    const summary = turn?.summary?.trim();
+    if (!summary || !turn?.thinking) return false;
+    const line = turn.thinking.trim().split('\n', 1)[0].trim();
+    return summary === line || (summary.endsWith('...') && line.length > 60 && line.startsWith(summary.slice(0, -3)));
+  }
+  function pendingLabel(turns) {
+    const final = turns.at(-1);
+    const activeTool = (final?.tools || []).find(tool => tool.status !== 'done');
+    if (activeTool) {
+      if (TOOL_LABELS[activeTool.name]) return TOOL_LABELS[activeTool.name]();
+      const summary = window.GAHOutput?.toolSummary?.(activeTool.name, activeTool.args);
+      if (summary?.detail) return T('正在处理：', 'Working: ') + summary.detail;
+      return T('正在执行：', 'Running: ') + (activeTool.name || 'tool');
+    }
+    if (final?.summary?.trim() && !syntheticSummary(final)) return final.summary.trim();
+    return T('总管正在回复…', 'The manager is replying…');
+  }
+  function findPrompt(messages, message) {
+    if (!Array.isArray(messages) || !messages.length) return '';
+    let idx = messages.lastIndexOf(message);
+    if (idx < 0 && message.run_id) {
+      idx = messages.findLastIndex(item => item.role === 'assistant' && item.run_id === message.run_id);
+    }
+    if (idx < 0) idx = messages.length - 1;
+    for (let i = idx - 1; i >= 0; i--) {
+      const item = messages[i];
+      if (item?.role === 'user' && item.source !== 'global-manager' && item.text?.trim()) return item.text.trim();
+    }
+    return '';
+  }
   function ManagerMessage({ message, last, children }) {
     const selected = React.useSyncExternalStore(subscribe, active);
+    const { state, connected } = window.GAH.useHost();
+    const [recovery, setRecovery] = React.useState({ stalled: false, error: '', checking: false, retrying: false });
+    const turns = message.turns || [];
+    const final = turns.at(-1);
+    const steers = (message.notes || []).filter(note => note.kind === 'steer' && note.text);
+    const running = message.status === 'running';
+    const progressKey = running && last
+      ? `${message.run_id || ''}:${turns.length}:${(final?.reply || '').length}:${(final?.summary || '').length}:${(final?.thinking || '').length}:${(final?.tools || []).map(t => `${t.id}:${t.status}`).join(',')}:${(message.text || '').length}:${steers.length}`
+      : '';
+    React.useEffect(() => {
+      if (!selected || !running || !last || !connected) {
+        setRecovery(prev => (prev.stalled || prev.error || prev.checking ? { ...prev, stalled: false, error: '', checking: false } : prev));
+        return;
+      }
+      setRecovery(prev => (prev.stalled || prev.error ? { ...prev, stalled: false, error: '' } : prev));
+      let alive = true;
+      const stallMs = Number(window.GAH_MANAGER_STALL_MS) > 0 ? Number(window.GAH_MANAGER_STALL_MS) : 45000;
+      const timer = setTimeout(async () => {
+        if (!alive || api.signal.aborted) return;
+        setRecovery(prev => ({ ...prev, checking: true }));
+        try {
+          await host.refresh();
+          if (!alive || api.signal.aborted) return;
+          const snap = host.getSnapshot().state;
+          const still = !!snap.running && (!message.run_id || snap.run_id === message.run_id);
+          setRecovery(prev => ({ ...prev, stalled: still, error: '', checking: false }));
+        } catch (err) {
+          if (!alive || api.signal.aborted) return;
+          setRecovery(prev => ({ ...prev, stalled: true, error: String(err?.message || err), checking: false }));
+        }
+      }, stallMs);
+      return () => { alive = false; clearTimeout(timer); };
+    }, [selected, running, last, connected, progressKey, message.run_id]);
     if (!selected) return children;
     if (message.role !== 'assistant') {
       // A project report starts a manager turn. Its user-facing version is the manager's reply.
       return message.source === 'global-manager' ? null : children;
     }
-    const turns = message.turns || [];
-    const final = turns.at(-1);
     const parts = [];
-    const steers = (message.notes || []).filter(note => note.kind === 'steer' && note.text);
+    let hasSpeech = false;
     const addSteer = (note, i) => parts.push(h('div', { key: `steer-${i}`, className: 'talk-user' }, h('div', { className: 'body' }, note.text)));
-    const running = message.status === 'running';
     const failed = message.status === 'error' || message.status === 'aborted';
     turns.forEach((turn, i) => {
       const tools = turn.tools || [];
       // Only the parsed reply is speech. A tool turn's planning and receipts belong in the trace.
-      if (turn.reply?.trim() && !tools.length) parts.push(h(Markdown, { key: `reply-${i}`, text: turn.reply }));
+      if (turn.reply?.trim() && !tools.length) {
+        hasSpeech = true;
+        parts.push(h(Markdown, { key: `reply-${i}`, text: turn.reply }));
+      }
       tools.forEach((tool, j) => {
         const ask = window.GAHOutput.askUserPayload(tool.name, tool.args, tool.data);
         if (!ask?.question || (tool.status === 'done' && !tool.ok)) return;
+        hasSpeech = true;
         parts.push(h(Markdown, { key: `ask-${i}-${j}`, text: ask.question }));
         if (!failed && last && turn === final && ask.candidates?.length) {
           parts.push(h('div', { key: `options-${i}-${j}`, className: 'ask-candidates' }, ask.candidates.map((option, k) =>
@@ -83,12 +159,88 @@ window.GAH.define('global-manager', api => {
       steers.forEach((note, index) => { if (note.turn === turn.turn) addSteer(note, index); });
     });
     steers.forEach((note, index) => { if (!turns.some(turn => turn.turn === note.turn)) addSteer(note, index); });
-    if (!turns.length && !running && message.text?.trim()) parts.push(h(Markdown, { key: 'legacy', text: message.text }));
-    if (failed) parts.push(h('div', { key: 'status', className: `status ${message.status}` },
-      message.error || (message.status === 'aborted' ? T('已停止', 'Stopped') : T('回复失败', 'Reply failed'))));
-    if (message.status === 'interrupted') parts.push(h('div', { key: 'interrupted', className: 'status' }, T('回复已中断', 'Reply interrupted')));
+    if (!running && !hasSpeech && turns.length) {
+      // Fallback when a finished turn emitted text alongside a tool call instead of a separate reply turn.
+      const fallbackTurn = [...turns].reverse().find(turn => turn.reply?.trim());
+      if (fallbackTurn) {
+        hasSpeech = true;
+        parts.push(h(Markdown, { key: 'reply-fallback', text: fallbackTurn.reply }));
+      }
+    }
+    if (!turns.length && !running && message.text?.trim()) {
+      hasSpeech = true;
+      parts.push(h(Markdown, { key: 'legacy', text: message.text }));
+    }
+    const promptText = last ? findPrompt(state.messages || [], message) : '';
+    const refreshNow = async () => {
+      setRecovery(prev => ({ ...prev, checking: true, error: '' }));
+      try {
+        await host.refresh();
+        const snap = host.getSnapshot().state;
+        const still = !!snap.running && (!message.run_id || snap.run_id === message.run_id);
+        setRecovery(prev => ({ ...prev, stalled: still, error: '', checking: false }));
+      } catch (err) {
+        setRecovery(prev => ({ ...prev, error: String(err?.message || err), checking: false }));
+      }
+    };
+    const retryNow = async abortFirst => {
+      if (!promptText || recovery.retrying) return;
+      setRecovery(prev => ({ ...prev, retrying: true, error: '' }));
+      try {
+        const sid = host.getSnapshot().state.session_id || manager;
+        if (abortFirst && host.getSnapshot().state.running) {
+          await api.host.post('/api/abort', { run_id: host.getSnapshot().state.run_id || message.run_id, session_id: sid });
+          for (let i = 0; i < 30; i++) {
+            await host.refresh().catch(() => {});
+            if (!host.getSnapshot().state.running) break;
+            await new Promise(resolve => setTimeout(resolve, 100));
+          }
+        }
+        await api.host.post('/api/run', { task: promptText, session_id: sid });
+        if (!host.getSnapshot().connected) await host.refresh().catch(() => {});
+      } catch (err) {
+        api.notice(String(err?.message || err));
+        host.emit('draft', promptText);
+      } finally {
+        setRecovery(prev => ({ ...prev, retrying: false }));
+      }
+    };
+    const retryBtn = (abortFirst, label) => promptText
+      ? h('button', { key: abortFirst ? 'stop-retry' : 'retry', type: 'button', className: 'gah-manager-action', disabled: recovery.retrying, onClick: () => retryNow(abortFirst) }, label)
+      : null;
+    const refreshBtn = () => h('button', { key: 'refresh', type: 'button', className: 'gah-manager-action', disabled: recovery.checking, onClick: refreshNow },
+      recovery.checking ? T('刷新中…', 'Refreshing…') : T('刷新状态', 'Refresh'));
+    const emptyFinished = !running && !failed && message.status !== 'interrupted' && !hasSpeech && last;
+    if (failed) {
+      parts.push(h('div', { key: 'status', className: `status ${message.status}` },
+        h('span', null, message.error || (message.status === 'aborted' ? T('已停止', 'Stopped') : T('回复失败', 'Reply failed'))),
+        last && !state.running ? retryBtn(false, T('重试', 'Retry')) : null));
+    }
+    if (message.status === 'interrupted') {
+      parts.push(h('div', { key: 'interrupted', className: 'status' },
+        h('span', null, T('回复已中断', 'Reply interrupted')),
+        last && !state.running ? retryBtn(false, T('重试', 'Retry')) : null));
+    }
+    if (emptyFinished) {
+      parts.push(h('div', { key: 'empty-reply', className: 'status error' },
+        h('span', null, T('总管未返回可显示的回复', 'No reply received from the manager')),
+        !state.running ? retryBtn(false, T('重试', 'Retry')) : null));
+    }
+    const finalTurnNo = final?.turn ?? 0;
+    const finalSpeaking = !!final?.reply?.trim() && !(final.tools || []).length
+      && !steers.some(note => (typeof note.turn === 'number' ? note.turn : Infinity) >= finalTurnNo);
     if (running && last) {
-      if (!parts.length) parts.push(h('div', { key: 'pending', className: 'gah-manager-pending', role: 'status' }, T('总管正在回复…', 'The manager is replying…')));
+      if (!connected) {
+        parts.push(h('div', { key: 'disconnected', className: 'gah-manager-pending warn', role: 'status' },
+          h('span', null, T('与服务端的连接已断开，正在重连…', 'Connection lost, reconnecting…') + (recovery.error ? ` (${recovery.error})` : '')),
+          refreshBtn()));
+      } else if (recovery.stalled) {
+        parts.push(h('div', { key: 'stalled', className: 'gah-manager-pending warn', role: 'status' },
+          h('span', null, T('总管长时间未响应，可能已卡住或网络中断。', 'No response from the manager for a while. It may be stalled or disconnected.') + (recovery.error ? ` (${recovery.error})` : '')),
+          refreshBtn(), retryBtn(true, T('停止并重试', 'Stop & Retry'))));
+      } else if (!finalSpeaking) {
+        parts.push(h('div', { key: 'pending', className: 'gah-manager-pending', role: 'status' }, pendingLabel(turns)));
+      }
       parts.push(h(PendingFollowups, { key: 'followups', applied: steers }));
     }
     if (!parts.length) return null;
