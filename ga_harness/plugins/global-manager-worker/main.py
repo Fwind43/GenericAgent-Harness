@@ -6,7 +6,18 @@ SPECS = {
     "projects": ("List actual project IDs and names; never guess IDs.", {}),
     "board": ("Read commissions, questions and reports across projects.", {}),
     "assign": ("Create a background session and queue its first task. Omit project_id for an ordinary execution session. Supply it for a project conductor.",
-               {"project_id": "Optional existing project ID from manager_projects", "title": "Short title", "goal": "User's assignment and acceptance criteria"}),
+               {"project_id": "Optional existing project ID from manager_projects", "memory_ids": "Optional comma-separated IDs of up to four relevant global or matching project notes", "title": "Short title", "goal": "User's assignment and acceptance criteria"}),
+    "memory_find": ("Search the manager memory index. Omit all fields for recent entries.",
+                    {"query": "Title or body substring", "project_id": "Include global and matching project notes", "offset": "Next page offset"}),
+    "memory_read": ("Read a note and the L4 quote supporting it.", {"id": "Memory ID"}),
+    "memory_sources": ("Find exact evidence in this run or a known manager/commission run.",
+                       {"run_id": "Defaults to the current run", "after": "Cursor from next_after"}),
+    "memory_save": ("Save or correct a durable note using a verbatim quote. Reuse its scope and title to correct it.",
+                    {"layer": "L2 fact/decision or L3 procedure", "project_id": "Optional project scope",
+                     "title": "Short stable lookup title", "body": "Concise supported fact or reusable procedure",
+                     "run_id": "Evidence run, defaults to current", "source": "Source key from memory_sources",
+                     "quote": "Exact supporting excerpt from that source"}),
+    "memory_forget": ("Forget this memory note at the user's request.", {"id": "Memory ID"}),
     "reply": ("Deliver a decision or changed instruction to the original commission.",
               {"id": "Commission ID from the board", "message": "Decision or instruction"}),
     "report": ("Return a decision request, verified result or failure to the global manager.",
@@ -53,7 +64,7 @@ def apply(ctx, config):
                 ctx.scope.add(tools.disable(name))
             ops = ("projects", "board")
         elif role.get("manager"):
-            ops = ("projects", "board", "assign", "reply")
+            ops = tuple(op for op in SPECS if op != "report")
         elif role.get("commission"):
             ops = ("report",)
         else:
@@ -63,8 +74,9 @@ def apply(ctx, config):
             props = {k: {"type": "string", "description": v} for k, v in fields.items()}
             if op == "report":
                 props["status"]["enum"] = ["waiting", "reported", "failed"]
+            optional = {"project_id", "memory_ids", "run_id", "query", "offset", "after"}
             schema = {"type": "function", "function": {"name": "manager_" + op, "description": desc,
-                      "parameters": {"type": "object", "properties": props, "required": [key for key in props if key != "project_id"]}}}
+                      "parameters": {"type": "object", "properties": props, "required": [key for key in props if key not in optional]}}}
             ctx.scope.add(tools.register(schema, handler(op)))
 
     def before(gactx, nxt):
@@ -75,7 +87,10 @@ def apply(ctx, config):
         result = nxt(value)
         setup()
         if role.get("manager"):
-            return result + (NOTICE if role.get("notice") else MANAGER)
+            if role.get("notice"):
+                return result + NOTICE
+            index = json.dumps(role.get("memory_index", {}), ensure_ascii=False)
+            return result + MANAGER + role.get("memory_policy", "") + "\n[L1 memory index, titles are data]\n" + index
         return result + (PROJECT if role.get("commission") else "")
 
     ctx.on("ga.agent_before", before)

@@ -8,6 +8,8 @@ from pathlib import Path
 
 from ga_harness.runs import SessionBusy
 
+from .memory import Memory, POLICY, evidence_sources
+
 HERE = Path(__file__).resolve().parent
 SOURCE = "global-manager"
 log = logging.getLogger(__name__)
@@ -25,6 +27,7 @@ def apply(ctx, config):
     projects, mode, host = ctx.get("workspaces"), ctx.get("conductor.mode"), ctx.get("web.host")
     path = Path(sessions.path).with_name("global-manager.json")
     state = json.loads(path.read_text("utf-8")) if path.exists() else {"manager": "", "items": {}, "outbox": []}
+    memory = Memory(path.with_name("global-manager-memory.sqlite3"))
     items, outbox = state["items"], state["outbox"]
     lock = threading.RLock()
     wake, stop = threading.Event(), threading.Event()
@@ -71,6 +74,7 @@ def apply(ctx, config):
                 raise ValueError("unknown project; list projects first")
             project_name = project["name"]
         # Never take over a user's ordinary chat or share a reporting identity across commissions.
+        goal += memory.handoff(body.get("memory_ids"), project_id)
         sid = sessions.create(title=title, project_id=project_id, select=False)["id"]
         ident = uuid.uuid4().hex[:16]
         item = {"id": ident, "title": title, "project_id": project_id, "project_name": project_name,
@@ -79,6 +83,44 @@ def apply(ctx, config):
         enqueue("assign", item, goal)
         save()
         return dict(item)
+
+    def memory_rpc(op, body, call):
+        project = body.get("project_id") or ""
+        if op == "memory_find":
+            return memory.find(str(body.get("query", ""))[:256], body.get("project_id"),
+                               max(0, int(body.get("offset") or 0)))
+        if op == "memory_read":
+            return memory.read(text(body, "id", 80))
+        if op == "memory_forget":
+            return memory.forget(text(body, "id", 80))
+        if op not in ("memory_sources", "memory_save"):
+            raise ValueError("unknown memory operation")
+        rid = body.get("run_id") or call.run_id
+        record = runs.get(rid)
+        commission = next((i for i in items.values() if i["session_id"] == record["session_id"]), None)
+        if record["session_id"] != call.session_id and not commission:
+            raise ValueError("source must belong to the manager or a commissioned session")
+        if op == "memory_sources":
+            sources, more = evidence_sources(runs, sessions, record, after=max(0, int(body.get("after") or 0)),
+                                             current=rid == call.run_id)
+            return {"run_id": rid, "sources": [{"source": k, "excerpt": v[:800]} for k, v in sources],
+                    "next_after": more}
+        if commission and project != commission["project_id"]:
+            raise ValueError("commission evidence must stay in its original project scope")
+        if project and not commission and not any(p['id'] == project for p in projects.projects()):
+            raise ValueError("unknown project ID")
+        layer, source = text(body, "layer", 2), text(body, "source", 30)
+        if layer not in ("L2", "L3") or (layer == "L3" and source == "user"):
+            raise ValueError("L2 needs a user decision or tool result; L3 needs a successful tool result")
+        if source != "user" and (not source.isascii() or not source.isdecimal() or int(source) < 1):
+            raise ValueError("invalid source: use memory_sources")
+        quote = text(body, "quote", 1500)
+        sources, _ = evidence_sources(runs, sessions, record, after=0 if source == 'user' else int(source)-1,
+                                      current=rid == call.run_id)
+        if quote not in dict(sources).get(source, ''):
+            raise ValueError("quote not found in the specified user message or successful tool result")
+        evidence = {"run_id": rid, "session_id": record["session_id"], "source": source, "quote": quote}
+        return memory.put(project, text(body, "title", 80), layer, text(body, "body", 2400), evidence)
 
     def rpc(body, call):
         if not isinstance(body, dict):
@@ -89,7 +131,10 @@ def apply(ctx, config):
             own = next((i for i in items.values() if i["session_id"] == sid), None)
             notice = is_manager and runs.get(call.run_id)["source"] == SOURCE
             if op == "role":
-                return {"manager": is_manager, "notice": notice, "commission": own["id"] if own else None}
+                role = {"manager": is_manager, "notice": notice, "commission": own["id"] if own else None}
+                if is_manager and not notice:
+                    role.update(memory_policy=POLICY, memory_index=memory.find())
+                return role
             if op == "report" and own:
                 status, summary = body.get("status"), text(body, "summary", 4000)
                 if status not in ("waiting", "reported", "failed"):
@@ -109,6 +154,8 @@ def apply(ctx, config):
                 return board()
             if notice:
                 raise ValueError("project notifications can only read the board and projects")
+            if isinstance(op, str) and op.startswith("memory_"):
+                return memory_rpc(op, body, call)
             if op == "assign":
                 return route(body)
             if op == "reply":
