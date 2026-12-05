@@ -272,6 +272,10 @@ function sayText(tool: ToolCall): string {
   const text = args && typeof args === 'object' ? (args as { text?: unknown }).text : null;
   return typeof text === 'string' ? text : '';
 }
+function spokenText(text: string): string {
+  // Keep the spoken summary and body, without exposing their leading protocol wrapper.
+  return text.replace(/^\s*<summary>([\s\S]*?)<\/summary>\s*/, (_, summary: string) => summary.trim() + '\n\n');
+}
 type TalkItem = { at: number; order: number; key: string; node: ReactNode; user?: boolean };
 function talkItems(m: Message, turns: Turn[], running: boolean, awaiting: boolean): TalkItem[] {
   const items: TalkItem[] = [];
@@ -282,7 +286,7 @@ function talkItems(m: Message, turns: Turn[], running: boolean, awaiting: boolea
     turn.tools.forEach((tool, i) => {
       const text = tool.name === SAY_TOOL ? sayText(tool).trim() : '';
       if (text) said.add(norm(text));
-      if (text) items.push({ at, order: 1, key: `say-${at}-${i}`, node: <Markdown text={text} className="body talk-say" /> });
+      if (text) items.push({ at, order: 1, key: `say-${at}-${i}`, node: <Markdown text={spokenText(text)} className="body talk-say" /> });
     });
     // Words written alongside conductor_finish are the closing message to the user.
     const closing = turn.reply?.trim() || '';
@@ -311,11 +315,9 @@ function talkItems(m: Message, turns: Turn[], running: boolean, awaiting: boolea
   items.sort((a, b) => (a.at === b.at ? 0 : a.at - b.at) || a.order - b.order);
   return items;
 }
-function TalkBody({ items, running }: { items: TalkItem[]; running: boolean }) {
-  return <>
-    {items.map(item => <Fragment key={item.key}>{item.node}</Fragment>)}
-    {running && <div className="body working cursor" />}
-  </>;
+function TalkBody({ items }: { items: TalkItem[] }) {
+  // Speech arrives as complete messages. Run activity belongs in the process view.
+  return <>{items.map(item => <Fragment key={item.key}>{item.node}</Fragment>)}</>;
 }
 /** Whether the open session is a conductor chat: there the chat holds only the conversation. */
 const isConductorChat = () => {
@@ -416,7 +418,7 @@ const MessageView = memo(function MessageView({ message: m, last }: { message: M
       {m.reasoning_effort?.trim() && <span className="reasoning-effort" title={T('本条回复的思考强度：', 'Reasoning effort for this reply: ') + m.reasoning_effort.trim()}>{m.reasoning_effort.trim()}</span>}
       <MessageTime message={m} />
     </div>}
-    {m.role === 'user' ? <>{m.source === 'conductor' && <div className="msg-source conductor">{T('来自指挥家', 'From Conductor')}</div>}<MessageAttachments items={m.attachments} />{m.text ? <div className="body">{m.text}</div> : null}<MessageTime message={m} /></> : body ? <TalkBody items={body} running={running} /> : m.role === 'assistant' && turns.length ? <StepsBody m={m} turns={turns} running={running} awaiting={awaiting} finalQuestion={finalQuestion} /> : <Markdown text={m.text || ''} stream={running} className={'body' + (running ? ' cursor' : '')} />}
+    {m.role === 'user' ? <>{m.source === 'conductor' && <div className="msg-source conductor">{T('来自指挥家', 'From Conductor')}</div>}<MessageAttachments items={m.attachments} />{m.text ? <div className="body">{m.text}</div> : null}<MessageTime message={m} /></> : body ? <TalkBody items={body} /> : m.role === 'assistant' && turns.length ? <StepsBody m={m} turns={turns} running={running} awaiting={awaiting} finalQuestion={finalQuestion} /> : <Markdown text={m.text || ''} stream={running} className={'body' + (running ? ' cursor' : '')} />}
     {m.role === 'assistant' && <div className="message-actions">
       {!conductorChat && <MessageStats m={m} turns={turns} />}
       {reply && !running && <CopyButton text={reply} label={T('复制回复', 'Copy reply')} />}
