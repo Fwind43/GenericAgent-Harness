@@ -191,6 +191,8 @@ def apply(ctx, config):
                 log.exception("global-manager: unable to reconcile outbox")
             wake.wait(2.0)
 
+    # Read-only identity probe: queue lookups must not create or select a manager.
+    ctx.provide("global_manager.is_manager", lambda sid: bool(sid) and sid == state["manager"])
     ctx.scope.add(runs.register_rpc(SOURCE, rpc))
     ctx.scope.add(runs.register_worker_plugin("global-manager-worker"))
     ctx.scope.add(host.register(SOURCE, script=HERE / "client.js", style=HERE / "client.css", order=31, routes={

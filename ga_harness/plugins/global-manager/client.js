@@ -44,6 +44,14 @@ window.GAH.define('global-manager', api => {
     React.useLayoutEffect(() => { window.GAHOutput.setMarkdown(ref.current, text); }, [text]);
     return h('div', { className: 'body talk-say', ref });
   }
+  function PendingFollowups({ applied }) {
+    const { state } = window.GAH.useHost();
+    if (state.session_id !== manager || !state.queue_manager_chat) return null;
+    const seen = new Set(applied.map(note => note.data?.steer_id));
+    return (state.queue || []).filter(item => item.state === 'steering' && !seen.has(item.id)).map(item =>
+      h('div', { key: item.id, className: 'talk-user' }, h('div', { className: 'body' }, item.text),
+        h('small', { role: 'status' }, T('发送中…', 'Sending…'))));
+  }
   function ManagerMessage({ message, last, children }) {
     const selected = React.useSyncExternalStore(subscribe, active);
     if (!selected) return children;
@@ -78,7 +86,10 @@ window.GAH.define('global-manager', api => {
     if (failed) parts.push(h('div', { key: 'status', className: `status ${message.status}` },
       message.error || (message.status === 'aborted' ? T('已停止', 'Stopped') : T('回复失败', 'Reply failed'))));
     if (message.status === 'interrupted') parts.push(h('div', { key: 'interrupted', className: 'status' }, T('回复已中断', 'Reply interrupted')));
-    if (!parts.length && running && last) return h('div', { className: 'gah-manager-pending', role: 'status' }, T('总管正在回复…', 'The manager is replying…'));
+    if (running && last) {
+      if (!parts.length) parts.push(h('div', { key: 'pending', className: 'gah-manager-pending', role: 'status' }, T('总管正在回复…', 'The manager is replying…')));
+      parts.push(h(PendingFollowups, { key: 'followups', applied: steers }));
+    }
     if (!parts.length) return null;
     return h('div', { className: 'msg assistant gah-manager-message', 'aria-label': T('GAH 总管', 'GAH Manager') },
       parts, h(Slot, { name: 'message.actions', props: { message } }), h(Slot, { name: 'message.footer', props: { message } }));

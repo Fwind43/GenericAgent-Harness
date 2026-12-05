@@ -11,7 +11,9 @@ function QueueList({ api }: { api: PluginAPI }) {
   // conductor is handled in the background, so only items still waiting are listed
   // (e.g. a steer the run could not take, which falls back to the queue).
   const conductor = !!sid && !!(state as unknown as { conductor?: { enabled?: string[] } }).conductor?.enabled?.includes(sid);
-  const items = (((state as unknown as { queue?: Item[] }).queue) || []).filter(item => !conductor || item.state !== 'steering');
+  const queueState = state as unknown as { queue?: Item[]; queue_manager_chat?: boolean };
+  const liveChat = conductor || queueState.queue_manager_chat;
+  const items = (queueState.queue || []).filter(item => !liveChat || item.state !== 'steering');
   if (!sid || !items.length) return null;
   const act = async (path: string, body: Record<string, unknown>) => {
     setPending(String(body.id || ''));

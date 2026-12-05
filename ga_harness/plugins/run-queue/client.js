@@ -6,7 +6,9 @@
     const [pending, setPending] = react.useState("");
     const sid = state.session_id;
     const conductor = !!sid && !!((_b = (_a = state.conductor) == null ? void 0 : _a.enabled) == null ? void 0 : _b.includes(sid));
-    const items = (state.queue || []).filter((item) => !conductor || item.state !== "steering");
+    const queueState = state;
+    const liveChat = conductor || queueState.queue_manager_chat;
+    const items = (queueState.queue || []).filter((item) => !liveChat || item.state !== "steering");
     if (!sid || !items.length) return null;
     const act = async (path, body) => {
       setPending(String(body.id || ""));

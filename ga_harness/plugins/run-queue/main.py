@@ -122,6 +122,7 @@ def apply(ctx, config):
             sid = data.get("session_id")
             if sid:
                 data["queue"] = _public(sid)
+                data["queue_manager_chat"] = _manager_chat(sid)
         except Exception:
             pass
         return nxt(data) if nxt else data
@@ -160,7 +161,13 @@ def apply(ctx, config):
                 pass  # stays queued; sent when the run ends
         return {"item": {"id": item["id"]}}
 
+    def _manager_chat(sid):
+        match = ctx.get("global_manager.is_manager")
+        return bool(callable(match) and match(sid))
+
     def _auto_steer(sid):
+        if _manager_chat(sid):
+            return True
         mode = ctx.get("conductor.mode")
         try:
             return bool(mode is not None and mode.enabled(sid))
