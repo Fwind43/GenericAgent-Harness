@@ -4,6 +4,15 @@ button[data-gah-plugin="global-manager"] {
   border-radius: 6px; cursor: pointer;
 }
 button[data-gah-plugin="global-manager"][aria-pressed="true"] { color: var(--accent); }
+/* The global manager delegates across projects. Only project chats need scope pickers. */
+[data-slot="composer-top"]:has(> .gah-manager-board:not([hidden])) :is(.gah-scope-pick, .gah-scope-dir) {
+  display: none;
+}
+body:has(.gah-manager-board:not([hidden])) :is(.gah-chat-head .gah-mode, .new-chat-bar, footer > .gah-stats, footer > .hint, #thread .empty > *) { display: none; }
+body:has(.gah-manager-board:not([hidden])) #thread .empty::before { content: '有什么要交给总管？'; }
+html:lang(en) body:has(.gah-manager-board:not([hidden])) #thread .empty::before { content: 'What would you like the manager to handle?'; }
+.gah-manager-message > .talk-say + .talk-say { margin-block-start: .75em; }
+.gah-manager-pending { color: var(--muted); font-size: .9em; }
 .gah-manager-board { min-width: 0; color: var(--text); font-size: 13px; }
 .gah-manager-board summary { padding: 6px 0; cursor: pointer; }
 .gah-manager-board ul { max-height: 32vh; overflow: auto; list-style: none; padding: 0; margin: 0; }

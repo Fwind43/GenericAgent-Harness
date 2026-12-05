@@ -17,11 +17,73 @@ window.GAH.define('global-manager', api => {
   const heading = panel.appendChild(el('summary'));
   const list = panel.appendChild(el('ul'));
   let manager = '', current = '', version = 0, opening = false;
+  const { React, Slot } = window.GAH;
+  const h = React.createElement;
+  const listeners = new Set();
+  const subscribe = listener => { listeners.add(listener); return () => listeners.delete(listener); };
+  const active = () => !!manager && manager === api.state()?.session_id;
+  let savedPlaceholder;
   const sync = () => {
     current = api.state()?.session_id || '';
-    panel.hidden = !manager || current !== manager;
+    panel.hidden = !active();
     launch.setAttribute('aria-pressed', String(!panel.hidden));
+    const input = document.querySelector('#form #input');
+    if (input && active()) {
+      savedPlaceholder ??= input.placeholder;
+      input.placeholder = T('给总管发消息…', 'Message the manager…');
+    } else if (input && savedPlaceholder !== undefined) {
+      input.placeholder = savedPlaceholder;
+      savedPlaceholder = undefined;
+    }
+    listeners.forEach(listener => listener());
   };
+  api.cleanup(() => { manager = ''; sync(); });
+
+  function Markdown({ text }) {
+    const ref = React.useRef(null);
+    React.useLayoutEffect(() => { window.GAHOutput.setMarkdown(ref.current, text); }, [text]);
+    return h('div', { className: 'body talk-say', ref });
+  }
+  function ManagerMessage({ message, last, children }) {
+    const selected = React.useSyncExternalStore(subscribe, active);
+    if (!selected) return children;
+    if (message.role !== 'assistant') {
+      // A project report starts a manager turn. Its user-facing version is the manager's reply.
+      return message.source === 'global-manager' ? null : children;
+    }
+    const turns = message.turns || [];
+    const final = turns.at(-1);
+    const parts = [];
+    const steers = (message.notes || []).filter(note => note.kind === 'steer' && note.text);
+    const addSteer = (note, i) => parts.push(h('div', { key: `steer-${i}`, className: 'talk-user' }, h('div', { className: 'body' }, note.text)));
+    const running = message.status === 'running';
+    const failed = message.status === 'error' || message.status === 'aborted';
+    turns.forEach((turn, i) => {
+      const tools = turn.tools || [];
+      // Only the parsed reply is speech. A tool turn's planning and receipts belong in the trace.
+      if (turn.reply?.trim() && !tools.length) parts.push(h(Markdown, { key: `reply-${i}`, text: turn.reply }));
+      tools.forEach((tool, j) => {
+        const ask = window.GAHOutput.askUserPayload(tool.name, tool.args, tool.data);
+        if (!ask?.question || (tool.status === 'done' && !tool.ok)) return;
+        parts.push(h(Markdown, { key: `ask-${i}-${j}`, text: ask.question }));
+        if (!failed && last && turn === final && ask.candidates?.length) {
+          parts.push(h('div', { key: `options-${i}-${j}`, className: 'ask-candidates' }, ask.candidates.map((option, k) =>
+            h('button', { key: k, type: 'button', className: 'ask-candidate', onClick: () => host.emit('draft', option) }, option))));
+        }
+      });
+      steers.forEach((note, index) => { if (note.turn === turn.turn) addSteer(note, index); });
+    });
+    steers.forEach((note, index) => { if (!turns.some(turn => turn.turn === note.turn)) addSteer(note, index); });
+    if (!turns.length && !running && message.text?.trim()) parts.push(h(Markdown, { key: 'legacy', text: message.text }));
+    if (failed) parts.push(h('div', { key: 'status', className: `status ${message.status}` },
+      message.error || (message.status === 'aborted' ? T('已停止', 'Stopped') : T('回复失败', 'Reply failed'))));
+    if (message.status === 'interrupted') parts.push(h('div', { key: 'interrupted', className: 'status' }, T('回复已中断', 'Reply interrupted')));
+    if (!parts.length && running && last) return h('div', { className: 'gah-manager-pending', role: 'status' }, T('总管正在回复…', 'The manager is replying…'));
+    if (!parts.length) return null;
+    return h('div', { className: 'msg assistant gah-manager-message', 'aria-label': T('GAH 总管', 'GAH Manager') },
+      parts, h(Slot, { name: 'message.actions', props: { message } }), h(Slot, { name: 'message.footer', props: { message } }));
+  }
+  api.slots.wrap('message', ManagerMessage);
   async function select(sid, title) {
     const release = api.beginSessionSwitch({ id: sid, title });
     try {
