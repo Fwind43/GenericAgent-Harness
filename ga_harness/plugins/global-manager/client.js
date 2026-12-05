@@ -1,7 +1,7 @@
 window.GAH.define('global-manager', api => {
   const { T, pages, host } = window.GAH;
   const statuses = {
-    queued: T('已排队', 'Queued'), running: T('执行中', 'Running'), awaiting_report: T('待项目回报', 'Awaiting report'),
+    queued: T('已排队', 'Queued'), running: T('执行中', 'Running'), awaiting_report: T('待回报', 'Awaiting report'),
     waiting: T('等你决定', 'Needs decision'), reported: T('已回报', 'Reported'), failed: T('失败', 'Failed'),
   };
   const el = (tag, text) => {
@@ -110,12 +110,12 @@ window.GAH.define('global-manager', api => {
       manager = data.session_id;
       const waiting = data.items.filter(item => item.status === 'waiting').length;
       launch.textContent = T('GAH 总管', 'GAH Manager') + (waiting ? ` · ${waiting}` : '');
-      heading.textContent = `${T('项目委托', 'Commissions')} · ${data.items.length}` + (waiting ? ` · ${waiting} ${T('项等你决定', 'need a decision')}` : '');
+      heading.textContent = `${T('委托任务', 'Assignments')} · ${data.items.length}` + (waiting ? ` · ${waiting} ${T('项等你决定', 'need a decision')}` : '');
       list.replaceChildren();
-      if (!data.items.length) list.append(el('li', T('暂无项目委托。', 'No project commissions yet.')));
+      if (!data.items.length) list.append(el('li', T('暂无委托任务。', 'No assignments yet.')));
       for (const item of data.items) {
         const row = el('li');
-        const link = el('button', `${item.project_name} › ${item.title}`);
+        const link = el('button', item.project_name ? `${item.project_name} › ${item.title}` : item.title);
         link.type = 'button';
         link.onclick = () => select(item.session_id, item.title).catch(err => api.notice(String(err)));
         row.append(link, el('span', statuses[item.status] || item.status));

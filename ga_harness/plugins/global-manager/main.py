@@ -61,14 +61,19 @@ def apply(ctx, config):
                 (dict(i) for i in items.values()), key=lambda i: i["updated"], reverse=True)}
 
     def route(body):
-        project_id, title, goal = text(body, "project_id", 120), text(body, "title", 100), text(body, "goal", 12000)
-        project = next((p for p in projects.projects() if p["id"] == project_id), None)
-        if project is None:
-            raise ValueError("unknown project; list projects first")
+        title, goal = text(body, "title", 100), text(body, "goal", 12000)
+        project_id = body.get("project_id", "")
+        project_name = ""
+        if project_id != "":
+            project_id = text(body, "project_id", 120)
+            project = next((p for p in projects.projects() if p["id"] == project_id), None)
+            if project is None:
+                raise ValueError("unknown project; list projects first")
+            project_name = project["name"]
         # Never take over a user's ordinary chat or share a reporting identity across commissions.
         sid = sessions.create(title=title, project_id=project_id, select=False)["id"]
         ident = uuid.uuid4().hex[:16]
-        item = {"id": ident, "title": title, "project_id": project_id, "project_name": project["name"],
+        item = {"id": ident, "title": title, "project_id": project_id, "project_name": project_name,
                 "session_id": sid, "status": "queued", "summary": "", "updated": time.time(), "run_id": ""}
         items[ident] = item
         enqueue("assign", item, goal)
@@ -142,7 +147,7 @@ def apply(ctx, config):
                               "or ask the reported question. Do not initiate other work from this report.\n"
                               + json.dumps(context, ensure_ascii=False) + "\n" + entry["message"])
                 else:
-                    if not mode.enabled(sid):
+                    if item["project_id"] and not mode.enabled(sid):
                         mode.toggle(sid, True)
                     prompt = "[GAH manager commission " + item["id"] + "]\n" + entry["message"]
                 record = runs.start(prompt, session_id=sid, source=SOURCE, request_id=entry["id"])
