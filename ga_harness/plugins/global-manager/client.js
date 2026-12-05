@@ -9,7 +9,8 @@ window.GAH.define('global-manager', api => {
     if (text !== undefined) node.textContent = text;
     return node;
   };
-  const launch = api.slot('sidebar-foot', el('button', T('GAH 总管', 'GAH Manager')));
+  const launchLabel = () => T('GAH 总管（实验性）', 'GAH Manager (Experimental)');
+  const launch = api.slot('sidebar-foot', el('button', launchLabel()));
   launch.type = 'button';
   const panel = api.slot('composer-top', el('details'));
   panel.className = 'gah-manager-board';
@@ -109,7 +110,7 @@ window.GAH.define('global-manager', api => {
       if (token !== version || api.signal.aborted) return;
       manager = data.session_id;
       const waiting = data.items.filter(item => item.status === 'waiting').length;
-      launch.textContent = T('GAH 总管', 'GAH Manager') + (waiting ? ` · ${waiting}` : '');
+      launch.textContent = launchLabel() + (waiting ? ` · ${waiting}` : '');
       heading.textContent = `${T('委托任务', 'Assignments')} · ${data.items.length}` + (waiting ? ` · ${waiting} ${T('项等你决定', 'need a decision')}` : '');
       list.replaceChildren();
       if (!data.items.length) list.append(el('li', T('暂无委托任务。', 'No assignments yet.')));
