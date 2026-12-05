@@ -112,7 +112,7 @@ window.GAH.define('global-manager', api => {
       launch.textContent = T('GAH 总管', 'GAH Manager') + (waiting ? ` · ${waiting}` : '');
       heading.textContent = `${T('项目委托', 'Commissions')} · ${data.items.length}` + (waiting ? ` · ${waiting} ${T('项等你决定', 'need a decision')}` : '');
       list.replaceChildren();
-      if (!data.items.length) list.append(el('li', T('在下方说明目标和项目，总管会把工作交给对应的指挥家。', 'Tell the manager which project and what you need.')));
+      if (!data.items.length) list.append(el('li', T('暂无项目委托。', 'No project commissions yet.')));
       for (const item of data.items) {
         const row = el('li');
         const link = el('button', `${item.project_name} › ${item.title}`);
