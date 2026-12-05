@@ -140,6 +140,10 @@ name = "conductor-reflect"
 [[plugins]]
 name = "conductor"
 
+# One durable coordinator above the per-project conductors.
+[[plugins]]
+name = "global-manager"
+
 # swarm mode: a coordinator builds a team of member sessions that talk on a shared
 # message board (@mentions wake teammates); toggled per session from the web UI or /swarm
 [[plugins]]

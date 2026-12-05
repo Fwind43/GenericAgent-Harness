@@ -467,7 +467,7 @@ def apply(ctx, config):
                 continue
             ctx.scope.add(tools.register(schema, handler_for(op, name)))
         ctx.scope.add(tools.register(SAY_TOOL, say))
-        mine = set(TOOLS) | set(KEEP) | {"conductor_say"}
+        mine = set(TOOLS) | set(KEEP) | {"conductor_say", "manager_report"}
         for name in tools.names():
             if name and name not in mine:
                 ctx.scope.add(tools.disable(name))

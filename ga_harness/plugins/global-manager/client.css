@@ -1,0 +1,13 @@
+button[data-gah-plugin="global-manager"] {
+  width: 100%; padding: 6px 10px; text-align: start; font: inherit;
+  color: var(--text); background: var(--surface); border: 1px solid var(--border);
+  border-radius: 6px; cursor: pointer;
+}
+button[data-gah-plugin="global-manager"][aria-pressed="true"] { color: var(--accent); }
+.gah-manager-board { min-width: 0; color: var(--text); font-size: 13px; }
+.gah-manager-board summary { padding: 6px 0; cursor: pointer; }
+.gah-manager-board ul { max-height: 32vh; overflow: auto; list-style: none; padding: 0; margin: 0; }
+.gah-manager-board li { border-top: 1px solid var(--border); padding: 6px 0; overflow-wrap: anywhere; }
+.gah-manager-board li button { border: 0; padding: 0; background: none; color: var(--accent); font: inherit; text-align: start; cursor: pointer; }
+.gah-manager-board li span { margin-inline-start: 8px; color: var(--muted); }
+.gah-manager-board li p { white-space: pre-wrap; margin: 4px 0; }

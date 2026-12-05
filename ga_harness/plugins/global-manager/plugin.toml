@@ -1,0 +1,6 @@
+name = "global-manager"
+category = "extension"
+entry = "main:apply"
+description = "One persistent manager chat for project commissions and decisions."
+description_zh = "在固定的总管会话中跨项目派工、接收回报并回复待决问题。"
+inject = ["web.host", "sessions", "runs", "workspaces", "conductor.mode"]

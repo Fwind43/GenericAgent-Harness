@@ -1,0 +1,7 @@
+name = "global-manager-worker"
+category = "core"
+entry = "main:apply"
+description = "Session-scoped tools for the global manager and its project conductors."
+description_zh = "仅为总管和受委托的项目指挥家提供对应角色的工具。"
+inject = ["ga.tools"]
+worker_only = true
