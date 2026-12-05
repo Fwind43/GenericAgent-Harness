@@ -428,7 +428,9 @@ def apply(ctx, config):
     def say(handler, args, response):
         # Display-only: the UI and channels read the text from the tool call itself.
         text = str((args or {}).get("text") or "").strip()
-        return "Shown to the user. Keep working." if text else "Error: text is empty."
+        msg = "Shown to the user. Keep working." if text else "Error: text is empty."
+        StepOutcome = importlib.import_module("agent_loop").StepOutcome
+        return StepOutcome(msg, next_prompt=msg + "\n")
     say.__name__ = "conductor_say"
 
     def setup():
