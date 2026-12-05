@@ -1,7 +1,17 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { host, useHost, T, defineReact, pages, ProcessLog, ViewPanel, type HostState, type Message, type PluginAPI } from '@gah/sdk';
 
+type ReceiptState = 'pending' | 'received' | 'unused' | 'unconfirmed';
+function receiptLabel(state: ReceiptState) {
+  switch (state) {
+    case 'pending': return T('待子任务接收', 'Awaiting task receipt');
+    case 'received': return T('子任务已接收', 'Received by task');
+    case 'unused': return T('子任务未接收', 'Unused by task');
+    case 'unconfirmed': return T('运行结束，接收未确认', 'Run ended without confirmation');
+  }
+}
 type Task = {
+  instructions?: { id: string; preview: string; state: ReceiptState }[];
   id: string; title: string; status: string; review?: string | null; basis?: string | null;
   resolved?: boolean; child: string; run_id?: string | null; objective: string;
   result?: string; error?: string; runs?: number; model?: string | null; effort?: string | null;
@@ -145,6 +155,12 @@ function TaskRow({ task, busy, act, enter, load }: {
       {open ? (
         <div className="gah-cd-body">
           <div className="gah-cd-field"><b>{T('\u76ee\u6807', 'Objective')}</b><p>{text.objective}</p></div>
+          {task.instructions?.length ? <div className="gah-cd-field">
+            <b>{T('最近的追加要求', 'Recent instructions')}</b>
+            {task.instructions.map(item => <p key={item.id}>
+              {item.preview} <span className="gah-cd-tag">{receiptLabel(item.state)}</span>
+            </p>)}
+          </div> : null}
           {task.metrics ? <div className="gah-cd-meta">{T('\u672c\u6b21\u8fd0\u884c ', 'Last run')}{task.metrics.seconds == null ? '' : `${task.metrics.seconds.toFixed(1)}s \u00b7 `}{task.metrics.turns ?? 0} {T('\u8f6e', 'turns')} {'\u00b7'} {task.metrics.usage?.input ?? 0} in / {task.metrics.usage?.output ?? 0} out</div> : null}
           {task.failure_kind ? <div className="gah-cd-field error"><p>{task.failure_kind}{task.retryable ? T('\uff08\u53ef\u91cd\u8bd5\u7684\u57fa\u7840\u8bbe\u65bd\u6545\u969c\uff09', ' (retryable infrastructure failure)') : ''}</p></div> : null}
           {text.result ? <div className="gah-cd-field"><b>{T('\u7ed3\u679c', 'Result')}</b><p>{text.result}</p></div> : null}

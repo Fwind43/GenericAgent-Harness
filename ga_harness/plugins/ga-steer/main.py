@@ -84,7 +84,8 @@ def apply(ctx, config):
         state["pending_history"].extend(items)
         ids = [item["id"] for item in items]
         # ``turn`` is the GA turn whose end delivered the text; the note belongs after it.
-        notes = [{"kind": "steer", "text": item["text"], **({"turn": turn} if isinstance(turn, int) else {})}
+        notes = [{"kind": "steer", "text": item["text"], "data": {"steer_id": item["id"]},
+                  **({"turn": turn} if isinstance(turn, int) else {})}
                  for item in items]
         # ``notes`` asks the host to show the delivered text in the transcript.
         return {"ids": ids, "notes": notes}

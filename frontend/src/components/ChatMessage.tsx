@@ -276,6 +276,11 @@ function spokenText(text: string): string {
   // Keep the spoken summary and body, without exposing their leading protocol wrapper.
   return text.replace(/^\s*<summary>([\s\S]*?)<\/summary>\s*/, (_, summary: string) => summary.trim() + '\n\n');
 }
+function SteerBubble({ text, received }: { text: string; received: boolean }) {
+  return <div className="talk-user"><div className="body">{text}</div>
+    <small>{received ? T('指挥家已接收', 'Received by conductor') : T('待指挥家接收', 'Awaiting conductor receipt')}</small>
+  </div>;
+}
 type TalkItem = { at: number; order: number; key: string; node: ReactNode; user?: boolean };
 function talkItems(m: Message, turns: Turn[], running: boolean, awaiting: boolean): TalkItem[] {
   const items: TalkItem[] = [];
@@ -300,7 +305,7 @@ function talkItems(m: Message, turns: Turn[], running: boolean, awaiting: boolea
     const at = typeof note.turn === 'number' ? note.turn : Infinity;
     const user = note.kind === 'steer' && !!note.text && !note.text.startsWith(SWARM_HEAD);
     items.push({ at, order: 3, key: `note-${i}`, user, node: user
-      ? <div className="talk-user"><div className="body">{note.text}</div></div> : <Note note={note} /> });
+      ? <SteerBubble text={note.text} received /> : <Note note={note} /> });
   });
   const fin = turns.at(-1);
   // The closing reply often repeats the last conductor_say; skip it then.
@@ -393,11 +398,12 @@ const MessageView = memo(function MessageView({ message: m, last }: { message: M
   const reply = (fin ? fin.reply : m.text) || '';
   const awaiting = last && finalQuestion;
   const talk = conductorChat || turns.some(t => t.tools.some(tool => tool.name === SAY_TOOL));
-  const items = talk && m.role === 'assistant' && turns.length ? talkItems(m, turns, running, awaiting) : null;
+  const items = talk && m.role === 'assistant' && (turns.length > 0 || running) ? talkItems(m, turns, running, awaiting) : null;
   // In a conductor chat a message sent mid-run shows at once; steering it in is background work.
   if (items && conductorChat && running && last) (queue ?? []).forEach(q => {
-    if (q.state === 'steering' && q.text) items.push({ at: Infinity, order: 4, key: `queued-${q.id}`, user: true,
-      node: <div className="talk-user"><div className="body">{q.text}</div></div> });
+    const received = m.notes?.some(note => note.kind === 'steer' && (note.data as { steer_id?: string } | null)?.steer_id === q.id);
+    if (!received && q.state === 'steering' && q.text) items.push({ at: Infinity, order: 4, key: `queued-${q.id}`, user: true,
+      node: <SteerBubble text={q.text} received={false} /> });
   });
   // No bubble until the agent actually says something; the work itself lives in the workbench.
   if (items && !items.length && m.status !== 'aborted' && m.status !== 'error') return null;

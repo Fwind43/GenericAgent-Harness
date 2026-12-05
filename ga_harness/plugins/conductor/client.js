@@ -1,5 +1,17 @@
 (function(jsxRuntime, react, sdk) {
   "use strict";
+  function receiptLabel(state) {
+    switch (state) {
+      case "pending":
+        return sdk.T("待子任务接收", "Awaiting task receipt");
+      case "received":
+        return sdk.T("子任务已接收", "Received by task");
+      case "unused":
+        return sdk.T("子任务未接收", "Unused by task");
+      case "unconfirmed":
+        return sdk.T("运行结束，接收未确认", "Run ended without confirmation");
+    }
+  }
   const REFLECT_TERMINAL = /* @__PURE__ */ new Set(["done", "stopped", "error", "interrupted"]);
   const REFLECT_STATUS = {
     starting: ["启动中", "Starting"],
@@ -79,7 +91,7 @@
     return { data, sid, busy, run, load };
   }
   function TaskRow({ task, busy, act, enter, load }) {
-    var _a, _b, _c, _d;
+    var _a, _b, _c, _d, _e;
     const [open, setOpen] = react.useState(false);
     const [full, setFull] = react.useState(null);
     const stamp = [task.id, task.status, task.review || "", task.runs || 0, ((_a = task.result) == null ? void 0 : _a.length) || 0, ((_b = task.basis) == null ? void 0 : _b.length) || 0, task.result_complete, task.result_source].join("|");
@@ -128,6 +140,14 @@
           /* @__PURE__ */ jsxRuntime.jsx("b", { children: sdk.T("目标", "Objective") }),
           /* @__PURE__ */ jsxRuntime.jsx("p", { children: text.objective })
         ] }),
+        ((_c = task.instructions) == null ? void 0 : _c.length) ? /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-cd-field", children: [
+          /* @__PURE__ */ jsxRuntime.jsx("b", { children: sdk.T("最近的追加要求", "Recent instructions") }),
+          task.instructions.map((item) => /* @__PURE__ */ jsxRuntime.jsxs("p", { children: [
+            item.preview,
+            " ",
+            /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-cd-tag", children: receiptLabel(item.state) })
+          ] }, item.id))
+        ] }) : null,
         task.metrics ? /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-cd-meta", children: [
           sdk.T("本次运行 ", "Last run"),
           task.metrics.seconds == null ? "" : `${task.metrics.seconds.toFixed(1)}s · `,
@@ -137,9 +157,9 @@
           " ",
           "·",
           " ",
-          ((_c = task.metrics.usage) == null ? void 0 : _c.input) ?? 0,
+          ((_d = task.metrics.usage) == null ? void 0 : _d.input) ?? 0,
           " in / ",
-          ((_d = task.metrics.usage) == null ? void 0 : _d.output) ?? 0,
+          ((_e = task.metrics.usage) == null ? void 0 : _e.output) ?? 0,
           " out"
         ] }) : null,
         task.failure_kind ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-cd-field error", children: /* @__PURE__ */ jsxRuntime.jsxs("p", { children: [

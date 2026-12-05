@@ -427,6 +427,13 @@ def apply(ctx, config):
                                         "model", "model_key", "effort", "workspace", "reused_from", "stage",
                                         "result_complete", "result_source", "failure_kind", "retryable",
                                         "metrics", "total_metrics")}
+        if task.get("instructions"):
+            # A run may also be reconciled after a host restart or superseded by a follow-up.
+            out["instructions"] = [
+                {**item, "state": "unconfirmed"}
+                if item["state"] == "pending" and (task["status"] != "running" or item["run_id"] != task.get("run_id"))
+                else dict(item) for item in task["instructions"]
+            ]
         out["result_truncated"] = bool(not full and (task.get("archived") or len(task.get("result") or "") > RESULT_LIMIT))
         if task.get("archived") and not full:
             out["partial"] = True
@@ -772,12 +779,18 @@ def apply(ctx, config):
             if model or effort:
                 raise RuntimeError("the task is running; its model can only change for a follow-up run "
                                    "after it finishes (or cancel it first)")
+            receipt_id = "c" + uuid.uuid4().hex
             try:
-                ok = runs.push(task["run_id"], "steer", {"id": "c" + uuid.uuid4().hex[:10], "text": text})
+                ok = runs.push(task["run_id"], "steer", {"id": receipt_id, "text": text})
             except Exception:
                 ok = False
             if ok:
-                return {"delivered": "steered into the running task at its next turn boundary"}
+                receipts = task.setdefault("instructions", [])
+                receipts.append({"id": receipt_id, "run_id": task["run_id"], "state": "pending",
+                                 "preview": text[:160] + ("…" if len(text) > 160 else "")})
+                del receipts[:-8]
+                return {"task_id": task["id"], "title": task["title"], "receipt_id": receipt_id,
+                        "delivery_state": "pending", "delivered": "queued for the task's next turn"}
             raise RuntimeError("the running task could not take the instruction; retry after it finishes")
         if sum(t["status"] == "running" for t in _children(parent)) >= _max_running(parent):
             raise RuntimeError(f"{_max_running(parent)} tasks are already running; send this "
@@ -1632,6 +1645,22 @@ def apply(ctx, config):
                      if t["status"] in TERMINAL and not t.get("acked") and not t.get("notified")]
             return min(times) if times else None
 
+    def on_instruction_event(data, nxt=None):
+        name = data.get("name")
+        if name in ("plugin.steer.applied", "plugin.steer.unused"):
+            state = "received" if name == "plugin.steer.applied" else "unused"
+            ids = (data.get("data") or {}).get("ids") or []
+            updated = False
+            with lock:
+                task = _task_of_child(data.get("session_id"))
+                for item in (task or {}).get("instructions", []):
+                    if item["run_id"] == data.get("run_id") and item["id"] in ids and item["state"] == "pending":
+                        item["state"] = state
+                        updated = True
+            if updated:
+                _publish()
+        return nxt(data) if nxt else None
+
     def on_finished(data, nxt=None):
         try:
             sid, run_id = data.get("session_id"), data.get("run_id")
@@ -1753,6 +1782,7 @@ def apply(ctx, config):
     ctx.provide("conductor.mode", SimpleNamespace(
         enabled=is_enabled, toggle=set_enabled, active=is_active, set_active=set_active_mode,
         reflect=is_reflect, set_reflect=set_reflect_mode))
+    ctx.on("run.event", on_instruction_event)
     ctx.on("run.finished", on_finished)
     script, style = HERE / "client.js", HERE / "client.css"
     ctx.scope.add(host.register("conductor", script=script if script.is_file() else None,

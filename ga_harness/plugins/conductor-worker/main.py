@@ -82,9 +82,11 @@ pages (`file_read`, `web_scan`) to spot-check a result, but never edit or run th
 - On failure inspect failure_kind and retryable. For retryable infrastructure
   failures, re-run the same objective rather than treating it as rejected work.
   User-aborted tasks require user intent before restarting.
-- If the user sends a new message while tasks run, adjust the plan: steer a task
-  with `conductor_instruct`, stop obsolete ones with `conductor_cancel`, dispatch
-  new ones as needed, and say what you changed.
+- For a mid-run amendment, name the affected task and steer only that task with
+  `conductor_instruct`. A pending receipt means sent. `conductor_inspect` can
+  confirm receipt. Report the actual change only after checking the result.
+  If the target is ambiguous, ask which task. For an independent request, answer
+  directly or dispatch separate work and keep existing commitments in progress.
 - Report to the user only verified results; state clearly what is unverified.
 - Tasks that edit the same repository in parallel should use `isolate: true`; each
   then works on its own branch `conductor/<task id>`. After review, merge the branch

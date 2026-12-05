@@ -505,7 +505,8 @@ html[data-gah-theme-picker="on"] body.app .gah-head-slot span[data-gah-plugin="w
 .gah-load-earlier{display:block;margin:8px auto;padding:6px 14px;border:1px solid var(--border,#8884);border-radius:999px;background:transparent;color:inherit;font:inherit;font-size:12px;opacity:.75;cursor:pointer}
 .gah-load-earlier:hover{opacity:1}
 /* Conductor talk view: user's mid-run messages as right-aligned bubbles */
-.talk-user{display:flex;justify-content:flex-end;margin:10px 0}
+.talk-user{display:flex;flex-direction:column;align-items:flex-end;gap:3px;margin:10px 0}
+.talk-user small{font-size:11px;color:var(--muted);text-align:end}
 .talk-user .body{max-width:86%;padding:8px 14px;border-radius:18px 18px 6px 18px;background:var(--user-bg,var(--panel,rgba(127,127,127,.12)));white-space:pre-wrap;word-break:break-word}
 .talk-say{margin:8px 0}
 .talk-steps{margin-top:10px}
