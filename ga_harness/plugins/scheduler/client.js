@@ -451,20 +451,24 @@
     ) });
     return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sched", children: [
       /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sched-bar", children: [
-        /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sched-muted", children: data && /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
+        /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sched-muted", children: data && !data.missing_root && /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
           sdk.T("任务目录：", "Tasks folder: "),
           /* @__PURE__ */ jsxRuntime.jsx("code", { children: data.tasks_dir }),
           !data.enabled && /* @__PURE__ */ jsxRuntime.jsx("b", { className: "gah-sched-warn", children: sdk.T("（插件设置里已关闭调度）", " (scheduling is off in plugin settings)") })
         ] }) }),
         /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sched-actions", children: [
-          /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "primary", onClick: () => setEditing("new"), children: sdk.T("新建任务", "New task") }),
+          /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "primary", disabled: !data || !!data.missing_root, onClick: () => setEditing("new"), children: sdk.T("新建任务", "New task") }),
           /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", onClick: load, children: sdk.T("刷新", "Refresh") })
         ] })
       ] }),
       /* @__PURE__ */ jsxRuntime.jsx(DefaultsBar, { api, setError }),
       error && /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sched-error", children: error }),
       !data && !error && /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sched-empty", children: sdk.T("加载中…", "Loading…") }),
-      data && !data.tasks.length && /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sched-empty", children: sdk.T("还没有任务。", "No tasks yet.") }),
+      (data == null ? void 0 : data.missing_root) && /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sched-empty", children: sdk.T(
+        "尚未设置 GenericAgent 目录，定时任务暂不可用。请在设置中指定 GenericAgent 目录（或在插件设置里填写任务目录），设置后会自动生效。",
+        "No GenericAgent folder is set, so scheduled tasks are unavailable. Set the GenericAgent folder in Settings (or the Tasks folder in plugin settings); it takes effect automatically."
+      ) }),
+      data && !data.missing_root && !data.tasks.length && /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sched-empty", children: sdk.T("还没有任务。", "No tasks yet.") }),
       data && data.tasks.length > 0 && /* @__PURE__ */ jsxRuntime.jsxs("table", { className: "gah-sched-table gah-sched-tasks", children: [
         /* @__PURE__ */ jsxRuntime.jsx("thead", { children: /* @__PURE__ */ jsxRuntime.jsxs("tr", { children: [
           /* @__PURE__ */ jsxRuntime.jsx("th", { children: sdk.T("任务", "Task") }),

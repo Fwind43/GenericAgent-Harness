@@ -153,3 +153,29 @@ def test_prompt_marks_harness_as_scheduler():
     assert sched.HARNESS_NOTE in text and "reflect/scheduler.py" in sched.HARNESS_NOTE
     assert text.index("[报告路径] R.md") < text.index(sched.HARNESS_NOTE) < text.index("do it")
     assert text.endswith("完成后将执行报告写入 R.md。")
+
+
+def test_no_ga_root_stays_idle_then_picks_folder_up(tmp_path, monkeypatch):
+    monkeypatch.setattr(sched.paths, "home", lambda: tmp_path / "home")
+    monkeypatch.delenv("GA_ROOT", raising=False)
+    from ga_harness import launcher
+    root = {"value": None}
+    monkeypatch.setattr(launcher, "resolve_ga_root", lambda _=None: root["value"])
+    frontend = _Frontend()
+    host = _Host(frontend)
+    ctx = _Ctx({"web.host": host, "sessions": _Sessions(), "runs": _Runs()})
+    sched.apply(ctx, {"autostart": False})   # must not raise without a GenericAgent folder
+    tick = ctx.provided["scheduler.tick"]
+    assert tick(datetime(2026, 12, 3, 8, 5)) == []
+    code, body = host.routes[("GET", "")]({})
+    assert code == 200 and body["missing_root"] is True and body["tasks"] == []
+    code, body = host.routes[("POST", "save")]({"body": {"id": "t1", "task": {}}})
+    assert code == 409 and body["missing_root"] is True
+    tasks = tmp_path / "ga" / "sche_tasks"
+    tasks.mkdir(parents=True)
+    (tasks / "t1.json").write_text(json.dumps(
+        {"schedule": "08:00", "repeat": "daily", "enabled": True, "prompt": "do it"}), encoding="utf-8")
+    root["value"] = str(tmp_path / "ga")
+    assert tick(datetime(2026, 12, 3, 8, 5)) == ["t1"]
+    code, body = host.routes[("GET", "")]({})
+    assert body["tasks_dir"] == str(tasks) and "missing_root" not in body

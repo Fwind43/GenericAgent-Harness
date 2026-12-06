@@ -153,7 +153,12 @@ class State:
         os.replace(tmp, self.path)
 
 
+NO_ROOT = ("no GenericAgent folder yet: set the GenericAgent folder in settings "
+           "(or the scheduler's tasks_dir) to use scheduled tasks")
+
+
 def _resolve_dir(config):
+    """Tasks folder, or None while no GenericAgent folder is known (fresh desktop install)."""
     if config.get("tasks_dir"):
         return Path(config["tasks_dir"]).expanduser()
     root = config.get("ga_root") or os.environ.get("GA_ROOT")
@@ -161,17 +166,32 @@ def _resolve_dir(config):
         from ga_harness import launcher
         root = launcher.resolve_ga_root(None)
     if not root:
-        raise RuntimeError("scheduler: no GenericAgent folder (ga_root / GA_ROOT) and no tasks_dir set")
+        return None
     return Path(root) / "sche_tasks"
 
 
 def apply(ctx, config):
     host, sessions, runs = ctx.get("web.host"), ctx.get("sessions"), ctx.get("runs")
-    tasks_dir = _resolve_dir(config)
-    done_dir = tasks_dir / "done"
-    state = State(paths.home() / "scheduler" / f"{paths.ga_key(str(tasks_dir))}.json")
     lock = threading.RLock()
     stop = threading.Event()
+    tasks_dir = done_dir = state = None
+
+    def _ready():
+        """Resolve the tasks folder on first use. Without a GenericAgent folder the plugin
+        stays loaded but idle, and picks the folder up once one is configured."""
+        nonlocal tasks_dir, done_dir, state
+        with lock:
+            if tasks_dir is None:
+                found = _resolve_dir(config)
+                if found is None:
+                    return False
+                state = State(paths.home() / "scheduler" / f"{paths.ga_key(str(found))}.json")
+                tasks_dir, done_dir = found, found / "done"
+                log.info("scheduler: tasks folder %s", tasks_dir)
+            return True
+
+    if not _ready():
+        log.warning("scheduler: %s; idle until then", NO_ROOT)
 
     def _cfg(name, default):
         value = config.get(name, default)
@@ -303,7 +323,7 @@ def apply(ctx, config):
 
     def tick(now=None):
         """Trigger every due task once; returns the ids started."""
-        if not _cfg("enabled", True):
+        if not _cfg("enabled", True) or not _ready():
             return []
         now = now or datetime.now()
         fired, done_files = [], _done_files()
@@ -396,6 +416,9 @@ def apply(ctx, config):
         return {k: v for k, v in task.items() if not (k in OPTIONAL and v in (None, ""))}
 
     def listing(request):
+        if not _ready():
+            return 200, {"tasks_dir": "", "enabled": bool(_cfg("enabled", True)), "tasks": [],
+                         "missing_root": True, "error": NO_ROOT}
         now, done_files, rows = datetime.now(), _done_files(), []
         for tid, task in _tasks().items():
             row = {"id": tid, "enabled": task.get("enabled") is True, "schedule": task.get("schedule"),
@@ -578,9 +601,15 @@ def apply(ctx, config):
                      "persisted": manager is not None}
 
     ctx.scope.add(ctx.provide("scheduler.tick", tick))
-    routes = {("GET", ""): listing, ("POST", "run"): run_now, ("GET", "history"): history,
-              ("GET", "output"): output, ("GET", "report"): report, ("POST", "save"): save, ("GET", "models"): models,
-              ("POST", "delete"): delete, ("POST", "defaults"): defaults}
+    def _needs_dir(route):
+        def guarded(request):
+            return route(request) if _ready() else (409, {"error": NO_ROOT, "missing_root": True})
+        return guarded
+
+    routes = {("GET", ""): listing, ("POST", "run"): _needs_dir(run_now), ("GET", "history"): _needs_dir(history),
+              ("GET", "output"): _needs_dir(output), ("GET", "report"): _needs_dir(report),
+              ("POST", "save"): _needs_dir(save), ("GET", "models"): models,
+              ("POST", "delete"): _needs_dir(delete), ("POST", "defaults"): defaults}
     ctx.scope.add(host.register("scheduler", script=HERE / "client.js", style=HERE / "client.css",
                                 order=47, routes=routes))
     ctx.scope.add(stop.set)

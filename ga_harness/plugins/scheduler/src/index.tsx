@@ -12,7 +12,7 @@ type TaskBody = { schedule?: string; repeat?: string; enabled?: boolean; prompt?
 type Row = { id: string; enabled: boolean; schedule?: string; repeat?: string; error?: string | null; last_run?: string | null;
   due?: boolean; reason?: string; state?: { last_trigger?: number; session_id?: string; run_id?: string; error?: string | null;
   report?: string; manual?: boolean } | null; run?: Run; runs?: number; running: boolean; task?: TaskBody };
-type Listing = { tasks_dir: string; enabled: boolean; tasks: Row[] };
+type Listing = { tasks_dir: string; enabled: boolean; tasks: Row[]; missing_root?: boolean };
 type Entry = { at: number; manual?: boolean; report?: string; session_id?: string; run_id?: string; error?: string | null;
   run?: Run; report_exists?: boolean };
 type Output = { session_id: string; running: boolean; run_id?: string; message: Message | null };
@@ -345,17 +345,19 @@ function Manager({ api }: { api: PluginAPI }) {
   </div>;
   return <div className="gah-sched">
     <div className="gah-sched-bar">
-      <div className="gah-sched-muted">{data && <>{T('任务目录：', 'Tasks folder: ')}<code>{data.tasks_dir}</code>
+      <div className="gah-sched-muted">{data && !data.missing_root && <>{T('任务目录：', 'Tasks folder: ')}<code>{data.tasks_dir}</code>
         {!data.enabled && <b className="gah-sched-warn">{T('（插件设置里已关闭调度）', ' (scheduling is off in plugin settings)')}</b>}</>}</div>
       <div className="gah-sched-actions">
-        <button type="button" className="primary" onClick={() => setEditing('new')}>{T('新建任务', 'New task')}</button>
+        <button type="button" className="primary" disabled={!data || !!data.missing_root} onClick={() => setEditing('new')}>{T('新建任务', 'New task')}</button>
         <button type="button" onClick={load}>{T('刷新', 'Refresh')}</button>
       </div>
     </div>
     <DefaultsBar api={api} setError={setError} />
     {error && <div className="gah-sched-error">{error}</div>}
     {!data && !error && <div className="gah-sched-empty">{T('加载中…', 'Loading…')}</div>}
-    {data && !data.tasks.length && <div className="gah-sched-empty">{T('还没有任务。', 'No tasks yet.')}</div>}
+    {data?.missing_root && <div className="gah-sched-empty">{T('尚未设置 GenericAgent 目录，定时任务暂不可用。请在设置中指定 GenericAgent 目录（或在插件设置里填写任务目录），设置后会自动生效。',
+      'No GenericAgent folder is set, so scheduled tasks are unavailable. Set the GenericAgent folder in Settings (or the Tasks folder in plugin settings); it takes effect automatically.')}</div>}
+    {data && !data.missing_root && !data.tasks.length && <div className="gah-sched-empty">{T('还没有任务。', 'No tasks yet.')}</div>}
     {data && data.tasks.length > 0 && <table className="gah-sched-table gah-sched-tasks"><thead><tr>
       <th>{T('任务', 'Task')}</th><th>{T('计划', 'Schedule')}</th><th>{T('启用', 'On')}</th><th>{T('上次运行', 'Last run')}</th>
       <th>{T('状态', 'Status')}</th><th>{T('说明', 'Note')}</th><th />
