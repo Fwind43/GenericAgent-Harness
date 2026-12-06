@@ -226,4 +226,8 @@ export function Models({ api }: { api: PluginAPI }) {
   </>;
 }
 
+Models.setup = (api: PluginAPI) => {
+  api.slots.define('web-models/picker', 'hoc');
+};
+
 defineReact('web-models', Models);

@@ -4,6 +4,13 @@ import { type PluginAPI, type HostState, type RuntimeModel, useHost, T, PluginSl
 
 const providerId = (model: RuntimeModel) => model.provider_id || model.provider || '__standalone';
 export function ModelPicker({ api }: { api: PluginAPI }) {
+  const { Slot } = api.slots;
+  return <PluginSlot api={api} name="composer">
+    <Slot name="web-models/picker"><NativeModelPicker api={api} /></Slot>
+  </PluginSlot>;
+}
+
+function NativeModelPicker({ api }: { api: PluginAPI }) {
   const { state } = useHost(), { busy, run } = useOperation(api, true);
   const [open, setOpen] = useState(false), [query, setQuery] = useState(''), [provider, setProvider] = useState('');
   const trigger = useRef<HTMLButtonElement>(null), popup = useRef<HTMLDivElement>(null), search = useRef<HTMLInputElement>(null);
@@ -52,12 +59,12 @@ export function ModelPicker({ api }: { api: PluginAPI }) {
   };
   if (!catalog) return null;
   return <>
-    <PluginSlot api={api} name="composer"><div className="gah-models">
+    <div className="gah-models">
       <button ref={trigger} type="button" className="gah-model-trigger" disabled={busy && !pending} aria-busy={!!pending || undefined} aria-haspopup="dialog" aria-controls="gah-model-picker" aria-expanded={open} onClick={() => { if (pending) return; setQuery(''); setProvider(''); setOpen(value => !value); }}>
         <span className="gah-model-name">{current?.name || current?.model || T('\u9009\u62e9\u6a21\u578b', 'Choose model')}</span>
         {effort && <span className="gah-model-effort">{shownEffort || 'default'}</span>}{queued && <span className="gah-model-queued" title={queuedText}>{T('\u5f85\u751f\u6548', 'next')}</span>}<svg className="gah-model-caret" viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M2 3.5l3 3 3-3" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" /></svg>
       </button>
-    </div></PluginSlot>
+    </div>
     {open && createPortal(<div ref={popup} popover="auto" role="dialog" aria-label={T('\u6a21\u578b\u4e0e\u601d\u8003\u5f3a\u5ea6', 'Model and reasoning effort')} id="gah-model-picker" className="gah-model-popover" onToggle={event => { if (event.newState === 'closed') setOpen(false); }} onKeyDown={event => { if (event.key === 'Escape') close(true); }}>
       <div className="gah-picker-toolbar"><input ref={search} type="search" className="gah-picker-search" value={query} placeholder={T('\u641c\u7d22\u6a21\u578b\u6216\u670d\u52a1\u5546', 'Search models or providers')} aria-label={T('\u641c\u7d22\u6a21\u578b\u6216\u670d\u52a1\u5546', 'Search models or providers')} onChange={event => setQuery(event.target.value)} />
         <div className="gah-picker-filters"><select className="gah-picker-filter" value={filter} aria-label={T('\u7b5b\u9009\u670d\u52a1\u5546', 'Filter providers')} onChange={event => setProvider(event.target.value)}><option value="">{T('\u5168\u90e8\u670d\u52a1\u5546', 'All providers')}</option>{[...groups].map(([id, group]) => <option key={id} value={id}>{group.name} ({group.count})</option>)}</select><span className="gah-picker-count">{items.length} / {catalog.items.length}</span></div>
