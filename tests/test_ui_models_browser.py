@@ -441,6 +441,9 @@ def test_loading_errors_readonly_and_busy(browser, models_app):
         pw.expect(dialog.locator(".model-layout")).to_be_visible()
         show_models(dialog)
         provider_filter(dialog).select_option("provider:beta")
+        # The filter swaps the editor asynchronously (remount by serial); wait for the
+        # beta form before typing, or the draft lands in the outgoing form and is lost.
+        pw.expect(form.get_by_label("\u663e\u793a\u540d\u79f0", exact=True)).to_have_value("Beta model")
         form.get_by_label("\u663e\u793a\u540d\u79f0", exact=True).fill("Save conflict draft")
         page.route("**/api/models/config", lambda route: pending.append(route))
         button(form, "\u4fdd\u5b58\u5e76\u751f\u6548").click()
