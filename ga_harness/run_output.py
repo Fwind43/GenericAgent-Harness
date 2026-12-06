@@ -16,7 +16,11 @@ def apply_event(messages, name, data):
     data = data if isinstance(data, dict) else {}
     if name == "assistant.metadata":
         # Only display fields belong on the response; never copy worker config.
+        # A later event (a plugin taking over the reply) updates only the keys it
+        # sends; send ``None`` explicitly to clear one.
         for key in ("model", "reasoning_effort"):
+            if key not in data:
+                continue
             value = data.get(key)
             message[key] = value.strip() if isinstance(value, str) else None
         return

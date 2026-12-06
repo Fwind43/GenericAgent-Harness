@@ -251,3 +251,16 @@ def test_failed_stream_checkpoint_keeps_the_run_alive(stores, monkeypatch):
         assert sessions.get(sid)["messages"] == live["messages"]
     finally:
         runs.close()
+
+def test_plugin_metadata_reaches_host_and_overrides_display_model():
+    from ga_harness.run_output import apply_event
+    from ga_harness.worker import EVENTS
+    assert "assistant.metadata" in EVENTS
+    messages = [{"role": "assistant", "status": "running"}]
+    apply_event(messages, "assistant.metadata", {"model": "claude-x", "reasoning_effort": "high"})
+    apply_event(messages, "assistant.metadata", {"model": " agy:gemini-4-neon ", "secret": "k"})
+    assert messages[-1]["model"] == "agy:gemini-4-neon"
+    assert messages[-1]["reasoning_effort"] == "high"
+    assert "secret" not in messages[-1]
+    apply_event(messages, "assistant.metadata", {"reasoning_effort": None})
+    assert messages[-1]["reasoning_effort"] is None

@@ -24,7 +24,10 @@ def _llm_failed(text):
     text = (text or "").strip()
     return text.startswith(LLM_ERROR_MARKS[0]) or any(mark in text[-400:] for mark in LLM_ERROR_MARKS)
 EVENTS = ("assistant.delta", "assistant.text", "tool.call", "tool.result", "turn.start", "turn.end",
-          "usage", "usage.total", "llm.start", "llm.timed", "llm.prompt")
+          "usage", "usage.total", "llm.start", "llm.timed", "llm.prompt",
+          # Plugins that take over a reply (e.g. another CLI backend) correct the
+          # message's display model after the host's initial metadata.
+          "assistant.metadata")
 # Host/UI/storage plugins must never be mounted in a worker. DEFAULT_PLUGINS are
 # the runtime infrastructure every run needs; they follow the host (mounted with
 # the host config while active there). Everything the agent can do beyond that,
