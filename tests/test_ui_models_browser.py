@@ -214,8 +214,11 @@ def test_picker_pending_error_and_busy_states(browser, models_app):
             body="event: snapshot\ndata: " + json.dumps(busy_state) + "\n\n"))
         page.reload()
         pw.expect(trigger).to_be_visible()
-        pw.expect(trigger).to_be_disabled()
+        # 0f21f5f: the picker stays usable during a run; picks are queued for the next message.
+        pw.expect(trigger).to_be_enabled()
         pw.expect(picker).to_be_hidden()
+        trigger.click()
+        pw.expect(picker.locator(".gah-picker-note")).to_be_visible()
     finally:
         page.close()
 

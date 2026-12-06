@@ -6,7 +6,7 @@ import pytest
 
 pw = pytest.importorskip("playwright.sync_api")
 
-from tests.test_ui_web_output_browser import browser, open_process, output_app, seeded_messages  # noqa: F401
+from tests.test_ui_web_output_browser import browser, output_app, seeded_messages  # noqa: F401
 
 PRELUDE = """
 const h = GAH.React.createElement;
@@ -30,8 +30,9 @@ def open_page(browser, base):
 
 
 def expand(page):
-    open_process(page)
-    page.locator(".process-log .step > summary").first.click()
+    # 0abcc7e: ordinary (non-conductor) chats fold their steps inline above the final turn.
+    page.locator(".msg.assistant .steps > summary").first.click()
+    page.locator(".msg.assistant .steps .step > summary").first.click()
 
 
 def errors(page):
