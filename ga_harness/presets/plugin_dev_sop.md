@@ -171,6 +171,9 @@ Components receive the slot props plus `children` (default content for `single`/
 
 **Plugin-defined slots**: a plugin declares its own slots with `api.slots.define("<plugin>/<slot>", kind)` and renders `window.GAH.Slot` (`{ name, props, children }`) where they appear; other plugins extend them with the same four methods. TypeScript plugins add the props type by declaration merging on `SlotMap`.
 
+Slots defined by bundled plugins:
+- `web-models/picker` (`hoc`, no props): the model picker in the composer. A chat backend with its own model list wraps it and renders its own picker in the same position, or returns `children` to keep the native one. It renders even when the native model catalog is empty. Hosts older than this slot reject the registration with `Unknown slot: web-models/picker`; catch that error and tell the user to upgrade the host instead of patching the installed host files.
+
 **Validation**: registering on an unknown slot, using the method of another kind, defining a slot outside the plugin's own `<plugin>/` prefix, or targeting a slot its owner never defined raises a notice naming the plugin as soon as it is activated. Call `define` and the registration methods synchronously in setup; all registrations are removed on disable/reload.
 
 ### 4.2 Vanilla JS Example (`client.js`)

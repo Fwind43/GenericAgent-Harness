@@ -34,6 +34,7 @@ def models_app(tmp_path):
                        "apikey": "synthetic-" + protocol})
     rt, fe, off, base = _start(tmp_path)
     fe.models = store
+    store.frontend = fe
     store.agent.history = []
     fe.ctx.provide("ga.agent", store.agent)
     fe.sessions = Sessions(store.agent, tmp_path / "picker-sessions.sqlite3")
@@ -450,5 +451,84 @@ def test_loading_errors_readonly_and_busy(browser, models_app):
         pw.expect(form.get_by_label("\u663e\u793a\u540d\u79f0", exact=True)).to_have_value("Save conflict draft")
         pw.expect(provider_filter(dialog)).to_have_value("provider:beta")
         assert store.source.file.read_bytes() == original
+    finally:
+        page.close()
+
+
+# A third-party chat backend takes over the picker position through the `web-models/picker` slot.
+BACKEND = """(function () {
+const h = GAH.React.createElement;
+GAH.define('alt-backend', api => {
+  api.slots.wrap('web-models/picker', props => {
+    const [on, setOn] = GAH.React.useState(!!window.__altOn);
+    GAH.React.useEffect(() => {
+      const sync = () => setOn(!!window.__altOn);
+      window.addEventListener('alt-toggle', sync);
+      return () => window.removeEventListener('alt-toggle', sync);
+    }, []);
+    return on ? h('button', {type: 'button', className: 'x-alt-picker'}, 'alt-model') : props.children;
+  });
+  window.__altReady = true;
+});})();
+"""
+
+
+def register_backend(fe, tmp_path):
+    script = tmp_path / "alt-backend.js"
+    script.write_text(BACKEND, encoding="utf-8")
+    return fe.web.register("alt-backend", script=script, order=5)
+
+
+def toggle_backend(page, on):
+    page.evaluate("on => { window.__altOn = on; window.dispatchEvent(new Event('alt-toggle')); }", on)
+
+
+def test_picker_slot_lets_a_backend_take_over_and_hand_back(browser, models_app, tmp_path):
+    store, base = models_app
+    remove = register_backend(store.frontend, tmp_path)
+    page = browser.new_page(viewport={"width": 1280, "height": 844}, locale="zh-CN")
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    try:
+        page.goto(base)
+        page.wait_for_function("() => window.__altReady")
+        native, alt = page.locator(".gah-model-trigger"), page.locator(".x-alt-picker")
+        # Wrapped but passing children through: the native picker is unchanged.
+        pw.expect(native).to_be_visible()
+        pw.expect(alt).to_have_count(0)
+        native.click()
+        pw.expect(page.locator(".gah-model-popover")).to_be_visible()
+        page.keyboard.press("Escape")
+        toggle_backend(page, True)
+        pw.expect(alt).to_be_visible()
+        pw.expect(native).to_have_count(0)
+        assert alt.evaluate("n => !!n.closest('.gah-slot[data-slot=\"composer\"]')")
+        toggle_backend(page, False)
+        pw.expect(native).to_be_visible()
+        pw.expect(alt).to_have_count(0)
+        pw.expect(page.locator("#notice")).not_to_contain_text("alt-backend")
+        assert errors == []
+        # Disabling the backend plugin while it owns the position restores the native picker.
+        toggle_backend(page, True)
+        pw.expect(alt).to_be_visible()
+        remove()
+        page.reload()
+        pw.expect(native).to_be_visible()
+        pw.expect(alt).to_have_count(0)
+    finally:
+        page.close()
+
+
+def test_picker_slot_renders_without_a_native_catalog(browser, models_app, tmp_path):
+    store, base = models_app
+    fe = store.frontend
+    fe.models = None
+    register_backend(fe, tmp_path)
+    page = browser.new_page(viewport={"width": 1280, "height": 844}, locale="zh-CN")
+    try:
+        page.add_init_script("window.__altOn = true")
+        page.goto(base)
+        pw.expect(page.locator(".x-alt-picker")).to_be_visible()
+        pw.expect(page.locator(".gah-model-trigger")).to_have_count(0)
     finally:
         page.close()

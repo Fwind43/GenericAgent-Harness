@@ -2,6 +2,10 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
   "use strict";
   const providerId$1 = (model) => model.provider_id || model.provider || "__standalone";
   function ModelPicker({ api }) {
+    const { Slot } = api.slots;
+    return /* @__PURE__ */ jsxRuntime.jsx(sdk.PluginSlot, { api, name: "composer", children: /* @__PURE__ */ jsxRuntime.jsx(Slot, { name: "web-models/picker", children: /* @__PURE__ */ jsxRuntime.jsx(NativeModelPicker, { api }) }) });
+  }
+  function NativeModelPicker({ api }) {
     const { state } = sdk.useHost(), { busy, run } = sdk.useOperation(api, true);
     const [open, setOpen] = react.useState(false), [query, setQuery] = react.useState(""), [provider, setProvider] = react.useState("");
     const trigger = react.useRef(null), popup = react.useRef(null), search = react.useRef(null);
@@ -61,7 +65,7 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
     };
     if (!catalog) return null;
     return /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
-      /* @__PURE__ */ jsxRuntime.jsx(sdk.PluginSlot, { api, name: "composer", children: /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-models", children: /* @__PURE__ */ jsxRuntime.jsxs("button", { ref: trigger, type: "button", className: "gah-model-trigger", disabled: busy && !pending, "aria-busy": !!pending || void 0, "aria-haspopup": "dialog", "aria-controls": "gah-model-picker", "aria-expanded": open, onClick: () => {
+      /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-models", children: /* @__PURE__ */ jsxRuntime.jsxs("button", { ref: trigger, type: "button", className: "gah-model-trigger", disabled: busy && !pending, "aria-busy": !!pending || void 0, "aria-haspopup": "dialog", "aria-controls": "gah-model-picker", "aria-expanded": open, onClick: () => {
         if (pending) return;
         setQuery("");
         setProvider("");
@@ -71,7 +75,7 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
         effort && /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-model-effort", children: shownEffort || "default" }),
         queued && /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-model-queued", title: queuedText, children: sdk.T("待生效", "next") }),
         /* @__PURE__ */ jsxRuntime.jsx("svg", { className: "gah-model-caret", viewBox: "0 0 10 10", width: "10", height: "10", "aria-hidden": "true", children: /* @__PURE__ */ jsxRuntime.jsx("path", { d: "M2 3.5l3 3 3-3", fill: "none", stroke: "currentColor", strokeWidth: "1.4", strokeLinecap: "round", strokeLinejoin: "round" }) })
-      ] }) }) }),
+      ] }) }),
       open && reactDom.createPortal(/* @__PURE__ */ jsxRuntime.jsxs("div", { ref: popup, popover: "auto", role: "dialog", "aria-label": sdk.T("模型与思考强度", "Model and reasoning effort"), id: "gah-model-picker", className: "gah-model-popover", onToggle: (event) => {
         if (event.newState === "closed") setOpen(false);
       }, onKeyDown: (event) => {
@@ -1355,6 +1359,9 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
       ] }) })
     ] });
   }
+  Models.setup = (api) => {
+    api.slots.define("web-models/picker", "hoc");
+  };
   sdk.defineReact("web-models", Models);
   exports.Models = Models;
   Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
