@@ -612,3 +612,23 @@ def test_mixin_reload_failure_restores_file_and_active_model(tmp_path):
         save_mixin(store)
     assert store.source.file.read_bytes() == original
     assert store.agent.llmclient is active
+
+
+def test_new_configuration_defaults_read_timeout(tmp_path):
+    store = make_models(tmp_path)
+    base = {"model": "test-new", "apibase": "https://example.invalid/v1", "apikey": "test-secret-new"}
+    change(store, key="native_oai_config_new", values=dict(base, name="New"))
+    assert read_cfg(store.source.file)["native_oai_config_new"]["read_timeout"] == 300
+    store.change({"action": "save", "key": "native_oai_config_chosen", "values": dict(base, name="Chosen"),
+                  "options": {"read_timeout": 60}, "revision": store.config()["revision"]})
+    store.change({"action": "save", "key": "native_oai_config_cleared", "values": dict(base, name="Cleared"),
+                  "options": {"read_timeout": None}, "revision": store.config()["revision"]})
+    store.change({"action": "save_many", "revision": store.config()["revision"],
+                  "items": [{"key": "native_oai_config_batch", "values": dict(base, name="Batch")}]})
+    # Editing an existing configuration never adds the default.
+    change(store, values={"name": "Renamed"})
+    data = read_cfg(store.source.file)
+    assert data["native_oai_config_chosen"]["read_timeout"] == 60
+    assert "read_timeout" not in data["native_oai_config_cleared"]
+    assert data["native_oai_config_batch"]["read_timeout"] == 300
+    assert "read_timeout" not in data["native_oai_config_one"]

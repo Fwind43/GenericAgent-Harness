@@ -37,6 +37,9 @@ _ADVANCED = {
 }
 
 
+_NEW_READ_TIMEOUT = 300  # seconds, for configurations created here
+
+
 def _advanced_value(key, value):
     spec = _ADVANCED[key]
     kind = spec[0]
@@ -1048,6 +1051,7 @@ class Models:
         if key in data and not _supported(key, data[key]):
             raise ValueError("this configuration is not editable")
         providers = self._providers(data)
+        created = key not in data
         cfg = copy.deepcopy(data.get(key, {}))
         values = body.get("values")
         options = body.get("options") or {}
@@ -1060,6 +1064,10 @@ class Models:
                 cfg.pop(k, None)
             else:
                 cfg[k] = _advanced_value(k, v)
+        if created and "read_timeout" not in options:
+            # GA falls back to a 40 s stream read timeout, which long reasoning turns
+            # exceed. An explicit value, including a cleared one, is left alone.
+            cfg["read_timeout"] = _NEW_READ_TIMEOUT
         pid = values.get("provider", cfg.get("provider"))
         for k, v in values.items():
             if k == "apikey" and not v:

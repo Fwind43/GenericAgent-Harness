@@ -267,6 +267,10 @@ def _clip(text, limit=RESULT_LIMIT):
             + text[-(limit - head):])
 
 
+def _blank_progress():
+    return {"stage": 1, "goal": "", "next_step": "", "status": "active", "reason": "", "history": []}
+
+
 class Store:
     def __init__(self, path):
         self.path = Path(path)
@@ -285,8 +289,10 @@ class Store:
                     self.data["active"] = {k: True for k, v in dict(loaded.get("active") or {}).items() if v}
                     self.data["reflect"] = {k: True for k, v in dict(loaded.get("reflect") or {}).items() if v}
                     self.data["tasks"] = dict(loaded.get("tasks") or {})
+                    # Untouched defaults carry no state; older versions stored one for
+                    # every session that was merely opened.
                     self.data["progress"] = {k: v for k, v in dict(loaded.get("progress") or {}).items()
-                                             if isinstance(v, dict)}
+                                             if isinstance(v, dict) and v != _blank_progress()}
                     for task in self.data["tasks"].values():
                         if "result_source" not in task:
                             # Legacy result was the tool transcript, not a final delivery.
@@ -478,8 +484,7 @@ def apply(ctx, config):
                 "running_cap": RUNNING_CAP}
 
     def _progress(parent):
-        return progress.setdefault(parent, {"stage": 1, "goal": "", "next_step": "",
-                                            "status": "active", "reason": "", "history": []})
+        return progress.setdefault(parent, _blank_progress())
 
     def _cancel_continue(parent):
         entry = continued.pop(parent, None)
@@ -488,7 +493,9 @@ def apply(ctx, config):
 
     def _counts(parent):
         items = _children(parent)
-        state = _progress(parent)
+        # Reading must not create a record: the web snapshot asks for every session the
+        # user opens, and each stored entry is rewritten on every save.
+        state = progress.get(parent) or _blank_progress()
         return {"running": sum(t["status"] == "running" for t in items),
                 "open": sum(not t["resolved"] for t in items),
                 "total": len(items),  # historical count for compatibility

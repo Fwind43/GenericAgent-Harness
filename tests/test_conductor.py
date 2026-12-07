@@ -1006,3 +1006,20 @@ def test_reflect_source_that_exits_is_pruned(tmp_path):
                                       "reflect_id": started["id"]})["status"] == "done"
     finally:
         reflections.close()
+
+
+def test_store_drops_untouched_progress_on_load(conductor, tmp_path):
+    path = tmp_path / "conductor.json"
+    store = conductor.Store(path)
+    store.data["progress"]["opened"] = conductor._blank_progress()
+    store.data["progress"]["planned"] = dict(conductor._blank_progress(), goal="Ship it")
+    store.save()
+    assert set(conductor.Store(path).data["progress"]) == {"planned"}
+
+
+def test_reading_status_does_not_create_progress(harness):
+    for sid in ("opened-one", "opened-two"):
+        harness.store.data["active"][sid] = True
+        role = harness.services["conductor"]({"session_id": sid, "op": "role"})
+        assert role["progress"]["stage"] == 1 and role["progress"]["status"] == "active"
+    assert not {"opened-one", "opened-two"} & set(harness.store.data["progress"])

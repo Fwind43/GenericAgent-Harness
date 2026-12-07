@@ -53,6 +53,7 @@ def test_model_under_provider_inherits_key_and_groups_catalog(tmp_path):
     data = read_cfg(store.source.file)
     # native dicts keep concrete credentials; ownership lives in a separate map
     assert data["native_oai_config_two"] == {"model": "acme-two", "name": "Two", "context_win": 16384,
+                                             "read_timeout": 300,
                                              "apibase": "https://acme.invalid/v1", "apikey": "test-secret-acme"}
     assert data[llmconfig.MYKEY_MODEL_PROVIDERS] == {"native_oai_config_two": "acme"}
     entry = next(e for e in cfg["entries"] if e["key"] == "native_oai_config_two")
