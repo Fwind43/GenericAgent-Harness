@@ -133,7 +133,7 @@ function TaskRow({ task, busy, act, enter, load }: {
   const terminal = task.status !== 'running';
   const canResolve = terminal && !task.resolved && (task.status !== 'done' || task.review === 'verified');
   return (
-    <div className={`gah-cd-task ${task.status}${task.resolved ? ' resolved' : ''}`}>
+    <div className={`gah-cd-task ${task.status}${task.resolved ? ' resolved' : ''}`} data-task={task.id}>
       <div className="gah-cd-row">
       <button type="button" className="gah-cd-head" aria-expanded={open} onClick={() => setOpen(!open)}>
         <span className={`gah-cd-dot ${task.status}`} />
@@ -268,6 +268,22 @@ function Panel({ api }: { api: PluginAPI }) {
     return () => { document.removeEventListener('mousedown', down); document.removeEventListener('touchstart', down); document.removeEventListener('keydown', key); };
   }, [open]);
   useEffect(() => { setOpen(null); }, [sid]);
+  // A task id clicked in a wake card opens the task list and points at that task.
+  const [focus, setFocus] = useState<{ id: string } | null>(null);
+  useEffect(() => {
+    const jump = (event: Event) => { const id = (event as CustomEvent).detail?.id; if (typeof id === 'string' && id) { setOpen('tasks'); setFocus({ id }); } };
+    window.addEventListener('gah:conductor-task', jump);
+    return () => window.removeEventListener('gah:conductor-task', jump);
+  }, []);
+  useEffect(() => {
+    if (!focus || open !== 'tasks') return;
+    const row = [...(pop.current?.querySelectorAll<HTMLElement>('[data-task]') ?? [])].find(el => el.dataset.task === focus.id);
+    if (!row) return;
+    row.scrollIntoView({ block: 'nearest' });
+    row.classList.add('flash');
+    const timer = window.setTimeout(() => row.classList.remove('flash'), 1600);
+    return () => { window.clearTimeout(timer); row.classList.remove('flash'); };
+  }, [focus, open]);
   if (!data || !sid) return null;
   if (data.children?.[sid]) {
     return (
@@ -401,7 +417,7 @@ function Panel({ api }: { api: PluginAPI }) {
             title={T('\u6307\u6325\u5bb6\u5b50\u4efb\u52a1', 'Conductor subtasks')}
           >
             {running ? <span className="gah-cd-dot running" /> : <Icon />}
-            <span>{tasks.length ? `${done}/${tasks.length}` : T('\u6307\u6325\u5bb6', 'Conductor')}</span>
+            <span>{tasks.length ? T(`\u4efb\u52a1 ${done}/${tasks.length}`, `Tasks ${done}/${tasks.length}`) : T('\u6307\u6325\u5bb6', 'Conductor')}</span>
             {on && !active && progress ? <span className="gah-cd-tag">{label(PROGRESS_STATUS, progress.status)}</span> : null}
             <Caret />
           </button>

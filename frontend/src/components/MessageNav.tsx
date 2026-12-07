@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { T } from '../i18n';
 import type { Message } from '../types';
+import { conductorWakeLabel, isConductorWake, isHiddenMessage } from './ChatMessage';
 
 // Right-hand rail of message nodes: one tick per user message. Hovering expands it into a
 // list of every question (current one bold with an accent tick); click scrolls the thread.
@@ -33,11 +34,23 @@ const answerOf = (m?: Message) => {
 };
 
 export const MessageNav = memo(function MessageNav({ messages, scroll, offset = 0 }: { messages: Message[]; scroll: RefObject<HTMLElement | null>; offset?: number }) {
-  const nodes = useMemo(() => messages.flatMap((m, index) => m.role === 'user' && index >= offset ? [{
-    index,
-    question: questionOf(m) || T('(空消息)', '(empty message)'),
-    answer: answerOf(messages[index + 1]),
-  }] : []), [messages, offset]);
+  // ``pos`` is the message's element position inside #thread: hidden wake-ups render no
+  // element, so it is not ``index - offset`` once one of them precedes the message.
+  const nodes = useMemo(() => {
+    const out: { index: number; pos: number; question: string; answer: string }[] = [];
+    let pos = 0;
+    for (let index = offset; index < messages.length; index++) {
+      const m = messages[index];
+      if (isHiddenMessage(m)) continue;
+      if (m.role === 'user') out.push({
+        index, pos,
+        question: isConductorWake(m) ? conductorWakeLabel(m) : questionOf(m) || T('(空消息)', '(empty message)'),
+        answer: answerOf(messages[index + 1]),
+      });
+      pos++;
+    }
+    return out;
+  }, [messages, offset]);
   const [active, setActive] = useState(-1), [open, setOpen] = useState(false);
   const panel = useRef<HTMLDivElement | null>(null), closer = useRef<number | undefined>(undefined);
   const show = () => { window.clearTimeout(closer.current); setOpen(true); };
@@ -58,7 +71,7 @@ export const MessageNav = memo(function MessageNav({ messages, scroll, offset = 
     const line = node.scrollTop + node.clientHeight / 3;
     let current = -1;
     for (const n of nodes) {
-      const el = items[n.index - offset] as HTMLElement | undefined;
+      const el = items[n.pos] as HTMLElement | undefined;
       if (el && posOf(node, el) <= line) current = n.index; else if (el) break;
     }
     setActive(current < 0 && nodes.length ? nodes[0].index : current);
@@ -76,8 +89,8 @@ export const MessageNav = memo(function MessageNav({ messages, scroll, offset = 
     return () => { ro.disconnect(); node.removeEventListener('scroll', onScroll); cancelAnimationFrame(frame); };
   }, [measure]);
   if (nodes.length < 2 || !box) return null;
-  const jump = (index: number) => {
-    const node = scroll.current, el = node?.querySelector('#thread')?.children[index - offset] as HTMLElement | undefined;
+  const jump = (pos: number) => {
+    const node = scroll.current, el = node?.querySelector('#thread')?.children[pos] as HTMLElement | undefined;
     if (node && el) node.scrollTo({ top: posOf(node, el) - 16, behavior: 'smooth' });
   };
   const label = (i: number, q: string) => T('跳到第 ', 'Jump to message ') + (i + 1) + T(' 条：', ': ') + q;
@@ -89,14 +102,14 @@ export const MessageNav = memo(function MessageNav({ messages, scroll, offset = 
       {nodes.map((n, i) => <button key={n.index} type="button" tabIndex={open ? -1 : 0}
         className={'gah-msg-nav-node' + (n.index === active ? ' active' : '')}
         aria-label={label(i, n.question)} aria-current={n.index === active ? 'true' : undefined}
-        onClick={() => jump(n.index)}><span /></button>)}
+        onClick={() => jump(n.pos)}><span /></button>)}
     </div>
     {open && <div className="gah-msg-nav-panel" ref={panel}>
       {nodes.map((n, i) => <button key={n.index} type="button"
         className={'gah-msg-nav-item' + (n.index === active ? ' active' : '')}
         aria-label={label(i, n.question)} aria-current={n.index === active ? 'true' : undefined}
         title={n.answer ? n.question + '\n\n' + n.answer : n.question}
-        onClick={() => { jump(n.index); }}>
+        onClick={() => { jump(n.pos); }}>
         <span className="t">{n.question}</span><span className="tick" />
       </button>)}
     </div>}

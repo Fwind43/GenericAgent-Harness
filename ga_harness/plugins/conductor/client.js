@@ -112,7 +112,7 @@
     const text = { ...task, ...full || {} };
     const terminal = task.status !== "running";
     const canResolve = terminal && !task.resolved && (task.status !== "done" || task.review === "verified");
-    return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: `gah-cd-task ${task.status}${task.resolved ? " resolved" : ""}`, children: [
+    return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: `gah-cd-task ${task.status}${task.resolved ? " resolved" : ""}`, "data-task": task.id, children: [
       /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-cd-row", children: [
         /* @__PURE__ */ jsxRuntime.jsxs("button", { type: "button", className: "gah-cd-head", "aria-expanded": open, onClick: () => setOpen(!open), children: [
           /* @__PURE__ */ jsxRuntime.jsx("span", { className: `gah-cd-dot ${task.status}` }),
@@ -294,6 +294,32 @@
     react.useEffect(() => {
       setOpen(null);
     }, [sid]);
+    const [focus, setFocus] = react.useState(null);
+    react.useEffect(() => {
+      const jump = (event) => {
+        var _a2;
+        const id = (_a2 = event.detail) == null ? void 0 : _a2.id;
+        if (typeof id === "string" && id) {
+          setOpen("tasks");
+          setFocus({ id });
+        }
+      };
+      window.addEventListener("gah:conductor-task", jump);
+      return () => window.removeEventListener("gah:conductor-task", jump);
+    }, []);
+    react.useEffect(() => {
+      var _a2;
+      if (!focus || open !== "tasks") return;
+      const row = [...((_a2 = pop.current) == null ? void 0 : _a2.querySelectorAll("[data-task]")) ?? []].find((el) => el.dataset.task === focus.id);
+      if (!row) return;
+      row.scrollIntoView({ block: "nearest" });
+      row.classList.add("flash");
+      const timer = window.setTimeout(() => row.classList.remove("flash"), 1600);
+      return () => {
+        window.clearTimeout(timer);
+        row.classList.remove("flash");
+      };
+    }, [focus, open]);
     if (!data || !sid) return null;
     if ((_a = data.children) == null ? void 0 : _a[sid]) {
       return /* @__PURE__ */ jsxRuntime.jsxs("span", { className: "gah-cd-chip child", title: sdk.T("本会话由指挥家派发，结果会自动回报父会话", "Dispatched by a conductor; the result is reported back to the parent session"), children: [
@@ -421,7 +447,7 @@
             title: sdk.T("指挥家子任务", "Conductor subtasks"),
             children: [
               running ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-cd-dot running" }) : /* @__PURE__ */ jsxRuntime.jsx(Icon, {}),
-              /* @__PURE__ */ jsxRuntime.jsx("span", { children: tasks.length ? `${done}/${tasks.length}` : sdk.T("指挥家", "Conductor") }),
+              /* @__PURE__ */ jsxRuntime.jsx("span", { children: tasks.length ? sdk.T(`任务 ${done}/${tasks.length}`, `Tasks ${done}/${tasks.length}`) : sdk.T("指挥家", "Conductor") }),
               on && !active && progress ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-cd-tag", children: label(PROGRESS_STATUS, progress.status) }) : null,
               /* @__PURE__ */ jsxRuntime.jsx(Caret, {})
             ]

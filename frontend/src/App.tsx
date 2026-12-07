@@ -12,7 +12,8 @@ import { GeneralSettings } from './components/GeneralSettings';
 import { UpdateSettings } from './components/UpdateSettings';
 import { LogSettings } from './components/LogSettings';
 import { GaRootSettings } from './components/GaRootSettings';
-import { ChatMessage } from './components/ChatMessage';
+import { ChatMessage, isHiddenMessage } from './components/ChatMessage';
+import { failureRuns } from './failures';
 import { MessageNav } from './components/MessageNav';
 import { ScrollBottom } from './components/ScrollBottom';
 import { ModePicker } from './components/ModePicker';
@@ -113,6 +114,10 @@ export function App() {
   const [win, setWin] = useState({ sid: state.session_id, limit: WINDOW });
   const limit = win.sid === state.session_id ? win.limit : WINDOW;
   const first = Math.max(0, (state.messages?.length ?? 0) - limit);
+  // Repeated failures in a row collapse into the last one; a run is keyed by where it starts.
+  const runs = useMemo(() => failureRuns(state.messages ?? [], isHiddenMessage), [state.messages]);
+  const [openRuns, setOpenRuns] = useState<string[]>([]);
+  const toggleRun = useCallback((key: string) => setOpenRuns(open => open.includes(key) ? open.filter(k => k !== key) : [...open, key]), []);
   const currentSession = switchingSession ?? state.sessions?.find((session) => session.id === state.session_id);
   const sessionTitle = !currentSession ? '' : !currentSession.title || currentSession.title === NEW_TITLE ? T(NEW_TITLE, 'New chat') : currentSession.title;
   // Older messages arrive as outline stubs; fetch full bodies only for the ones inside the render window.
@@ -287,7 +292,7 @@ export function App() {
       </div>
       <main id="scroll" ref={scroll} className={switching ? undefined : 'gah-session-ready'} hidden={!!page || view !== CHAT_VIEW || switching} inert={switching} aria-busy={switching} onScroll={() => { const node = scroll.current; if (node && !host.getSnapshot().switchingSession) stick.current = node.scrollHeight - node.scrollTop - node.clientHeight < 100; }}>
         {first > 0 && <button type="button" className="gah-load-earlier" onClick={() => setWin({ sid: state.session_id, limit: limit + WINDOW })}>{T(`显示更早的 ${Math.min(first, WINDOW)} 条消息（还有 ${first} 条）`, `Show ${Math.min(first, WINDOW)} earlier messages (${first} hidden)`)}</button>}
-        <div id="thread">{state.messages.length ? state.messages.slice(first).map((message, i) => { const index = first + i; return <ChatMessage key={`${state.session_id ?? ''}:${index}`} message={message} index={index} last={index === state.messages.length - 1} />; }) : <EmptyState />}</div>
+        <div id="thread">{state.messages.length ? state.messages.slice(first).map((message, i) => { const index = first + i, run = runs.get(index), foldKey = run ? `${state.session_id ?? ''}:${run.first}` : undefined, foldOpen = !!foldKey && openRuns.includes(foldKey); return <ChatMessage key={`${state.session_id ?? ''}:${index}`} message={message} index={index} last={index === state.messages.length - 1} foldKey={foldKey} foldCount={run && index === run.last ? run.size - 1 : 0} foldOpen={foldOpen} foldHidden={!!run && index !== run.last && !foldOpen} onFold={toggleRun} />; }) : <EmptyState />}</div>
       </main>
       {!page && !switching && view === CHAT_VIEW && <MessageNav messages={state.messages} scroll={scroll} offset={first} />}
       {!page && !switching && view === CHAT_VIEW && <ScrollBottom scroll={scroll} stick={stick} deps={[state.messages, state.session_id]} />}

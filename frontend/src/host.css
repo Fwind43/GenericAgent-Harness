@@ -506,6 +506,11 @@ html[data-gah-theme-picker="on"] body.app .gah-head-slot span[data-gah-plugin="w
 
 .gah-load-earlier{display:block;margin:8px auto;padding:6px 14px;border:1px solid var(--border,#8884);border-radius:999px;background:transparent;color:inherit;font:inherit;font-size:12px;opacity:.75;cursor:pointer}
 .gah-load-earlier:hover{opacity:1}
+.msg[hidden]{display:none}
+.cw-jump{padding:0;border:0;background:transparent;color:inherit;font:inherit;cursor:pointer}
+.cw-jump:hover .cw-id,.cw-jump:focus-visible .cw-id{text-decoration:underline}
+.gah-fold-failures{display:block;margin-top:6px;padding:2px 0;border:0;background:transparent;color:var(--muted);font:inherit;font-size:12px;cursor:pointer;text-decoration:underline dotted;text-underline-offset:3px}
+.gah-fold-failures:hover{color:var(--text)}
 /* Conductor talk view: user's mid-run messages as right-aligned bubbles */
 .talk-user{display:flex;flex-direction:column;align-items:flex-end;gap:3px;margin:10px 0}
 .talk-user small{font-size:11px;color:var(--muted);text-align:end}

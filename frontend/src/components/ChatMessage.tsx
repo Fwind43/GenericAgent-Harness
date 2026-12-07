@@ -8,6 +8,7 @@ import { MessageStats } from './MessageStats';
 import { MessageAttachments } from './Attachments';
 import { FileChanges, filesData } from './FileChanges';
 import { Slot } from '../slots';
+import { echoesError, shownTurns } from '../failures';
 
 // DOM and class names intentionally mirror the legacy ui-web renderer so output.css applies unchanged.
 const compact = (n = 0) => n < 1000 ? String(n) : n < 1e6 ? `${Number((n / 1000).toFixed(n < 10000 ? 1 : 0))}k` : `${Number((n / 1e6).toFixed(1))}M`;
@@ -177,6 +178,18 @@ function isQuietConductorWake(m: Message) {
   if (m.source === 'conductor-reflect') return false;
   return !!m.text && (m.text.startsWith(WAKE_HEAD) || m.text.startsWith(REVIEW_HEAD));
 }
+/** Wake-ups that render nothing: they add no element to the thread. */
+export const isHiddenMessage = (m: Message) => isConductorWake(m) && isQuietConductorWake(m);
+/** Short label of a conductor card; the message rail shows it instead of the raw machine text. */
+export function conductorWakeLabel(m: Message) {
+  const text = m.text || '', kind = m.metadata?.conductor?.kind;
+  const reflect = kind ? kind === 'reflect' || kind === 'reflect_error' : m.source === 'conductor-reflect';
+  if (kind ? kind === 'reflect_error' : reflect && text.startsWith('[Conductor event error \u00b7 ')) return T('\u4e8b\u4ef6\u6e90\u5f02\u5e38', 'Event source error');
+  if (reflect) return T('\u4e8b\u4ef6\u89e6\u53d1', 'Event triggered');
+  if (kind ? kind === 'active' : text.startsWith(ACTIVE_HEAD) || text.startsWith(AUTOPILOT_HEAD)) return T('\u81ea\u4e3b\u63a8\u8fdb', 'Autopilot');
+  if (kind ? kind === 'wake' : text.startsWith(WAKE_HEAD)) return T('\u6307\u6325\u5bb6', 'Conductor');
+  return T('\u5f85\u5ba1\u9605\u63d0\u9192', 'Review reminder');
+}
 function ConductorWake({ m }: { m: Message }) {
   const text = m.text || '';
   const notice = m.metadata?.conductor;
@@ -191,9 +204,7 @@ function ConductorWake({ m }: { m: Message }) {
     return hit ? [{ id: hit[1], title: hit[2], status: hit[3] }] : [];
   }) : [];
   const still = notice ? notice.running || 0 : completed ? Number(/(\d+) task\(s\) still running/.exec(text)?.[1] || 0) : 0;
-  const label = reflectError ? T('\u4e8b\u4ef6\u6e90\u5f02\u5e38', 'Event source error')
-    : reflect ? T('\u4e8b\u4ef6\u89e6\u53d1', 'Event triggered') : active ? T('\u81ea\u4e3b\u63a8\u8fdb', 'Autopilot')
-    : completed ? T('\u6307\u6325\u5bb6', 'Conductor') : T('\u5f85\u5ba1\u9605\u63d0\u9192', 'Review reminder');
+  const label = conductorWakeLabel(m);
   const description = reflect
     ? (reflectSource ? T(`\u6765\u81ea\u4e8b\u4ef6\u6e90\uff1a${reflectSource}`, `From event source: ${reflectSource}`) : T('\u6765\u81ea\u53cd\u5c04\u4e8b\u4ef6\u6e90', 'From a reflect event source'))
     : autopilot ? T('\u4efb\u52a1\u5c1a\u672a\u7ed3\u675f\uff0c\u81ea\u52a8\u7ee7\u7eed\u6267\u884c\u4e0b\u4e00\u6b65', 'Work is still in progress; continuing automatically')
@@ -209,7 +220,9 @@ function ConductorWake({ m }: { m: Message }) {
     </div>
     {tasks.length ? <ul className="cw-tasks">{tasks.map(t => <li key={t.id}>
       <span className={'cw-status ' + t.status}>{TASK_STATUS[t.status]?.() ?? t.status}</span>
-      <span className="cw-title">{t.title}</span><code className="cw-id">{t.id}</code>
+      <span className="cw-title">{t.title}</span>
+      <button type="button" className="cw-jump" title={T('\u5728\u4efb\u52a1\u9762\u677f\u4e2d\u67e5\u770b', 'Show in the task panel')}
+        onClick={() => window.dispatchEvent(new CustomEvent('gah:conductor-task', { detail: { id: t.id } }))}><code className="cw-id">{t.id}</code></button>
     </li>)}</ul> : null}
     {text && <Disclosure className="cw-details" chevron="start" title={reflectError ? T('\u5f02\u5e38\u8be6\u60c5', 'Error details') : reflect ? T('\u4e8b\u4ef6\u6b63\u6587', 'Event content') : T('\u89e6\u53d1\u8be6\u60c5', 'Trigger details')}>
       <div className="cw-text">{text}</div>
@@ -258,7 +271,7 @@ function SwarmWake({ m, text: rawText, steered }: { m?: Message; text?: string; 
   </div>;
 }
 // Slot "message": plugins may wrap a whole message.
-export const ChatMessage = memo(function ChatMessage({ index, ...props }: { message: Message; last: boolean; index?: number }) {
+export const ChatMessage = memo(function ChatMessage({ index, ...props }: { message: Message; last: boolean; index?: number; foldKey?: string; foldCount?: number; foldOpen?: boolean; foldHidden?: boolean; onFold?: (key: string) => void }) {
   return <MessageIndex.Provider value={index ?? null}><Slot name="message" props={props}><MessageView {...props} /></Slot></MessageIndex.Provider>;
 });
 // Chat view: the chat shows only what the agent says to the user -- ``conductor_say``
@@ -386,16 +399,17 @@ function StepsBody({ m, turns, running, awaiting, finalQuestion }: { m: Message;
     {after.map(n => <Note key={n.i} note={n.note} />)}
   </>;
 }
-const MessageView = memo(function MessageView({ message: m, last }: { message: Message; last: boolean }) {
+const MessageView = memo(function MessageView({ message: m, last, foldKey, foldCount = 0, foldOpen, foldHidden, onFold }: { message: Message; last: boolean; foldKey?: string; foldCount?: number; foldOpen?: boolean; foldHidden?: boolean; onFold?: (key: string) => void }) {
   const conductorChat = useConductorChat();
   const queue = useQueue();
   if (isConductorWake(m)) return isQuietConductorWake(m) ? null : <ConductorWake m={m} />;
   if (isSwarmWake(m)) return <SwarmWake m={m} />;
-  const turns = (m.turns ?? []).filter(Boolean), running = m.status === 'running', fin = turns.at(-1);
+  const turns = shownTurns(m, (m.turns ?? []).filter(Boolean)), running = m.status === 'running', fin = turns.at(-1);
+  const text = echoesError(m, m.text) ? '' : m.text || '';
   // A terminal question is user-facing output, not a hidden execution step.
   const finalQuestion = !!fin && !['aborted', 'error'].includes(m.status ?? '')
     && fin.tools.some(t => window.GAHOutput.isAskUser(t.name) && (t.status !== 'done' || t.ok));
-  const reply = (fin ? fin.reply : m.text) || '';
+  const reply = (fin ? fin.reply : text) || '';
   const awaiting = last && finalQuestion;
   const talk = conductorChat || turns.some(t => t.tools.some(tool => tool.name === SAY_TOOL));
   const items = talk && m.role === 'assistant' && (turns.length > 0 || running) ? talkItems(m, turns, running, awaiting) : null;
@@ -417,20 +431,24 @@ const MessageView = memo(function MessageView({ message: m, last }: { message: M
   if (m.role === 'assistant' && !failed && (body ? !body.length : !turns.length && running && !m.text?.trim())) {
     return lead.length ? <div className={'msg ' + m.role}>{lead.map(item => <Fragment key={item.key}>{item.node}</Fragment>)}</div> : null;
   }
-  return <div className={'msg ' + m.role}>
+  // Earlier failures of a run stay in the thread (child positions are relied on) but hidden.
+  return <div className={'msg ' + m.role} hidden={foldHidden || undefined}>
     {lead.map(item => <Fragment key={item.key}>{item.node}</Fragment>)}
     {m.role === 'assistant' && <div className="meta"><span className="dot" /><span className="assistant-name">GenericAgent</span>
       {m.model?.trim() && <span className="model-name" title={T('使用的模型：', 'Model used: ') + m.model}>{m.model}</span>}
       {m.reasoning_effort?.trim() && <span className="reasoning-effort" title={T('本条回复的思考强度：', 'Reasoning effort for this reply: ') + m.reasoning_effort.trim()}>{m.reasoning_effort.trim()}</span>}
       <MessageTime message={m} />
     </div>}
-    {m.role === 'user' ? <>{m.source === 'conductor' && <div className="msg-source conductor">{T('来自指挥家', 'From Conductor')}</div>}<MessageAttachments items={m.attachments} />{m.text ? <div className="body">{m.text}</div> : null}<MessageTime message={m} /></> : body ? <TalkBody items={body} /> : m.role === 'assistant' && turns.length ? <StepsBody m={m} turns={turns} running={running} awaiting={awaiting} finalQuestion={finalQuestion} /> : <Markdown text={m.text || ''} stream={running} className={'body' + (running ? ' cursor' : '')} />}
+    {m.role === 'user' ? <>{m.source === 'conductor' && <div className="msg-source conductor">{T('来自指挥家', 'From Conductor')}</div>}<MessageAttachments items={m.attachments} />{m.text ? <div className="body">{m.text}</div> : null}<MessageTime message={m} /></> : body ? <TalkBody items={body} /> : m.role === 'assistant' && turns.length ? <StepsBody m={m} turns={turns} running={running} awaiting={awaiting} finalQuestion={finalQuestion} /> : text || running ? <Markdown text={text} stream={running} className={'body' + (running ? ' cursor' : '')} /> : null}
     {m.role === 'assistant' && <div className="message-actions">
       {!conductorChat && <MessageStats m={m} turns={turns} />}
       {reply && !running && <CopyButton text={reply} label={T('复制回复', 'Copy reply')} />}
       <Slot name="message.actions" props={{ message: m }} />
     </div>}
     {(m.status === 'aborted' || m.status === 'error') && <div className={'status ' + m.status}>{STATUS[m.status]()}{m.error ? T('：', ': ') + m.error : ''}</div>}
+    {foldCount > 0 && foldKey && <button type="button" className="gah-fold-failures" aria-expanded={!!foldOpen} onClick={() => onFold?.(foldKey)}>
+      {foldOpen ? T(`\u6536\u8d77\u524d\u9762 ${foldCount} \u6b21\u8fde\u7eed\u5931\u8d25`, `Hide the ${foldCount} earlier failures`) : T(`\u524d\u9762\u8fd8\u6709 ${foldCount} \u6b21\u8fde\u7eed\u5931\u8d25 \u00b7 \u5c55\u5f00`, `${foldCount} earlier failures in a row \u00b7 Show`)}
+    </button>}
     <Slot name="message.footer" props={{ message: m }} />
   </div>;
 });
