@@ -881,3 +881,51 @@ def test_instruct_refuses_to_reopen_a_session_that_moved_on(harness):
     with pytest.raises(RuntimeError, match="worktree of task task-2 was removed"):
         harness.call("instruct", task_id=gone["id"], instruction="Follow up")
     assert started == [] and old["resolved"] and gone["resolved"]
+
+
+def test_conductor_parent_keeps_only_read_only_tools(harness, monkeypatch):
+    import importlib.util
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    info = harness.call("role")
+    assert info["role"] == "parent"
+
+    worker_path = Path(importlib.import_module("ga_harness.plugins.conductor.main").__file__).resolve().parent.parent / "conductor-worker" / "main.py"
+    spec = importlib.util.spec_from_file_location("test_conductor_worker_parent_mod", worker_path)
+    worker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(worker)
+
+    monkeypatch.setitem(sys.modules, "agent_loop", SimpleNamespace(
+        StepOutcome=lambda msg, next_prompt=None, should_exit=False: SimpleNamespace(
+            msg=msg, next_prompt=next_prompt, should_exit=should_exit),
+    ))
+    builtin = ["code_run", "file_patch", "file_write", "web_execute_js", "file_read", "web_scan",
+               "ask_user", "update_working_checkpoint", "no_tool", "manager_report"]
+    tools = {}
+    disabled = []
+    hooks = {}
+    host = SimpleNamespace(
+        session_id="parent",
+        call=lambda name, payload, timeout=None: harness.services[name](payload),
+    )
+    ga_tools = SimpleNamespace(
+        names=lambda: list(tools) + builtin,
+        register=lambda schema, fn: tools.__setitem__(schema["function"]["name"], fn) or (lambda: None),
+        disable=lambda name: disabled.append(name) or (lambda: None),
+    )
+    services = {"run.host": host, "ga.tools": ga_tools}
+    wctx = SimpleNamespace(
+        has=services.__contains__,
+        get=services.get,
+        on=hooks.__setitem__,
+        scope=SimpleNamespace(add=lambda fn: None),
+    )
+    worker.apply(wctx, {})
+    rendered = hooks["ga.system_prompt"]("Base prompt", lambda t: t)
+
+    assert "### Conductor mode" in rendered
+    # The conductor plans and reviews: everything that edits or executes is disabled.
+    assert sorted(disabled) == ["code_run", "file_patch", "file_write", "web_execute_js"]
+    assert {"conductor_dispatch", "conductor_instruct", "conductor_say"} <= set(tools)
