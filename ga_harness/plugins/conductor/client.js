@@ -558,39 +558,83 @@
       )
     ] });
   }
+  function eventLabel(message) {
+    const source = message.source ?? "", text = message.text ?? "";
+    if (source === "conductor-reflect" || text.startsWith("[Conductor event")) return sdk.T("事件通知", "Event");
+    if (source.startsWith("conductor") || text.startsWith("[Conductor]")) return sdk.T("子任务唤醒", "Task wake-up");
+    return sdk.T("用户消息", "User message");
+  }
+  function scrollParent(el) {
+    for (let node = el == null ? void 0 : el.parentElement; node; node = node.parentElement) {
+      if (/(auto|scroll)/.test(getComputedStyle(node).overflowY)) return node;
+    }
+    return null;
+  }
   function ProcessHistory({ messages }) {
     var _a, _b;
-    const runs = messages.map((message, index) => ({ message, index })).filter(({ message }) => {
+    const items = messages.map((message, index) => ({ message, index })).filter(({ message }) => {
       var _a2;
-      return message.role === "assistant" && (((_a2 = message.turns) == null ? void 0 : _a2.length) || message.partial);
+      return message.role === "user" ? !!(message.text || message.partial) : message.role === "assistant" && !!(((_a2 = message.turns) == null ? void 0 : _a2.length) || message.partial);
     });
-    const partial = runs.filter(({ message }) => message.partial).map(({ index }) => index);
+    const runs = items.filter(({ message }) => message.role === "assistant");
+    const partial = items.filter(({ message }) => message.partial).map(({ index }) => index);
     const first = partial.length ? Math.min(...partial) : -1, last = partial.length ? Math.max(...partial) : -1;
     react.useEffect(() => {
       if (first >= 0) sdk.host.loadMessages(first, last + 1);
     }, [first, last]);
-    const end = react.useRef(null);
+    const root = react.useRef(null), stick = react.useRef(true);
     const tail = (_a = runs.at(-1)) == null ? void 0 : _a.message, steps = ((_b = tail == null ? void 0 : tail.turns) == null ? void 0 : _b.length) ?? 0;
+    const pin = () => {
+      const box = scrollParent(root.current);
+      if (box && box.clientHeight && stick.current) box.scrollTop = box.scrollHeight;
+    };
     react.useEffect(() => {
+      const box = scrollParent(root.current);
+      if (!box) return;
+      const onScroll = () => {
+        if (box.clientHeight) stick.current = box.scrollHeight - box.scrollTop - box.clientHeight < 48;
+      };
+      let height = box.clientHeight;
+      const ro = new ResizeObserver(() => {
+        if (box.clientHeight !== height) {
+          height = box.clientHeight;
+          pin();
+        }
+      });
+      box.addEventListener("scroll", onScroll, { passive: true });
+      ro.observe(box);
+      pin();
+      return () => {
+        box.removeEventListener("scroll", onScroll);
+        ro.disconnect();
+      };
+    }, [items.length > 0]);
+    react.useEffect(pin, [items.length, steps, tail == null ? void 0 : tail.status]);
+    if (!items.length) return /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-proc-empty", children: sdk.T("暂无执行过程", "No execution steps yet") });
+    let run = 0;
+    return /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-proc", ref: root, children: items.map(({ message, index }) => {
       var _a2;
-      (_a2 = end.current) == null ? void 0 : _a2.scrollIntoView({ block: "end" });
-    }, [runs.length, steps, tail == null ? void 0 : tail.status]);
-    if (!runs.length) return /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-proc-empty", children: sdk.T("暂无执行过程", "No execution steps yet") });
-    return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-proc", children: [
-      runs.map(({ message, index }, i) => {
-        var _a2;
-        return /* @__PURE__ */ jsxRuntime.jsxs("section", { className: "gah-proc-run", children: [
-          /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-proc-head", children: [
-            message.status === "running" ? sdk.T("后台工作中", "Working") : `${sdk.T("第 ", "Run ")}${i + 1}${sdk.T(" 轮", "")}`,
-            " · ",
-            ((_a2 = message.turns) == null ? void 0 : _a2.length) ?? 0,
-            sdk.T(" 步", " steps")
+      if (message.role !== "assistant") {
+        const text = message.text ?? "";
+        return /* @__PURE__ */ jsxRuntime.jsxs("details", { className: "gah-proc-event", children: [
+          /* @__PURE__ */ jsxRuntime.jsxs("summary", { children: [
+            /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-proc-event-tag", children: eventLabel(message) }),
+            /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-proc-event-text", children: text.replace(/\s+/g, " ").trim().slice(0, 240) })
           ] }),
-          /* @__PURE__ */ jsxRuntime.jsx(sdk.ProcessLog, { message })
+          /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-proc-event-body", children: text })
         ] }, index);
-      }),
-      /* @__PURE__ */ jsxRuntime.jsx("div", { ref: end })
-    ] });
+      }
+      run += 1;
+      return /* @__PURE__ */ jsxRuntime.jsxs("section", { className: "gah-proc-run", children: [
+        /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-proc-head", children: [
+          message.status === "running" ? sdk.T("后台工作中", "Working") : `${sdk.T("第 ", "Run ")}${run}${sdk.T(" 轮", "")}`,
+          " · ",
+          ((_a2 = message.turns) == null ? void 0 : _a2.length) ?? 0,
+          sdk.T(" 步", " steps")
+        ] }),
+        /* @__PURE__ */ jsxRuntime.jsx(sdk.ProcessLog, { message })
+      ] }, index);
+    }) });
   }
   function ConductorProcessView({ api }) {
     var _a;

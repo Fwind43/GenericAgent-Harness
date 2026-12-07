@@ -542,3 +542,68 @@ def test_swarm_steer_note_and_reply_to_render_as_wake_card(output_app, browser):
     assert user_wake.locator(".cw-tasks .cw-id").inner_text() == "#20"
     assert not errors, errors
     page.close()
+
+
+def conductor_history(runs=12):
+    messages = []
+    for n in range(runs):
+        messages.append({"role": "user", "status": "done", "text": "[Conductor] Delegated task(s) finished:\n- t%02d \u00b7 job %d \u00b7 done\n0 task(s) still running." % (n, n),
+                         "source": "conductor", "metadata": {"conductor": {"kind": "wake", "tasks": [{"id": "t%02d" % n, "title": "job %d" % n, "status": "done"}], "running": 0}}})
+        messages.append({"role": "assistant", "status": "done", "text": "run %d done" % n, "turns": [
+            {"turn": k + 1, "summary": "run %d step %d" % (n, k + 1), "status": "done", "reply": "reply %d.%d" % (n, k + 1), "tools": []} for k in range(4)]})
+    messages.append({"role": "user", "status": "done", "source": "conductor-reflect",
+                     "text": "[Conductor event \u00b7 repo issue watch (ref-abc)]\nnew issue #10\nAction: triage it"})
+    messages.append({"role": "assistant", "status": "done", "text": "final", "turns": [
+        {"turn": 1, "summary": "final step 1", "status": "done", "reply": "r1", "tools": []},
+        {"turn": 2, "summary": "final step 2", "status": "done", "reply": "r2", "tools": []},
+        {"turn": 3, "summary": "LAST STEP", "status": "done", "reply": "LAST REPLY", "tools": []}]})
+    return messages
+
+
+def test_conductor_process_shows_last_run_after_switching_view(conductor_app, browser):
+    fe, _, base = conductor_app
+    fe.messages = conductor_history()
+    page = browser.new_page(locale="zh-CN", viewport={"width": 1280, "height": 720})
+    errors = []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    page.goto(base)
+    page.wait_for_selector(".msg")
+    open_process(page)
+    last = page.locator(".gah-proc-run").last
+    pw.expect(last.locator(".step > summary").last).to_contain_text("LAST STEP")
+    page.wait_for_timeout(300)
+    box = page.evaluate("""() => {
+        const v = document.getElementById('gah-view-conductor');
+        const runs = v.querySelectorAll('.gah-proc-run');
+        const r = runs[runs.length - 1].getBoundingClientRect(), vr = v.getBoundingClientRect();
+        const c = document.querySelector('.composer');
+        return {bottom: r.bottom, view: vr.bottom, composer: c ? c.getBoundingClientRect().top : vr.bottom,
+                gap: v.scrollHeight - v.scrollTop - v.clientHeight};
+    }""")
+    # The newest run must be scrolled fully into view (not hidden below the fold or under the composer).
+    assert box["gap"] <= 2, box
+    assert box["bottom"] <= min(box["view"], box["composer"]) + 1, box
+    assert not errors, errors
+    page.close()
+
+
+def test_conductor_process_shows_event_notifications(conductor_app, browser):
+    fe, _, base = conductor_app
+    fe.messages = conductor_history(2)
+    page = browser.new_page(locale="zh-CN", viewport={"width": 1280, "height": 900})
+    page.goto(base)
+    page.wait_for_selector(".msg")
+    open_process(page)
+    pw.expect(page.locator(".gah-proc-run")).to_have_count(3)
+    events = page.locator("#gah-view-conductor .gah-proc-event")
+    pw.expect(events).to_have_count(3)
+    assert "job 0" in events.nth(0).inner_text()
+    assert "repo issue watch" in events.nth(2).inner_text()
+    # Each notification sits right before the run it woke up.
+    order = page.evaluate("""() => [...document.querySelectorAll('#gah-view-conductor .gah-proc-event, #gah-view-conductor .gah-proc-run')]
+        .map(e => e.classList.contains('gah-proc-event') ? 'E' : 'R').join('')""")
+    assert order == "ERERER", order
+    ev = events.nth(2)
+    ev.locator("summary").click()
+    assert "triage it" in ev.inner_text()
+    page.close()

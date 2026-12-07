@@ -508,21 +508,65 @@ function Toggle({ api }: { api: PluginAPI }) {
   );
 }
 
+function eventLabel(message: Message) {
+  const source = (message as { source?: string }).source ?? '', text = message.text ?? '';
+  if (source === 'conductor-reflect' || text.startsWith('[Conductor event')) return T('\u4e8b\u4ef6\u901a\u77e5', 'Event');
+  if (source.startsWith('conductor') || text.startsWith('[Conductor]')) return T('\u5b50\u4efb\u52a1\u5524\u9192', 'Task wake-up');
+  return T('\u7528\u6237\u6d88\u606f', 'User message');
+}
+
+function scrollParent(el: HTMLElement | null) {
+  for (let node = el?.parentElement; node; node = node.parentElement) {
+    if (/(auto|scroll)/.test(getComputedStyle(node).overflowY)) return node;
+  }
+  return null;
+}
+
 function ProcessHistory({ messages }: { messages: Message[] }) {
-  const runs = messages.map((message, index) => ({ message, index })).filter(({ message }) => message.role === 'assistant' && (message.turns?.length || message.partial));
-  const partial = runs.filter(({ message }) => message.partial).map(({ index }) => index);
+  // Show every run plus the user/event messages that woke it, in conversation order.
+  const items = messages.map((message, index) => ({ message, index })).filter(({ message }) =>
+    message.role === 'user' ? !!(message.text || message.partial) : message.role === 'assistant' && !!(message.turns?.length || message.partial));
+  const runs = items.filter(({ message }) => message.role === 'assistant');
+  const partial = items.filter(({ message }) => message.partial).map(({ index }) => index);
   const first = partial.length ? Math.min(...partial) : -1, last = partial.length ? Math.max(...partial) : -1;
   useEffect(() => { if (first >= 0) host.loadMessages(first, last + 1); }, [first, last]);
-  const end = useRef<HTMLDivElement>(null);
+  const root = useRef<HTMLDivElement>(null), stick = useRef(true);
   const tail = runs.at(-1)?.message, steps = tail?.turns?.length ?? 0;
-  useEffect(() => { end.current?.scrollIntoView({ block: 'end' }); }, [runs.length, steps, tail?.status]);
-  if (!runs.length) return <div className="gah-proc-empty">{T('\u6682\u65e0\u6267\u884c\u8fc7\u7a0b', 'No execution steps yet')}</div>;
-  return <div className="gah-proc">
-    {runs.map(({ message, index }, i) => <section key={index} className="gah-proc-run">
-      <div className="gah-proc-head">{message.status === 'running' ? T('\u540e\u53f0\u5de5\u4f5c\u4e2d', 'Working') : `${T('\u7b2c ', 'Run ')}${i + 1}${T(' \u8f6e', '')}`} · {message.turns?.length ?? 0}{T(' \u6b65', ' steps')}</div>
-      <ProcessLog message={message} />
-    </section>)}
-    <div ref={end} />
+  const pin = () => {
+    const box = scrollParent(root.current);
+    if (box && box.clientHeight && stick.current) box.scrollTop = box.scrollHeight;
+  };
+  // Keep the newest run fully in view: follow the bottom while the user stays there, and re-pin when the
+  // view becomes visible again (scrolling a hidden panel is a no-op, so the last run used to stay off-screen).
+  useEffect(() => {
+    const box = scrollParent(root.current);
+    if (!box) return;
+    const onScroll = () => { if (box.clientHeight) stick.current = box.scrollHeight - box.scrollTop - box.clientHeight < 48; };
+    let height = box.clientHeight;
+    const ro = new ResizeObserver(() => { if (box.clientHeight !== height) { height = box.clientHeight; pin(); } });
+    box.addEventListener('scroll', onScroll, { passive: true });
+    ro.observe(box);
+    pin();
+    return () => { box.removeEventListener('scroll', onScroll); ro.disconnect(); };
+  }, [items.length > 0]);
+  useEffect(pin, [items.length, steps, tail?.status]);
+  if (!items.length) return <div className="gah-proc-empty">{T('\u6682\u65e0\u6267\u884c\u8fc7\u7a0b', 'No execution steps yet')}</div>;
+  let run = 0;
+  return <div className="gah-proc" ref={root}>
+    {items.map(({ message, index }) => {
+      if (message.role !== 'assistant') {
+        const text = message.text ?? '';
+        return <details key={index} className="gah-proc-event">
+          <summary><span className="gah-proc-event-tag">{eventLabel(message)}</span><span className="gah-proc-event-text">{text.replace(/\s+/g, ' ').trim().slice(0, 240)}</span></summary>
+          <div className="gah-proc-event-body">{text}</div>
+        </details>;
+      }
+      run += 1;
+      return <section key={index} className="gah-proc-run">
+        <div className="gah-proc-head">{message.status === 'running' ? T('\u540e\u53f0\u5de5\u4f5c\u4e2d', 'Working') : `${T('\u7b2c ', 'Run ')}${run}${T(' \u8f6e', '')}`} · {message.turns?.length ?? 0}{T(' \u6b65', ' steps')}</div>
+        <ProcessLog message={message} />
+      </section>;
+    })}
   </div>;
 }
 
