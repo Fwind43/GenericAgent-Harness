@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { T, language } from '../i18n';
 import { settings, useSettings } from '../settings';
+import { installLabel, phaseText, type ShellUpdate } from './updateStatus';
 
 // Built-in "Updates" settings section. Only exists inside the desktop shell, where the
 // preload exposes window.gahDesktop.updates; the main-process Updater pushes its state
@@ -14,7 +15,7 @@ type UpdateState = {
   releasesPage: string; settingsFile: string; autoCheck: boolean; mirror: string; presets: Preset[];
   phase: string; kind: string | null; shellHint?: string | null; version: string | null; received: number; total: number;
   error: string | null; checkedAt: number | null; busy: boolean;
-  shellUpdate?: { version: string; kind: 'shell' | 'manual'; required: boolean } | null;
+  shellUpdate?: ShellUpdate | null;
   migrationEnabled?: boolean; migrationPaused?: boolean; cancellable?: boolean; log: LogLine[];
 };
 type UpdatesApi = {
@@ -87,27 +88,6 @@ const logText = (msg: string) => {
   return msg;
 };
 
-function phaseText(s: UpdateState) {
-  switch (s.phase) {
-    case 'checking': return T('正在检查更新…', 'Checking for updates…');
-    case 'latest': return api?.installShell
-      ? T('代码和桌面壳均已是最新版本', 'Code and desktop shell are up to date')
-      : T('代码已是最新版本；桌面壳请查看下载页', 'Code is up to date; check the download page for desktop shell updates');
-    case 'available': return s.kind === 'manual'
-      ? T(`桌面壳 ${s.version} 可用，需要手动下载安装包`, `Desktop shell ${s.version} is available; download the installer manually`)
-      : s.kind === 'shell'
-        ? T(`桌面壳 ${s.version} 可更新`, `Desktop shell ${s.version} is available`)
-        : T(`代码 ${s.version} 可更新`, `Code ${s.version} is available`);
-    case 'downloading': return T('正在下载…', 'Downloading…');
-    case 'verifying': return T('正在校验文件…', 'Verifying…');
-    case 'installing': return T('正在安装…', 'Installing…');
-    case 'ready': return T(`${s.version} 已就绪，重启后生效`, `${s.version} is ready; restart to apply`);
-    case 'error': return T('更新失败：', 'Update failed: ') + (s.error || '');
-    case 'source': return T('源码运行，不支持自动更新（请用 git pull）', 'Running from source; use git pull to update');
-    default: return T('尚未检查', 'Not checked yet');
-  }
-}
-
 export function UpdateSettings() {
   const { open, active } = useSettings();
   const visible = open && active === ID;
@@ -154,6 +134,7 @@ export function UpdateSettings() {
   const openReleases = () => {
     if (s && desktop?.openExternal) run(desktop.openExternal(s.releasesPage));
   };
+  const install = s ? installLabel(s) : null;
   const pct = s && s.total > 0 ? Math.min(100, Math.round(s.received / s.total * 100)) : null;
   const isPreset = !!s && s.presets.some(p => p.value === s.mirror);
   const custom = !!s && (editing || !isPreset);
@@ -182,7 +163,7 @@ export function UpdateSettings() {
           <div className={'gah-update-card phase-' + s.phase} aria-live="polite">
             <div className="gah-update-status">
               <span className={'gah-update-dot' + (working ? ' busy' : '')} />
-              <span className="gah-update-phase">{phaseText(s)}</span>
+              <span className="gah-update-phase">{phaseText(s, !!api.installShell)}</span>
               {s.checkedAt && !working && <span className="gah-update-time">{T('上次检查', 'Last checked')} {clock(s.checkedAt)}</span>}
             </div>
             {(s.phase === 'downloading' || s.phase === 'verifying' || s.phase === 'installing') && <div className="gah-update-progress">
@@ -192,8 +173,8 @@ export function UpdateSettings() {
               {s.phase === 'downloading' && <span>{mb(s.received)}{s.total ? ' / ' + mb(s.total) : ''}{pct !== null ? ` · ${pct}%` : ''}</span>}
             </div>}
             <div className="gah-update-actions">
-              {s.phase === 'available' && <button type="button" className="gah-update-btn primary" disabled={working} onClick={() => run(api.install())}>
-                {s.kind === 'manual' ? T('下载桌面安装包', 'Download desktop installer') : s.kind === 'shell' ? T('更新桌面壳', 'Update desktop shell') : T('更新代码', 'Update code')}</button>}
+              {install && <button type="button" className="gah-update-btn primary" disabled={working} onClick={() => run(api.install())}>
+                {install}</button>}
               {s.cancellable && api.cancel && <button type="button" className="gah-update-btn" onClick={() => run(api.cancel!())}>{s.phase === 'checking' ? T('取消检查', 'Cancel check') : T('取消下载', 'Cancel download')}</button>}
               {s.phase === 'ready' && <button type="button" className="gah-update-btn primary" onClick={() => run(api.restart())}>{T('立即重启', 'Restart now')}</button>}
               {s.phase === 'error' && <button type="button" className="gah-update-btn" disabled={working} onClick={() => run(api.check())}>{T('重试', 'Retry')}</button>}

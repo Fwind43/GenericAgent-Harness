@@ -448,12 +448,22 @@ fn check(app: &AppHandle) -> Result<(), String> {
             ),
         );
     }
-    set(
-        app,
-        json!({"checkedAt":now(),"shellUpdate":hint,"phase":if pending.is_some() {"ready"} else if available || hint.is_some() {"available"} else {"latest"},
-        "kind":if pending.is_some() || available {Some("app")} else {None},"version":pending.map(|(v,_)|v.to_string()).or_else(||available.then(||v.to_string()))}),
-    );
+    let mut view = checked_view(pending.map(|(v, _)| v), available, &v, hint);
+    view["checkedAt"] = json!(now());
+    set(app, view);
     Ok(())
+}
+
+/// State published after a completed check. `phase`/`kind`/`version` describe the code update
+/// only; a desktop shell update travels separately in `shellUpdate`.
+fn checked_view(
+    pending: Option<Version>,
+    available: bool,
+    latest: &Version,
+    hint: Option<Value>,
+) -> Value {
+    json!({"shellUpdate":hint,"phase":if pending.is_some() {"ready"} else if available {"available"} else {"latest"},
+    "kind":if pending.is_some() || available {Some("app")} else {None},"version":pending.map(|v|v.to_string()).or_else(||available.then(||latest.to_string()))})
 }
 
 fn extract(file: fs::File, dir: &Path) -> Result<(), String> {
@@ -879,4 +889,48 @@ pub fn background(app: AppHandle) {
             std::thread::sleep(Duration::from_secs(6 * 60 * 60));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ver(s: &str) -> Version {
+        Version::parse(s).unwrap()
+    }
+
+    #[test]
+    fn shell_hint_alone_keeps_code_latest() {
+        // Issue #11: code up to date + recommended shell update must not become
+        // phase=available with an empty kind/version ("代码 null 可更新").
+        for hint in [
+            json!({"version":"0.1.23","kind":"shell","required":false}),
+            json!({"version":"0.1.23","kind":"manual","required":false}),
+            json!({"version":"0.1.23","kind":"manual","required":true}),
+        ] {
+            let view = checked_view(None, false, &ver("0.1.23"), Some(hint.clone()));
+            assert_eq!(view["phase"], "latest", "{view}");
+            assert!(view["kind"].is_null() && view["version"].is_null(), "{view}");
+            assert_eq!(view["shellUpdate"], hint);
+        }
+    }
+
+    #[test]
+    fn code_update_and_ready_states_are_unchanged() {
+        let hint = json!({"version":"0.1.23","kind":"manual","required":false});
+        let view = checked_view(None, true, &ver("0.1.23"), Some(hint.clone()));
+        assert_eq!(view["phase"], "available");
+        assert_eq!(view["kind"], "app");
+        assert_eq!(view["version"], "0.1.23");
+        assert_eq!(view["shellUpdate"], hint);
+
+        let view = checked_view(Some(ver("0.1.22")), false, &ver("0.1.23"), None);
+        assert_eq!(view["phase"], "ready");
+        assert_eq!(view["kind"], "app");
+        assert_eq!(view["version"], "0.1.22");
+
+        let view = checked_view(None, false, &ver("0.1.23"), None);
+        assert_eq!(view["phase"], "latest");
+        assert!(view["kind"].is_null() && view["version"].is_null() && view["shellUpdate"].is_null());
+    }
 }
