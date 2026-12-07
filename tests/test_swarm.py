@@ -492,3 +492,17 @@ def test_worker_end_turn_answers_user_first(load, world, worker_mod, monkeypatch
     # host wake-ups may end silently
     start("[Swarm] You were mentioned on the board.\n#3 @alice: done")
     assert end(reply("")).next_prompt is None
+
+
+def test_attention_reports_whether_the_swarm_waits_on_the_user(load, world):
+    ctx = load()
+    attention = ctx.provided["swarm.attention"]
+    assert attention() == []
+    world.route("toggle", {"session_id": "coord", "enabled": True})
+    world.call({"op": "add", "name": "a", "role": "R"}, session_id="coord")
+    assert [(r["session_id"], r["needs_user"], r["kind"], r["open"]) for r in attention()] == [
+        ("coord", False, "active", 1)]
+    world.call({"op": "await_user", "summary": "Draft ready for review"}, session_id="coord")
+    assert [(r["needs_user"], r["kind"]) for r in attention()] == [(True, "ask")]
+    world.route("post", {"session_id": "coord", "text": "Please revise"})
+    assert [(r["needs_user"], r["kind"]) for r in attention()] == [(False, "active")]

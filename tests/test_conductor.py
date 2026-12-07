@@ -816,3 +816,16 @@ def test_worker_exposes_autopilot_tools_without_conductor_mode(harness, monkeypa
     assert "### Conductor mode" not in rendered
     outcome = tools["autopilot_finish"](None, {"status": "done", "summary": "All done"}, None)
     assert json.loads(outcome.msg)["finished"] == "done"
+
+
+def test_attention_reports_who_is_waiting_on_the_user(harness):
+    attention = harness.services["conductor.attention"]
+    plan = harness.store.data["progress"].setdefault("parent", {"stage": 1, "goal": "ship", "history": []})
+    plan.update(status="active", reason="")
+    assert [(r["session_id"], r["needs_user"], r["kind"]) for r in attention()] == [("parent", False, "active")]
+    plan.update(status="blocked", reason="waiting for user answer")
+    assert [(r["needs_user"], r["kind"]) for r in attention()] == [(True, "ask")]
+    plan.update(status="idle_backoff", reason="no progress; retrying every 30 minutes")
+    assert [(r["needs_user"], r["kind"]) for r in attention()] == [(True, "stalled")]
+    plan.update(status="done", reason="")
+    assert attention() == []

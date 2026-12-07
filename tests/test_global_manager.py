@@ -334,3 +334,29 @@ def test_explicit_manager_report_not_duplicated_on_finish(tmp_path):
         assert len([s for s in runs.started if s[1] == msid]) == 1
     finally:
         ctx.scope.dispose()
+
+
+def test_board_splits_driven_sessions_by_whether_they_need_the_user(tmp_path):
+    ctx, sessions, runs, host, _, msid = _mount_manager(tmp_path)
+    try:
+        asking = sessions.create(title="Asking", select=False)["id"]
+        working = sessions.create(title="Working", select=False)["id"]
+        ctx.provide("conductor.attention", lambda: [
+            {"source": "conductor", "session_id": working, "needs_user": False, "kind": "active"},
+            {"source": "conductor", "session_id": asking, "needs_user": True, "kind": "ask"},
+            {"source": "conductor", "session_id": msid, "needs_user": True, "kind": "blocked"},
+            {"source": "conductor", "session_id": "deleted", "needs_user": True, "kind": "blocked"},
+        ])
+        _, board = host.routes[("GET", "board")]({})
+        assert [(r["title"], r["needs_user"]) for r in board["attention"]] == [("Asking", True), ("Working", False)]
+    finally:
+        ctx.scope.dispose()
+
+
+def test_board_survives_without_optional_attention_providers(tmp_path):
+    ctx, _, _, host, _, _ = _mount_manager(tmp_path)
+    try:
+        _, board = host.routes[("GET", "board")]({})
+        assert board["attention"] == []
+    finally:
+        ctx.scope.dispose()

@@ -110,10 +110,41 @@ def apply(ctx, config):
             save()
             return state["manager"]
 
+    def attention():
+        """Every session another plugin drives, split by whether it is waiting on the user."""
+        with lock:
+            mine = {i["session_id"]: i for i in items.values()}
+            manager_sid = state["manager"]
+        rows = []
+        for name in ("conductor.attention", "swarm.attention"):
+            try:  # resolved per call: these plugins are optional and may load or stop later
+                rows.extend(ctx.get(name)())
+            except Exception as error:
+                log.debug("global-manager: %s unavailable: %s", name, error)
+        out = []
+        for row in rows:
+            sid = row.get("session_id")
+            if not sid or sid == manager_sid:
+                continue
+            try:
+                record = sessions.get(sid, light=True) or {}
+            except Exception:
+                record = {}
+            if not record:
+                continue  # the session was deleted; its plugin state is just stale
+            item = mine.get(sid)
+            out.append({**row, "title": record.get("title") or sid,
+                        "project_name": item["project_name"] if item else "",
+                        "commission": item["id"] if item else ""})
+        out.sort(key=lambda r: (not r["needs_user"], r["title"]))
+        return out
+
     def board():
         with lock:
-            return {"session_id": state["manager"], "items": sorted(
+            data = {"session_id": state["manager"], "items": sorted(
                 (dict(i) for i in items.values()), key=lambda i: i["updated"], reverse=True)}
+        data["attention"] = attention()
+        return data
 
     def route(body):
         title, goal = text(body, "title", 100), text(body, "goal", 12000)

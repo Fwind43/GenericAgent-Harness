@@ -1796,6 +1796,37 @@ def apply(ctx, config):
     ctx.provide("conductor.mode", SimpleNamespace(
         enabled=is_enabled, toggle=set_enabled, active=is_active, set_active=set_active_mode,
         reflect=is_reflect, set_reflect=set_reflect_mode))
+
+    def attention():
+        """One row per session this plugin drives: does it wait on the user, or run on its own?"""
+        rows = []
+        with lock:
+            parents = set(enabled) | set(active) | {t["parent"] for t in tasks.values() if not t["resolved"]}
+            for parent in parents:
+                counts = _counts(parent)
+                plan = counts["progress"]
+                status, reason = plan.get("status") or "active", str(plan.get("reason") or "")
+                review = len(counts["awaiting_review"])
+                kind = None
+                if status == "blocked":
+                    kind = "ask" if reason == "waiting for user answer" else "blocked"
+                elif status == "idle_backoff":
+                    kind = "model_failing" if reason.startswith(_RETRY_REASONS) else "stalled"
+                elif review and not counts["running"] and not active.get(parent):
+                    kind = "review"  # nobody but the user will pick these results up
+                needs = kind is not None
+                if not needs:
+                    if status in ("done", "paused") and not counts["open"]:
+                        continue  # finished or parked with nothing left open
+                    kind = status
+                rows.append({"source": "conductor", "session_id": parent, "needs_user": needs, "kind": kind,
+                             "reason": reason, "goal": _clip(plan.get("goal") or "", 160),
+                             "running": counts["running"], "open": counts["open"], "review": review,
+                             "autopilot": bool(active.get(parent)) and not enabled.get(parent),
+                             "next_at": plan.get("next_continue_at")})
+        return rows
+
+    ctx.provide("conductor.attention", attention)
     ctx.on("run.event", on_instruction_event)
     ctx.on("run.finished", on_finished)
     script, style = HERE / "client.js", HERE / "client.css"

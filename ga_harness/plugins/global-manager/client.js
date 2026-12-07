@@ -17,6 +17,37 @@ window.GAH.define('global-manager', api => {
   panel.hidden = true;
   const heading = panel.appendChild(el('summary'));
   const list = panel.appendChild(el('ul'));
+  // Sessions driven by conductor, autopilot or swarm, split by whether they wait on the user.
+  const attention = panel.appendChild(el('ul'));
+  attention.className = 'gah-manager-attention';
+  const kinds = {
+    ask: T('在等你回答', 'Waiting for your answer'), blocked: T('已阻塞', 'Blocked'),
+    model_failing: T('模型连续失败', 'Model keeps failing'), stalled: T('无进展，已降频重试', 'No progress, retrying slowly'),
+    review: T('结果待你验收', 'Results await your review'), paused: T('已暂停', 'Paused'),
+    active: T('推进中', 'In progress'), done: T('已完成', 'Done'),
+  };
+  const sources = { conductor: T('指挥家', 'Conductor'), autopilot: 'Autopilot', swarm: T('蜂群', 'Swarm') };
+  function attentionRow(entry) {
+    const row = el('li');
+    const name = entry.project_name ? `${entry.project_name} › ${entry.title}` : entry.title;
+    const link = el('button', name);
+    link.type = 'button';
+    link.onclick = () => select(entry.session_id, entry.title).catch(err => api.notice(String(err)));
+    const source = sources[entry.autopilot ? 'autopilot' : entry.source] || entry.source;
+    const facts = [source, kinds[entry.kind] || entry.kind];
+    if (entry.running) facts.push(`${entry.running} ${T('个在跑', 'running')}`);
+    if (entry.review) facts.push(`${entry.review} ${T('个待验收', 'to review')}`);
+    row.append(link, el('span', facts.join(' · ')));
+    const detail = entry.needs_user ? (entry.reason || entry.goal) : entry.goal;
+    if (detail) row.append(el('p', detail));
+    return row;
+  }
+  function group(label, entries, className) {
+    if (!entries.length) return;
+    const head = el('li', `${label} · ${entries.length}`);
+    head.className = `gah-manager-group ${className}`;
+    attention.append(head, ...entries.map(attentionRow));
+  }
   let manager = '', current = '', version = 0, opening = false;
   const { React, Slot } = window.GAH;
   const h = React.createElement;
@@ -262,8 +293,15 @@ window.GAH.define('global-manager', api => {
       if (token !== version || api.signal.aborted) return;
       manager = data.session_id;
       const waiting = data.items.filter(item => item.status === 'waiting').length;
-      launch.textContent = launchLabel() + (waiting ? ` · ${waiting}` : '');
-      heading.textContent = `${T('委托任务', 'Assignments')} · ${data.items.length}` + (waiting ? ` · ${waiting} ${T('项等你决定', 'need a decision')}` : '');
+      const entries = data.attention || [];
+      const needs = entries.filter(entry => entry.needs_user);
+      const badge = waiting + needs.length;
+      launch.textContent = launchLabel() + (badge ? ` · ${badge}` : '');
+      heading.textContent = `${T('委托任务', 'Assignments')} · ${data.items.length}` + (waiting ? ` · ${waiting} ${T('项等你决定', 'need a decision')}` : '')
+        + (needs.length ? ` · ${needs.length} ${T('个会话需要你处理', 'sessions need you')}` : '');
+      attention.replaceChildren();
+      group(T('需要你处理', 'Needs you'), needs, 'warn');
+      group(T('系统自行推进', 'Running on its own'), entries.filter(entry => !entry.needs_user), '');
       list.replaceChildren();
       if (!data.items.length) list.append(el('li', T('暂无委托任务。', 'No assignments yet.')));
       for (const item of data.items) {

@@ -1132,6 +1132,22 @@ def apply(ctx, config):
 
     ctx.provide("swarm.mode", SimpleNamespace(
         enabled=is_enabled, toggle=lambda sid, on: toggle({"session_id": sid, "enabled": bool(on)})["enabled"]))
+
+    def attention():
+        """One row per enabled swarm: does it wait on the user, or run on its own?"""
+        rows = []
+        with lock:
+            for sid, sw in swarms.items():
+                if not sw.get("enabled"):
+                    continue
+                paused = sw.get("paused")
+                kind = "ask" if sw.get("awaiting_user") else "paused" if paused else "active"
+                rows.append({"source": "swarm", "session_id": sid, "needs_user": kind != "active", "kind": kind,
+                             "reason": paused if isinstance(paused, str) else "",
+                             "open": sum(not m.get("removed") for m in sw["members"].values())})
+        return rows
+
+    ctx.provide("swarm.attention", attention)
     script, style = HERE / "client.js", HERE / "client.css"
     ctx.scope.add(host.register("swarm", script=script if script.is_file() else None,
                                 style=style if style.is_file() else None, order=37,

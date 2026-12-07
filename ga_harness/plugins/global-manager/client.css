@@ -24,3 +24,5 @@ html:lang(en) body:has(.gah-manager-board:not([hidden])) #thread .empty::before 
 .gah-manager-board li button { border: 0; padding: 0; background: none; color: var(--accent); font: inherit; text-align: start; cursor: pointer; }
 .gah-manager-board li span { margin-inline-start: 8px; color: var(--muted); }
 .gah-manager-board li p { white-space: pre-wrap; margin: 4px 0; }
+.gah-manager-board li.gah-manager-group { color: var(--muted); font-weight: 600; }
+.gah-manager-board li.gah-manager-group.warn { color: var(--danger); }
