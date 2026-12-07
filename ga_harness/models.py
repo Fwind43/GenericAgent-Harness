@@ -330,6 +330,17 @@ def _replace(path, payload):
             os.unlink(name)
 
 
+def _same(key, a, b):
+    """Equal values; the provider table also compares key order (it is the display order)."""
+    if a != b:
+        return False
+    return key != llmconfig.PROVIDERS or not (isinstance(a, dict) and isinstance(b, dict)) or list(a) == list(b)
+
+
+def _same_data(before, after):
+    return before == after and all(_same(k, before.get(k), after.get(k)) for k in before)
+
+
 def _mykey_source(original, before, after, filename):
     """Rewrite only changed top-level ``NAME = {...}`` assignments in GA's mykey.py.
 
@@ -354,7 +365,7 @@ def _mykey_source(original, before, after, filename):
                 spans.setdefault(t.id, []).append(node)
     edits, appended = [], []
     for key in sorted(set(before) | set(after)):
-        if before.get(key) == after.get(key):
+        if _same(key, before.get(key), after.get(key)):
             continue
         nodes = spans.get(key, [])
         if key in before and not nodes:
@@ -396,9 +407,9 @@ def _mykey_source(original, before, after, filename):
     except Exception:
         raise ValueError("the edited mykey.py would not load; nothing was changed") from None
     for key in set(before) | set(after):
-        if before.get(key) == after.get(key):
+        if _same(key, before.get(key), after.get(key)):
             continue
-        if ns.get(key) != after.get(key):
+        if not _same(key, ns.get(key), after.get(key)):
             raise ValueError("mykey.py computes configurations dynamically; edit it locally") from None
     return bom + out.encode("utf-8")
 
@@ -922,6 +933,36 @@ class Models:
         data[llmconfig.PROVIDERS] = providers
         return False
 
+    def _provider_order(self, data, body):
+        """Reorder the provider table; the order is the display order in settings."""
+        providers = self._providers(data)
+        ids = body.get("ids")
+        if not isinstance(ids, list) or sorted(map(str, ids)) != sorted(providers) or len(set(ids)) != len(ids):
+            raise ValueError("provider order must list every provider exactly once")
+        data[llmconfig.PROVIDERS] = {pid: providers[pid] for pid in ids}
+        return False
+
+    def _provider_clear(self, data, body):
+        """Delete every model owned by one provider; the provider and its key stay."""
+        pid = body.get("id")
+        if not isinstance(pid, str) or pid not in self._providers(data):
+            raise ValueError("unknown provider")
+        keys = [k for k, v in data.items() if _supported(k, v) and v.get("provider") == pid]
+        if not keys:
+            raise ValueError("this provider has no models")
+        names = {_model_name(data[k]) for k in keys}
+        for mk, nos in _mixin_lists(data):
+            if any(_is_index(n) for n in nos):
+                raise ValueError(f"failover group {mk} references models by position; save it once in settings before deleting models")
+            members = _member_keys(data, data[mk])
+            if any(k in keys or (k is None and n in names) for n, k in zip(nos, members)):
+                raise ValueError(f"failover group {mk} uses models of this provider; remove them there first")
+        for k in keys:
+            del data[k]
+        if not any(_supported(k, v) for k, v in data.items()):
+            raise ValueError("keep at least one model configuration")
+        return True
+
     def change(self, body):
         with self.lock:
             self._idle()
@@ -941,6 +982,10 @@ class Models:
                 self._mixin_change(data, action, body)
             elif action == "provider_merge":
                 affects_models = self._provider_merge(data, body)
+            elif action == "provider_order":
+                affects_models = self._provider_order(data, body)
+            elif action == "provider_clear":
+                affects_models = self._provider_clear(data, body)
             elif action == "save_many":
                 affects_models, expanded = True, self._save_many(data, body.get("items"))
             elif action == "quick_add":
@@ -973,7 +1018,7 @@ class Models:
                 if not any(_supported(k, v) for k, v in data.items()):
                     raise ValueError("keep at least one model configuration")
             result = self._mykey_data(data)
-            if result == before:
+            if _same_data(before, result):
                 return self.config()  # nothing changed: keep the file and live sessions as they are
             payload = _mykey_source(original, before, result, str(path))
             agent = self.agent

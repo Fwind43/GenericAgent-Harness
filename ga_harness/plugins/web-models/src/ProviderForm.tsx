@@ -20,8 +20,8 @@ export function providerId(name: string, base: string, taken: Iterable<string>) 
   for (let n = 2; used.has(id); n++) id = `${root}-${n}`;
   return id;
 }
-export function ProviderForm({ entry, taken = [], models, disabled, onSave, onQuickSave, onDirtyChange, onReset, onOpenModel, onNewModel, fetchModels, onAddModels, revealKey }: {
-  entry?: ProviderEntry; taken?: string[]; models: ModelEntry[]; disabled: boolean; onSave: SaveModel; onQuickSave: QuickSave;
+export function ProviderForm({ entry, taken = [], models, disabled, onSave, onQuickSave, onClearModels, onDirtyChange, onReset, onOpenModel, onNewModel, fetchModels, onAddModels, revealKey }: {
+  entry?: ProviderEntry; taken?: string[]; models: ModelEntry[]; disabled: boolean; onSave: SaveModel; onQuickSave: QuickSave; onClearModels: (provider: string) => Promise<boolean>;
   onDirtyChange: (dirty: boolean) => void; onReset: () => void; onOpenModel: (key: string) => void; onNewModel: () => void;
   fetchModels: FetchModels; onAddModels: (provider: string, protocol: string, ids: string[]) => void; revealKey?: RevealKey;
 }) {
@@ -42,7 +42,7 @@ export function ProviderForm({ entry, taken = [], models, disabled, onSave, onQu
         <Credentials base={base} secret={secret} hasKey={entry?.has_key} hiddenURL={entry?.url_hidden} disabled={disabled} onBase={setBase} onSecret={setSecret} reveal={entry && revealKey ? () => revealKey({ provider: entry.id }) : undefined} />
       </Section>
       {entry && <Section title={T('\u6a21\u578b', 'Models')} hint={used ? T('\u70b9\u51fb\u6a21\u578b\u53ef\u76f4\u63a5\u7f16\u8f91\uff1b\u6709\u6a21\u578b\u65f6\u4e0d\u80fd\u5220\u9664\u670d\u52a1\u5546\u3002', 'Click a model to edit it here; a provider with models cannot be deleted.') : T('\u8fd8\u6ca1\u6709\u6a21\u578b\u4f7f\u7528\u6b64\u670d\u52a1\u5546\u3002', 'No models use this provider yet.')}>
-        <ProviderModels provider={entry.id} models={models} disabled={disabled} onSave={onQuickSave} onOpen={onOpenModel} onAdd={onNewModel} onDirtyChange={onModelDirty} />
+        <ProviderModels provider={entry.id} models={models} disabled={disabled} onSave={onQuickSave} onClear={onClearModels} onOpen={onOpenModel} onAdd={onNewModel} onDirtyChange={onModelDirty} />
         <div className="wide"><RemoteModels source={{ provider: entry.id, protocol, apibase: base.trim(), apikey: secret }} existing={existing} disabled={disabled}
           fetchModels={fetchModels} onAdd={ids => onAddModels(entry.id, protocol, ids)} /></div>
       </Section>}

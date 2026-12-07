@@ -212,3 +212,9 @@
 .gah-model-dialog .model-quick-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
 .gah-model-queued{font-size:10px;line-height:1;padding:2px 5px;border-radius:999px;background:color-mix(in srgb,var(--accent,#3b82f6) 16%,transparent);color:var(--accent,#3b82f6)}
 .gah-picker-note{margin:0 0 8px;font-size:11px;color:var(--muted)}
+/* Provider drag reorder and "clear all" models (issue #7). */
+.gah-model-dialog .model-list-item.is-sortable{cursor:grab}
+.gah-model-dialog .model-list-item.is-dragging{opacity:.5}
+.gah-model-dialog .model-list-item.is-drop-target{border-color:var(--accent);box-shadow:inset 0 2px var(--accent)}
+.gah-model-dialog .model-owned-tools{display:inline-flex;gap:8px;align-items:center}
+.gah-model-dialog .danger-text{color:var(--danger,#d64545)}

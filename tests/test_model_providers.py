@@ -138,3 +138,40 @@ def test_provider_rules(tmp_path):
     store.change({"action": "delete", "key": "native_oai_config_two", "revision": rev(store)})
     cfg = store.change({"action": "provider_delete", "id": "acme", "revision": rev(store)})
     assert cfg["providers"] == [] and "providers" not in read_cfg(store.source.file)
+
+
+def test_provider_order_persists_and_rejects_partial_lists(tmp_path):
+    store = make_models(tmp_path)
+    for pid in ("acme", "beta", "gamma"):
+        psave(store, pid, name=pid.title(), apibase=f"https://{pid}.invalid/v1", apikey=f"test-secret-{pid}")
+    before = [c.backend.name for c in store.agent.llmclients]
+    cfg = store.change({"action": "provider_order", "ids": ["gamma", "acme", "beta"], "revision": rev(store)})
+    assert [p["id"] for p in cfg["providers"]] == ["gamma", "acme", "beta"]
+    assert list(read_cfg(store.source.file)["providers"]) == ["gamma", "acme", "beta"]
+    assert [p["id"] for p in store.config()["providers"]] == ["gamma", "acme", "beta"]
+    assert [c.backend.name for c in store.agent.llmclients] == before
+    for ids in (["gamma", "acme"], ["gamma", "acme", "beta", "beta"], ["gamma", "acme", "nope"], None):
+        with pytest.raises(ValueError):
+            store.change({"action": "provider_order", "ids": ids, "revision": rev(store)})
+    assert list(read_cfg(store.source.file)["providers"]) == ["gamma", "acme", "beta"]
+
+
+def test_provider_clear_removes_only_its_models(tmp_path):
+    store = make_models(tmp_path)
+    psave(store)
+    psave(store, "beta", name="Beta", apibase="https://beta.invalid/v1", apikey="test-secret-beta")
+    msave(store, "native_oai_config_two", provider="acme", model="acme-two")
+    msave(store, "native_oai_config_three", provider="acme", model="acme-three")
+    msave(store, "native_oai_config_four", provider="beta", model="beta-four")
+    cfg = store.change({"action": "provider_clear", "id": "acme", "revision": rev(store)})
+    keys = {e["key"] for e in cfg["entries"]}
+    assert "native_oai_config_two" not in keys and "native_oai_config_three" not in keys
+    assert {"native_oai_config_one", "native_oai_config_four"} <= keys
+    data = read_cfg(store.source.file)
+    assert data["providers"]["acme"]["apikey"] == "test-secret-acme"  # provider and key kept
+    assert "native_oai_config_two" not in data
+    assert data[llmconfig.MYKEY_MODEL_PROVIDERS] == {"native_oai_config_four": "beta"}
+    with pytest.raises(ValueError, match="no models"):
+        store.change({"action": "provider_clear", "id": "acme", "revision": rev(store)})
+    with pytest.raises(ValueError, match="unknown provider"):
+        store.change({"action": "provider_clear", "id": "missing", "revision": rev(store)})

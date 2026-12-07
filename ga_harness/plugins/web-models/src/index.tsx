@@ -16,6 +16,7 @@ export function Models({ api }: { api: PluginAPI }) {
   const [query, setQuery] = useState(''), [section, setSection] = useState('');
   const [edit, setEdit] = useState<Edit>({ kind: 'provider', serial: 0 }), [detail, setDetail] = useState(false);
   const [quick, setQuick] = useState(false);
+  const [drag, setDrag] = useState(''), [over, setOver] = useState('');
   const draft = useRef(false), blocked = useRef(false), leaving = useRef(false), alive = useRef(true);
   const heading = useRef<HTMLHeadingElement>(null);
   const onDirtyChange = useCallback((value: boolean) => { draft.current = value; }, []);
@@ -80,6 +81,28 @@ export function Models({ api }: { api: PluginAPI }) {
       const next = await api.host.post<ModelResult>('/api/models/config', { action, revision: config.revision, key, ...(values ? { values } : {}) });
       setConfig(next.config); api.setState(next.state);
       api.notice(T('\u914d\u7f6e\u5df2\u4fdd\u5b58\u5e76\u751f\u6548', 'Configuration saved and applied'));
+    }, setError);
+  };
+  const clearModels = async (provider: string) => {
+    if (!config?.writable || busy) return false;
+    setError('');
+    return run(async () => {
+      const next = await api.host.post<ModelResult>('/api/models/config', { action: 'provider_clear', revision: config.revision, id: provider });
+      setConfig(next.config); api.setState(next.state);
+      api.notice(T('\u5df2\u6e05\u7a7a\u8be5\u670d\u52a1\u5546\u7684\u6a21\u578b', 'Cleared the models of this provider'));
+    }, setError);
+  };
+  // Provider order is the full id list; dragging is offered only on the unfiltered list.
+  const reorder = (from: string, to: string) => {
+    if (!config?.writable || busy || from === to) return;
+    const ids = config.providers.map(item => item.id), start = ids.indexOf(from), end = ids.indexOf(to);
+    if (start < 0 || end < 0) return;
+    ids.splice(end, 0, ...ids.splice(start, 1));
+    setError('');
+    void run(async () => {
+      const next = await api.host.post<ModelResult>('/api/models/config', { action: 'provider_order', revision: config.revision, ids });
+      setConfig(next.config); api.setState(next.state);
+      api.notice(T('\u670d\u52a1\u5546\u987a\u5e8f\u5df2\u4fdd\u5b58', 'Provider order saved'));
     }, setError);
   };
   async function load() {
@@ -164,6 +187,7 @@ export function Models({ api }: { api: PluginAPI }) {
       api.notice(T('\u5df2\u5408\u5e76 ' + count + ' \u4e2a\u91cd\u590d\u670d\u52a1\u5546', 'Merged ' + count + ' duplicate providers'));
     }, setError); };
   const locked = busy || !config?.writable, browsing = working || changing;
+  const sortable = !locked && !browsing && !query && (config?.providers.length ?? 0) > 1;
   const names = config ? providerNames(config) : new Map<string, string>();
   const isModel = edit.kind === 'model', isMixin = edit.kind === 'mixin';
   const title = isModel ? entry?.values.name || entry?.values.model || entry?.key : isMixin ? mixin?.key : provider?.values.name || provider?.id;
@@ -204,7 +228,15 @@ export function Models({ api }: { api: PluginAPI }) {
               <div className="model-list" aria-label={isModel ? T('模型列表', 'Model list') : isMixin ? T('故障转移组列表', 'Failover group list') : T('服务商列表', 'Provider list')}>
                 {isModel ? entries.map(item => <button key={item.key} type="button" className="model-list-item" disabled={browsing} aria-pressed={edit.id === item.key} onClick={() => { if (edit.id !== item.key || !detail) choose('model', item.key); }}><strong>{item.values.name || item.values.model || item.key}</strong>{item.values.name && item.values.model && item.values.name !== item.values.model && <small className="model-list-id">{item.values.model}</small>}<small>{groups.find(candidate => candidate.id === sectionKey(item))?.title}</small></button>)
                   : isMixin ? mixins.map(item => <button key={item.key} type="button" className="model-list-item" disabled={browsing} aria-pressed={edit.id === item.key} onClick={() => { if (edit.id !== item.key || !detail) choose('mixin', item.key); }}><strong>{item.key}</strong><small>{item.members.join(' → ')}</small><small>{item.members.length} {T('个成员', 'members')}{item.indexed ? T(' · 下标引用', ' · index references') : ''}</small></button>)
-                  : providers.map(item => <button key={item.id} type="button" className="model-list-item" disabled={browsing} aria-pressed={edit.id === item.id} onClick={() => { if (edit.id !== item.id || !detail) choose('provider', item.id); }}><strong>{names.get(item.id)}</strong><small>{endpoint(item.values.apibase)}</small><small>{config.entries.filter(model => model.provider === item.id).length} {T('\u4e2a\u6a21\u578b', 'models')}</small></button>)}
+                  : providers.map((item, index) => <button key={item.id} type="button" className={'model-list-item' + (sortable ? ' is-sortable' : '') + (drag === item.id ? ' is-dragging' : '') + (over === item.id && drag && drag !== item.id ? ' is-drop-target' : '')} disabled={browsing} aria-pressed={edit.id === item.id}
+                    draggable={sortable} title={sortable ? T('\u62d6\u52a8\u8c03\u6574\u987a\u5e8f\uff08\u6216 Alt+\u2191/\u2193\uff09', 'Drag to reorder (or Alt+Up/Down)') : undefined}
+                    onDragStart={event => { if (!sortable) return; event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('text/plain', item.id); setDrag(item.id); }}
+                    onDragOver={event => { if (!drag) return; event.preventDefault(); event.dataTransfer.dropEffect = 'move'; if (over !== item.id) setOver(item.id); }}
+                    onDrop={event => { event.preventDefault(); const from = drag; setDrag(''); setOver(''); if (from) reorder(from, item.id); }}
+                    onDragEnd={() => { setDrag(''); setOver(''); }}
+                    onKeyDown={event => { if (!sortable || !event.altKey || (event.key !== 'ArrowUp' && event.key !== 'ArrowDown')) return; event.preventDefault();
+                      const target = providers[index + (event.key === 'ArrowUp' ? -1 : 1)]; if (target) reorder(item.id, target.id); }}
+                    onClick={() => { if (edit.id !== item.id || !detail) choose('provider', item.id); }}><strong>{names.get(item.id)}</strong><small>{endpoint(item.values.apibase)}</small><small>{config.entries.filter(model => model.provider === item.id).length} {T('\u4e2a\u6a21\u578b', 'models')}</small></button>)}
                 {!(isModel ? entries.length : isMixin ? mixins.length : providers.length) && <p className="model-empty">{query ? T('没有匹配项，试试其他关键词。', 'No matches. Try another search.') : isModel ? T('还没有模型，点击上方新增。', 'No models yet. Add one above.') : isMixin ? T('还没有故障转移组，添加首选和备选模型以自动切换。', 'No failover groups yet. Add primary and fallback models for automatic switching.') : T('还没有服务商。新增后可在多个模型间共用地址和密钥。', 'No providers yet. Add one to share a URL and key across models.')}</p>}
               </div>
               <details className="model-source"><summary>{T('\u914d\u7f6e\u6587\u4ef6', 'Config file')}{config.format ? ' \u00b7 ' + config.format : ''}</summary><p>{T('\u6a21\u578b\u548c\u670d\u52a1\u5546\u76f4\u63a5\u4fdd\u5b58\u5728 GA \u7684 mykey.py\uff0c\u4fdd\u5b58\u540e\u7acb\u5373\u751f\u6548\u3002', 'Models and providers are saved directly to GA mykey.py and apply immediately.')}</p><code>{config.source || T('\u5f53\u524d\u8fd0\u884c\u914d\u7f6e', 'Current runtime configuration')}</code></details>
@@ -216,7 +248,7 @@ export function Models({ api }: { api: PluginAPI }) {
               </div>
               {isModel ? <ModelForm key={edit.serial} entry={entry} config={config} initialProvider={group?.provider?.id || (!section ? config.providers[0]?.id : '')} disabled={locked} onSave={change} onDirtyChange={onDirtyChange} onReset={() => choose('model', edit.id)} onProvider={openProvider} fetchModels={fetchModels} revealKey={revealKey} />
                 : isMixin ? <MixinForm key={edit.serial} entry={mixin} config={config} disabled={locked} onSave={change} onDirtyChange={onDirtyChange} onReset={() => choose('mixin', edit.id)} />
-                : <ProviderForm key={edit.serial} entry={provider} taken={config.providers.map(item => item.id)} models={provider ? config.entries.filter(item => item.provider === provider.id) : []} disabled={locked} onSave={change} onQuickSave={quickSave}
+                : <ProviderForm key={edit.serial} entry={provider} taken={config.providers.map(item => item.id)} models={provider ? config.entries.filter(item => item.provider === provider.id) : []} disabled={locked} onSave={change} onQuickSave={quickSave} onClearModels={clearModels}
                   onDirtyChange={onDirtyChange} onReset={() => choose('provider', edit.id)} onOpenModel={openModel} onNewModel={() => openModel()} fetchModels={fetchModels} onAddModels={addModels} revealKey={revealKey} />}
             </section>
           </div>}

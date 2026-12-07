@@ -560,7 +560,7 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
       } })
     ] });
   }
-  function ProviderModels({ provider, models, disabled, onSave, onOpen, onAdd, onDirtyChange }) {
+  function ProviderModels({ provider, models, disabled, onSave, onClear, onOpen, onAdd, onDirtyChange }) {
     const [editing, setEditing] = react.useState(""), [model, setModel] = react.useState(""), [name, setName] = react.useState(""), [context, setContext] = react.useState("");
     const current = models.find((item) => item.key === editing);
     const dirty = !!current && (model !== (current.values.model || "") || name !== (current.values.name || "") || context !== String(current.values.context_win ?? ""));
@@ -592,6 +592,18 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
     const remove = async (item) => {
       if (await sdk.confirmDialog({ title: sdk.T("删除这个模型？", "Delete this model?"), message: item.values.name || item.values.model || item.key, danger: true, confirm: sdk.T("删除", "Delete") }) && await onSave("delete", item.key) && editing === item.key) setEditing("");
     };
+    const clear = async () => {
+      if (!models.length || disabled) return;
+      if (await sdk.confirmDialog({
+        title: sdk.T("清空已添加的模型？", "Clear all configured models?"),
+        message: sdk.T(
+          "将删除该服务商下的全部 " + models.length + " 个模型，服务商和密钥会保留。",
+          "All " + models.length + " models of this provider will be deleted. The provider and its key are kept."
+        ),
+        danger: true,
+        confirm: sdk.T("清空", "Clear all")
+      }) && await onClear(provider)) setEditing("");
+    };
     const keys = (event) => {
       if (event.key === "Enter") {
         event.preventDefault();
@@ -610,7 +622,12 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
           models.length,
           ")"
         ] }),
-        /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "secondary", disabled, onClick: onAdd, children: sdk.T("+ 手动添加", "+ Add manually") })
+        /* @__PURE__ */ jsxRuntime.jsxs("span", { className: "model-owned-tools", children: [
+          models.length > 0 && /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "secondary danger-text", disabled, onClick: () => {
+            void clear();
+          }, children: sdk.T("一键清空", "Clear all") }),
+          /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "secondary", disabled, onClick: onAdd, children: sdk.T("+ 手动添加", "+ Add manually") })
+        ] })
       ] }),
       !models.length ? /* @__PURE__ */ jsxRuntime.jsx("p", { className: "model-empty", children: sdk.T("还没有模型，可从下方获取列表批量添加，或手动添加。", "No models yet. Fetch the list below to add in bulk, or add one manually.") }) : /* @__PURE__ */ jsxRuntime.jsx("ul", { className: "model-owned-list", children: models.map((item) => item.key === editing ? /* @__PURE__ */ jsxRuntime.jsxs("li", { className: "is-editing", onKeyDown: keys, children: [
         /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "model-owned-fields", children: [
@@ -686,7 +703,7 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
     for (let n = 2; used.has(id); n++) id = `${root}-${n}`;
     return id;
   }
-  function ProviderForm({ entry, taken = [], models, disabled, onSave, onQuickSave, onDirtyChange, onReset, onOpenModel, onNewModel, fetchModels, onAddModels, revealKey }) {
+  function ProviderForm({ entry, taken = [], models, disabled, onSave, onQuickSave, onClearModels, onDirtyChange, onReset, onOpenModel, onNewModel, fetchModels, onAddModels, revealKey }) {
     const [id, setId] = react.useState((entry == null ? void 0 : entry.id) || ""), [name, setName] = react.useState((entry == null ? void 0 : entry.values.name) || "");
     const [protocol, setProtocol] = react.useState((entry == null ? void 0 : entry.values.protocol) || "oai");
     const [base, setBase] = react.useState((entry == null ? void 0 : entry.values.apibase) || ""), [secret, setSecret] = react.useState("");
@@ -714,7 +731,7 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
           /* @__PURE__ */ jsxRuntime.jsx(Credentials, { base, secret, hasKey: entry == null ? void 0 : entry.has_key, hiddenURL: entry == null ? void 0 : entry.url_hidden, disabled, onBase: setBase, onSecret: setSecret, reveal: entry && revealKey ? () => revealKey({ provider: entry.id }) : void 0 })
         ] }),
         entry && /* @__PURE__ */ jsxRuntime.jsxs(Section, { title: sdk.T("模型", "Models"), hint: used ? sdk.T("点击模型可直接编辑；有模型时不能删除服务商。", "Click a model to edit it here; a provider with models cannot be deleted.") : sdk.T("还没有模型使用此服务商。", "No models use this provider yet."), children: [
-          /* @__PURE__ */ jsxRuntime.jsx(ProviderModels, { provider: entry.id, models, disabled, onSave: onQuickSave, onOpen: onOpenModel, onAdd: onNewModel, onDirtyChange: onModelDirty }),
+          /* @__PURE__ */ jsxRuntime.jsx(ProviderModels, { provider: entry.id, models, disabled, onSave: onQuickSave, onClear: onClearModels, onOpen: onOpenModel, onAdd: onNewModel, onDirtyChange: onModelDirty }),
           /* @__PURE__ */ jsxRuntime.jsx("div", { className: "wide", children: /* @__PURE__ */ jsxRuntime.jsx(
             RemoteModels,
             {
@@ -992,6 +1009,7 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
     const [query, setQuery] = react.useState(""), [section, setSection] = react.useState("");
     const [edit, setEdit] = react.useState({ kind: "provider", serial: 0 }), [detail, setDetail] = react.useState(false);
     const [quick, setQuick] = react.useState(false);
+    const [drag, setDrag] = react.useState(""), [over, setOver] = react.useState("");
     const draft = react.useRef(false), blocked = react.useRef(false), leaving = react.useRef(false), alive = react.useRef(true);
     const heading = react.useRef(null);
     const onDirtyChange = react.useCallback((value) => {
@@ -1093,6 +1111,29 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
         setConfig(next.config);
         api.setState(next.state);
         api.notice(sdk.T("配置已保存并生效", "Configuration saved and applied"));
+      }, setError);
+    };
+    const clearModels = async (provider2) => {
+      if (!(config == null ? void 0 : config.writable) || busy) return false;
+      setError("");
+      return run(async () => {
+        const next = await api.host.post("/api/models/config", { action: "provider_clear", revision: config.revision, id: provider2 });
+        setConfig(next.config);
+        api.setState(next.state);
+        api.notice(sdk.T("已清空该服务商的模型", "Cleared the models of this provider"));
+      }, setError);
+    };
+    const reorder = (from, to) => {
+      if (!(config == null ? void 0 : config.writable) || busy || from === to) return;
+      const ids = config.providers.map((item) => item.id), start = ids.indexOf(from), end = ids.indexOf(to);
+      if (start < 0 || end < 0) return;
+      ids.splice(end, 0, ...ids.splice(start, 1));
+      setError("");
+      void run(async () => {
+        const next = await api.host.post("/api/models/config", { action: "provider_order", revision: config.revision, ids });
+        setConfig(next.config);
+        api.setState(next.state);
+        api.notice(sdk.T("服务商顺序已保存", "Provider order saved"));
       }, setError);
     };
     async function load() {
@@ -1213,6 +1254,7 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
       }, setError);
     };
     const locked = busy || !(config == null ? void 0 : config.writable), browsing = working || changing;
+    const sortable = !locked && !browsing && !query && ((config == null ? void 0 : config.providers.length) ?? 0) > 1;
     const names = config ? providerNames(config) : /* @__PURE__ */ new Map();
     const isModel = edit.kind === "model", isMixin = edit.kind === "mixin";
     const title = isModel ? (entry == null ? void 0 : entry.values.name) || (entry == null ? void 0 : entry.values.model) || (entry == null ? void 0 : entry.key) : isMixin ? mixin == null ? void 0 : mixin.key : (provider == null ? void 0 : provider.values.name) || (provider == null ? void 0 : provider.id);
@@ -1302,17 +1344,59 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
                     sdk.T("个成员", "members"),
                     item.indexed ? sdk.T(" · 下标引用", " · index references") : ""
                   ] })
-                ] }, item.key)) : providers.map((item) => /* @__PURE__ */ jsxRuntime.jsxs("button", { type: "button", className: "model-list-item", disabled: browsing, "aria-pressed": edit.id === item.id, onClick: () => {
-                  if (edit.id !== item.id || !detail) choose("provider", item.id);
-                }, children: [
-                  /* @__PURE__ */ jsxRuntime.jsx("strong", { children: names.get(item.id) }),
-                  /* @__PURE__ */ jsxRuntime.jsx("small", { children: endpoint(item.values.apibase) }),
-                  /* @__PURE__ */ jsxRuntime.jsxs("small", { children: [
-                    config.entries.filter((model) => model.provider === item.id).length,
-                    " ",
-                    sdk.T("个模型", "models")
-                  ] })
-                ] }, item.id)),
+                ] }, item.key)) : providers.map((item, index) => /* @__PURE__ */ jsxRuntime.jsxs(
+                  "button",
+                  {
+                    type: "button",
+                    className: "model-list-item" + (sortable ? " is-sortable" : "") + (drag === item.id ? " is-dragging" : "") + (over === item.id && drag && drag !== item.id ? " is-drop-target" : ""),
+                    disabled: browsing,
+                    "aria-pressed": edit.id === item.id,
+                    draggable: sortable,
+                    title: sortable ? sdk.T("拖动调整顺序（或 Alt+↑/↓）", "Drag to reorder (or Alt+Up/Down)") : void 0,
+                    onDragStart: (event) => {
+                      if (!sortable) return;
+                      event.dataTransfer.effectAllowed = "move";
+                      event.dataTransfer.setData("text/plain", item.id);
+                      setDrag(item.id);
+                    },
+                    onDragOver: (event) => {
+                      if (!drag) return;
+                      event.preventDefault();
+                      event.dataTransfer.dropEffect = "move";
+                      if (over !== item.id) setOver(item.id);
+                    },
+                    onDrop: (event) => {
+                      event.preventDefault();
+                      const from = drag;
+                      setDrag("");
+                      setOver("");
+                      if (from) reorder(from, item.id);
+                    },
+                    onDragEnd: () => {
+                      setDrag("");
+                      setOver("");
+                    },
+                    onKeyDown: (event) => {
+                      if (!sortable || !event.altKey || event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+                      event.preventDefault();
+                      const target = providers[index + (event.key === "ArrowUp" ? -1 : 1)];
+                      if (target) reorder(item.id, target.id);
+                    },
+                    onClick: () => {
+                      if (edit.id !== item.id || !detail) choose("provider", item.id);
+                    },
+                    children: [
+                      /* @__PURE__ */ jsxRuntime.jsx("strong", { children: names.get(item.id) }),
+                      /* @__PURE__ */ jsxRuntime.jsx("small", { children: endpoint(item.values.apibase) }),
+                      /* @__PURE__ */ jsxRuntime.jsxs("small", { children: [
+                        config.entries.filter((model) => model.provider === item.id).length,
+                        " ",
+                        sdk.T("个模型", "models")
+                      ] })
+                    ]
+                  },
+                  item.id
+                )),
                 !(isModel ? entries.length : isMixin ? mixins.length : providers.length) && /* @__PURE__ */ jsxRuntime.jsx("p", { className: "model-empty", children: query ? sdk.T("没有匹配项，试试其他关键词。", "No matches. Try another search.") : isModel ? sdk.T("还没有模型，点击上方新增。", "No models yet. Add one above.") : isMixin ? sdk.T("还没有故障转移组，添加首选和备选模型以自动切换。", "No failover groups yet. Add primary and fallback models for automatic switching.") : sdk.T("还没有服务商。新增后可在多个模型间共用地址和密钥。", "No providers yet. Add one to share a URL and key across models.") })
               ] }),
               /* @__PURE__ */ jsxRuntime.jsxs("details", { className: "model-source", children: [
@@ -1343,6 +1427,7 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
                   disabled: locked,
                   onSave: change,
                   onQuickSave: quickSave,
+                  onClearModels: clearModels,
                   onDirtyChange,
                   onReset: () => choose("provider", edit.id),
                   onOpenModel: openModel,
