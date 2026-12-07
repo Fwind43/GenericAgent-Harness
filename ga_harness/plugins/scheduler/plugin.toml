@@ -4,6 +4,7 @@ entry = "main:apply"
 description = "Scheduled tasks: runs GenericAgent's sche_tasks/*.json (schedule/repeat/max_delay_hours) as harness sessions; each trigger is recorded so a failed run is not re-sent every poll."
 description_zh = "定时任务：按 GenericAgent 的 sche_tasks/*.json（schedule/repeat/max_delay_hours）在 harness 会话中执行；每次触发都会记录，失败的任务不会被反复重发。"
 inject = ["web.host", "sessions", "runs?"]
+provides = ["scheduler.tick"]
 
 [settings.enabled]
 type = "boolean"

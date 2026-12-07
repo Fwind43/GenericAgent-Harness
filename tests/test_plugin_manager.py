@@ -1,3 +1,4 @@
+import ast
 import json
 from pathlib import Path
 
@@ -374,3 +375,37 @@ def test_resolve_drops_stale_fields_instead_of_failing(tmp_path, capfd):
     err = capfd.readouterr().err
     assert "demo.mode" in err and "demo.removed" in err
     assert "SYNTHETIC-PRIVATE" not in err and "gone" not in err
+
+
+def test_all_bundled_plugins_enabled_have_no_dependency_issues(tmp_path):
+    # Issue #9: with every bundled plugin enabled (one frontend selected), the static
+    # dependency check must pass, or any settings save is refused.
+    ms = discover([PLUGINS])
+    tree = [entry(n) for n in ms if n not in {"ui-cli", "ui-tui"}]
+    p = PluginPreferences(tmp_path / "plugins.json", "test", ms, tree)
+    assert p.issues(tree) == []
+
+
+def _provided_services(plugin_dir):
+    """Literal service names a plugin registers with ``ctx.provide(...)``."""
+    names = set()
+    for path in plugin_dir.rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), str(path))):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "provide" and node.args):
+                arg = node.args[0]
+                assert isinstance(arg, ast.Constant) and isinstance(arg.value, str), \
+                    f"{path}:{node.lineno}: ctx.provide needs a literal service name"
+                names.add(arg.value)
+    return names
+
+
+def test_runtime_services_are_declared_in_manifest():
+    # The dependency check only sees manifest ``provides``; a service registered at
+    # runtime but not declared makes its dependents look broken.
+    missing = {}
+    for name, m in discover([PLUGINS]).items():
+        undeclared = _provided_services(Path(m.path)) - set(m.provides)
+        if undeclared:
+            missing[name] = sorted(undeclared)
+    assert missing == {}
