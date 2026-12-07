@@ -232,6 +232,17 @@ def test_ui_web_clips_large_tool_data():
     assert m._clip(None) == "" and m._clip("ok") == "ok"
 
 
+def test_ui_web_tool_results_use_handler_clip_not_outline_clip():
+    # ec96c43 defined an outline ``_clip`` in main.py that shadowed the handler's, so tool
+    # results were cut to 200 chars and objects were no longer rendered as JSON text.
+    import importlib
+    main = importlib.import_module("ga_harness.plugins.ui-web.main")
+    handler = importlib.import_module("ga_harness.plugins.ui-web.handler")
+    assert main._clip is handler._clip
+    assert main._clip({"stdout": "2"}) == '{\n  "stdout": "2"\n}'
+    assert main._clip("y" * 1000) == "y" * 1000
+
+
 def test_ui_web_state_carries_previews_and_tool_data_serves_the_rest(tmp_path):
     rt, fe, off, base = _start(tmp_path)
     try:

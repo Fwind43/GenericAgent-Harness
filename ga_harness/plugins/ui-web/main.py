@@ -136,7 +136,7 @@ OUTLINE_TEXT = 200
 MESSAGES_PAGE_MAX = 200
 
 
-def _clip(text):
+def _clip_outline(text):
     return text[:OUTLINE_TEXT] if isinstance(text, str) and len(text) > OUTLINE_TEXT else text
 
 
@@ -146,7 +146,7 @@ def _outline_turn(turn):
     out = {k: v for k, v in turn.items() if k not in ("thinking", "prompt", "tools")}
     for key in ("summary", "reply"):
         if key in out:
-            out[key] = _clip(out[key])
+            out[key] = _clip_outline(out[key])
     tools = turn.get("tools")
     if isinstance(tools, list):
         out["tools"] = [{k: v for k, v in t.items() if k not in ("data", "args", "data_lazy", "data_chars")}
@@ -162,7 +162,7 @@ def _outline_message(message):
         # see the real transcript; clip long assistant text right before sending to pages.
         if message.get("role") == "assistant":
             text = message.get("text")
-            clipped = _clip(text)
+            clipped = _clip_outline(text)
             if clipped is not text:
                 return dict(message, text=clipped)
         return message
@@ -170,7 +170,7 @@ def _outline_message(message):
     if isinstance(message.get("turns"), list):
         out["turns"] = [_outline_turn(t) for t in message["turns"]]
     if message.get("role") == "assistant":
-        out["text"] = _clip(message.get("text"))
+        out["text"] = _clip_outline(message.get("text"))
     return out
 
 
