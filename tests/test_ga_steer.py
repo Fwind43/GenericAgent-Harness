@@ -74,7 +74,8 @@ def test_mid_task_steer_appended_to_prompt_and_history_in_order():
     assert host.events == [
         ("steer.applied", {
             "ids": ["s1"],
-            "notes": [{"kind": "steer", "text": "also check edge cases", "turn": 1}],
+            "notes": [{"kind": "steer", "text": "also check edge cases",
+                       "data": {"steer_id": "s1"}, "turn": 1}],
         })
     ]
 
@@ -106,7 +107,8 @@ def test_done_hooks_steer_recorded_in_history_and_session_snapshot():
     assert host.events == [
         ("steer.applied", {
             "ids": ["s2"],
-            "notes": [{"kind": "steer", "text": "one more check before finishing", "turn": 2}],
+            "notes": [{"kind": "steer", "text": "one more check before finishing",
+                       "data": {"steer_id": "s2"}, "turn": 2}],
         })
     ]
 
@@ -138,7 +140,7 @@ def test_done_hooks_pop_race_with_second_steer_keeps_both_distinct():
     assert host.events == [
         ("steer.applied", {
             "ids": ["s1"],
-            "notes": [{"kind": "steer", "text": "first steer"}],
+            "notes": [{"kind": "steer", "text": "first steer", "data": {"steer_id": "s1"}}],
         })
     ]
     assert len(handler._done_hooks) == 1
@@ -170,7 +172,8 @@ def test_done_hooks_pop_race_with_second_steer_keeps_both_distinct():
     ]
     assert host.events[1] == (
         "steer.applied",
-        {"ids": ["s2"], "notes": [{"kind": "steer", "text": "second steer", "turn": 2}]},
+        {"ids": ["s2"], "notes": [{"kind": "steer", "text": "second steer", "data": {"steer_id": "s2"},
+                                    "turn": 2}]},
     )
 
     _call_hook(rt, "ga.agent_after", {"handler": handler})

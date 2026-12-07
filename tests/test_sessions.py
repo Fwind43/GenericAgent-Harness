@@ -98,9 +98,10 @@ def test_cold_start_decodes_only_transcripts_with_running_work(tmp_path, monkeyp
         Sessions._recover(db)
     monkeypatch.undo()
 
-    # The quoted text and the done chat are skipped by SQLite; only the decoy and the crash decode.
-    assert len(decoded) == 2
-    assert reports == [("sessions", "recover 1/2"), ("sessions", "recover 2/2")]
+    # Only chats written with a running status are flagged live, so the quoted text and the
+    # decoy (status "done", "running" only as a value) are never decoded; just the crash is.
+    assert len(decoded) == 1
+    assert reports == [("sessions", "recover 1/1")]
     cold = Sessions(agent(), path)
     message = cold.get(crashed)["messages"][0]
     assert message["status"] == message["turns"][0]["status"] == "interrupted"
