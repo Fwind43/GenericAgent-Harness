@@ -783,8 +783,24 @@ def apply(ctx, config):
 
     def _instruct(parent, task, text, model=None, effort=None):
         # Caller holds the lock and publishes.
-        if task["resolved"]:
-            raise RuntimeError("task is resolved; dispatch a new task instead")
+        reopened = bool(task["resolved"])
+        if reopened:
+            # A follow-up on a closed task reopens it in its own session, so the
+            # context that produced the delivery answers for it.
+            current = _task_of_child(task["child"])
+            if current is not task:
+                raise RuntimeError(f"the session of task {task['id']} moved on to task {current['id']}; "
+                                   "instruct that task or dispatch a new one")
+            if task.get("worktree") and task.get("worktree_removed"):
+                raise RuntimeError(f"the worktree of task {task['id']} was removed; dispatch a new task")
+            try:
+                child = sessions.get(task["child"], light=True)
+            except Exception:
+                child = None
+            if not child:
+                raise RuntimeError(f"the session of task {task['id']} no longer exists; dispatch a new task")
+            if _counts(parent)["open"] >= MAX_OPEN:
+                raise RuntimeError(f"{MAX_OPEN} tasks are unresolved; review and resolve some first")
         if task["status"] == "running":
             if model or effort:
                 raise RuntimeError("the task is running; its model can only change for a follow-up run "
@@ -807,6 +823,17 @@ def apply(ctx, config):
                                "instruction after you are woken by a finished task")
         _apply_selection(task, model, effort)
         _start(task, text)
+        if reopened:
+            if task.get("archived"):
+                # The archive holds the previous delivery; the reopened task gets a new one.
+                try:
+                    task["objective"] = store.full_task(task).get("objective") or task.get("objective", "")
+                except Exception as error:
+                    log.warning("conductor: could not restore archived objective of %s: %s", task["id"], error)
+                task["archived"] = False
+            return {"delivered": "reopened the resolved task with a follow-up run in its session; "
+                                 "review it again when it finishes",
+                    "reopened": True, "task": _public(task)}
         return {"delivered": "started a follow-up run in the task session", "task": _public(task)}
 
     def cancel(body):

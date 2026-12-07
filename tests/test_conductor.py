@@ -829,3 +829,55 @@ def test_attention_reports_who_is_waiting_on_the_user(harness):
     assert [(r["needs_user"], r["kind"]) for r in attention()] == [(True, "stalled")]
     plan.update(status="done", reason="")
     assert attention() == []
+
+
+def _follow_up_services(harness):
+    started = []
+
+    def start(text, session_id=None, source=None):
+        started.append((text, session_id))
+        return {"id": f"run-{len(started)}"}
+
+    harness.services["runs"].start = start
+    harness.services["sessions"].get = lambda sid, light=False: {"messages": []}
+    return started
+
+
+def test_instruct_reopens_resolved_task_for_follow_up(harness):
+    started = _follow_up_services(harness)
+    task = task_record()
+    harness.store.data["tasks"][task["id"]] = task
+    out = harness.call("instruct", task_id=task["id"], instruction="Why did you pick this approach?")
+    assert out["reopened"] is True
+    assert started == [("Why did you pick this approach?", "child-0")]
+    assert task["status"] == "running" and task["runs"] == 2
+    assert task["resolved"] is False and task["review"] == "pending"
+
+
+def test_instruct_reopen_restores_archived_objective(harness):
+    _follow_up_services(harness)
+    task = task_record()
+    task.update(objective="Return ver", archived=True)
+    harness.store.data["tasks"][task["id"]] = task
+    path = harness.store._archive_path(task)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"objective": "Return verifiable evidence", "result": "Old",
+                                "error": "", "basis": ""}), encoding="utf-8")
+    harness.call("instruct", task_id=task["id"], instruction="One more question")
+    assert task["objective"] == "Return verifiable evidence"
+    assert not task["archived"] and task["result"] == ""
+
+
+def test_instruct_refuses_to_reopen_a_session_that_moved_on(harness):
+    started = _follow_up_services(harness)
+    old, new = task_record(0), task_record(1)
+    new["child"] = old["child"]
+    gone = task_record(2)
+    gone.update(worktree="/tmp/wt", worktree_removed=True)
+    for task in (old, new, gone):
+        harness.store.data["tasks"][task["id"]] = task
+    with pytest.raises(RuntimeError, match="moved on to task task-1"):
+        harness.call("instruct", task_id=old["id"], instruction="Follow up")
+    with pytest.raises(RuntimeError, match="worktree of task task-2 was removed"):
+        harness.call("instruct", task_id=gone["id"], instruction="Follow up")
+    assert started == [] and old["resolved"] and gone["resolved"]

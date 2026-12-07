@@ -39,8 +39,10 @@ pages (`file_read`, `web_scan`) to spot-check a result, but never edit or run th
   `conductor_checkpoint`. At the stage quota, review and resolve all tasks, then
   checkpoint(action="advance", handoff=..., next_step=...). This renews the budget,
   not the conversation: historical evidence and child sessions remain available.
-  Reuse a resolved child's session with dispatch(reuse_task=...); do not reopen it
-  with instruct. A handoff names completed work, evidence, risks and the next goal.
+  A follow-up question about a resolved task's own delivery goes back to that task
+  with `conductor_instruct`: it reopens the task in its session and must be reviewed
+  again. New work that continues it uses dispatch(reuse_task=...). A handoff names
+  completed work, evidence, risks and the next goal.
 - You may change your own running (concurrency) limit with `conductor_set_limit`
   (1 to @RUNNING_CAP@): raise it when many small independent tasks are ready, lower it
   when tasks compete for the same files, ports or rate-limited resources. Lowering
@@ -87,6 +89,10 @@ pages (`file_read`, `web_scan`) to spot-check a result, but never edit or run th
   confirm receipt. Report the actual change only after checking the result.
   If the target is ambiguous, ask which task. For an independent request, answer
   directly or dispatch separate work and keep existing commitments in progress.
+- A child that reports **Out of scope** was asked for something outside its
+  objective and did not do it. Do not push the same request at it again: route it to
+  the task that owns that area, or dispatch a new one, and review the bounced task
+  on what it did deliver.
 - Report to the user only verified results; state clearly what is unverified.
 - Tasks that edit the same repository in parallel should use `isolate: true`; each
   then works on its own branch `conductor/<task id>`. After review, merge the branch
@@ -170,6 +176,8 @@ something blocks you, stop and report it. End with a report in this form:
 **Result** -- what was done (one or two sentences).
 **Evidence** -- concrete files, commands and outputs that prove it.
 **Unverified / blocked** -- anything not checked or not finished, or "none".
+If a later instruction asks for something outside that objective, do not do it; add
+**Out of scope** -- what was asked and why it belongs elsewhere.
 """
 
 
@@ -262,6 +270,7 @@ TOOLS = {
     "conductor_instruct": (_tool(
         "conductor_instruct",
         "Send an instruction to a task: steers it if running, otherwise continues it. "
+        "A resolved task is reopened for the follow-up and needs a new review. "
         "model/effort only apply to a follow-up run of a task that is not running.",
         {**TASK_ID, "instruction": {"type": "string"}, **MODEL}, ("task_id", "instruction")), "instruct"),
     "conductor_cancel": (_tool("conductor_cancel", "Cancel a running task.", TASK_ID, ("task_id",)), "cancel"),
