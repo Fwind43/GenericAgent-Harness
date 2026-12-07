@@ -176,6 +176,16 @@ def _message_result(message):
             "result_source": "final_turn" if complete else "partial_turn"}
 
 
+def _reply_model(message):
+    """The model that actually produced the child's final message.
+
+    A plugin may take over a turn (e.g. a direct-chat bridge) and stamp its own
+    model on the message, so this can differ from the model picked at dispatch.
+    """
+    model = message.get("model") if isinstance(message, dict) else None
+    return model if isinstance(model, str) and model else None
+
+
 def _failure(record, message=None):
     """Prefer explicit worker classifications; never guess that every error is a model error."""
     status = record.get("status")
@@ -426,7 +436,7 @@ def apply(ctx, config):
                                         "child", "run_id", "created", "finished", "runs",
                                         "model", "model_key", "effort", "workspace", "reused_from", "stage",
                                         "result_complete", "result_source", "failure_kind", "retryable",
-                                        "metrics", "total_metrics")}
+                                        "metrics", "total_metrics", "reply_model")}
         if task.get("instructions"):
             # A run may also be reconciled after a host restart or superseded by a follow-up.
             out["instructions"] = [
@@ -599,7 +609,7 @@ def apply(ctx, config):
         task.update(status="running", run_id=record["id"], finished=None, review="pending",
                     basis="", resolved=False, acked=False, notified=False, error="",
                     result="", result_complete=False, result_source="missing_final",
-                    failure_kind=None, retryable=False, metrics=None)
+                    failure_kind=None, retryable=False, metrics=None, reply_model=None)
         task["runs"] = task.get("runs", 0) + 1
 
     # ---- operations (shared by the RPC service and the web routes) -------
@@ -1306,7 +1316,10 @@ def apply(ctx, config):
                 still = sum(t["status"] == "running" for t in _children(parent))
                 lines, details = [], []
                 for t in pending:
-                    lines.append(f"- {t['id']} · {t['title']} · {t['status']}")
+                    line = f"- {t['id']} · {t['title']} · {t['status']}"
+                    if t.get("reply_model") and t["reply_model"] != t.get("model"):
+                        line += f" · replied by {t['reply_model']}"
+                    lines.append(line)
                     body = _clip(t.get("result"), WAKE_RESULT_LIMIT) or "(no final delivery)"
                     if not t.get("result_complete"):
                         body = "INCOMPLETE DELIVERY: request a final report; do not verify from tool output.\n" + body
@@ -1674,6 +1687,7 @@ def apply(ctx, config):
                     task["status"] = status if status in TERMINAL else "done"
                     task["finished"] = time.time()
                     task.update(_message_result(data.get("message")))
+                    task["reply_model"] = _reply_model(data.get("message"))
                     if task["status"] != "done":
                         task["result_complete"] = False
                     task["error"] = record.get("error") or ""

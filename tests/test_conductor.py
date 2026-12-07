@@ -429,6 +429,27 @@ def test_delivery_coalesces_children_and_carries_metadata(harness):
     assert all(t['notified_run_id'] == 'wake' for t in tasks)
 
 
+def test_child_reply_model_is_recorded_beside_dispatch_model(harness):
+    task = task_record(resolved=False, review=None)
+    task.update(status='running', acked=False, notified=False, run_id='child-run-0',
+                finished=None, model='claude-dispatch')
+    harness.store.data['tasks'][task['id']] = task
+    calls = []
+    harness.services['web.host'].frontend.submit = lambda text, **kw: (calls.append(text) or (202, {'run_id': 'wake'}))
+    message = {'role': 'assistant', 'status': 'done', 'model': 'agy:gemini-4-neon',
+               'turns': [{'status': 'done', 'reply': 'pong', 'tools': []}]}
+    harness.callbacks['run.finished']({
+        'session_id': 'child-0', 'run_id': 'child-run-0',
+        'run': {'status': 'done', 'source': 'conductor'}, 'message': message,
+    })
+    assert task['status'] == 'done'
+    assert task['model'] == 'claude-dispatch'  # dispatch choice is kept for retries
+    assert task['reply_model'] == 'agy:gemini-4-neon'
+    harness.finish()
+    fire_next(harness)
+    assert calls and 'replied by agy:gemini-4-neon' in calls[0]
+
+
 def test_busy_parent_retains_delivery(harness):
     pending_task(harness)
     harness.services['runs'].active_for = lambda sid: {'id': 'busy'}
