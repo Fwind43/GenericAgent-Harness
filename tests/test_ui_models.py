@@ -27,12 +27,19 @@ def test_model_http_roundtrip_busy_and_errors(tmp_path):
         assert _req(base + "api/models/select", {"id": True})[0] == 400
         original = fe.models.source.file.read_bytes()
         assert _req(base + "api/run", {"task": "wait"})[0] == 202
-        assert _req(base + "api/models/select", {"id": 0})[0] == 409
+        # 0f21f5f: a pick made during a run is queued for the next message, not rejected.
+        status, queued = _req(base + "api/models/select", {"id": 0})
+        assert status == 200 and queued["queued"] == {"model": 0}
+        assert queued["models"]["current"] == 1
+        assert _req(base + "api/models/select", {"id": 99})[0] == 400
         body["revision"] = saved["config"]["revision"]
         assert _req(base + "api/models/config", body)[0] == 409
         assert fe.models.source.file.read_bytes() == original
         assert _req(base + "api/abort", {})[0] == 202
-        assert not _wait_idle(base)["running"]
+        idle = _wait_idle(base)
+        assert not idle["running"]
+        assert _req(base + "api/state")[1]["models"]["current"] == 0
+        assert "queued" not in _req(base + "api/state")[1]
         assert _req(base + "api/models/select", {"id": 0})[0] == 200
         body.update(action="delete")
         status, deleted = _req(base + "api/models/config", body)
