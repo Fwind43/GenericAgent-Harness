@@ -20,7 +20,7 @@ from collections import OrderedDict
 from pathlib import Path
 
 from ga_harness.channel_manager import Provider
-from ga_harness.channels import Adapter, split_text
+from ga_harness.channels import Adapter, split_text, split_chat, thread_chat
 
 WORKER = Path(__file__).with_name("ws_worker.py")
 API = "https://open.feishu.cn/open-apis"
@@ -88,6 +88,13 @@ class FeishuApi:
     def send(self, chat_id, msg_type, content):
         data = self._call("POST", "/im/v1/messages?receive_id_type=chat_id", {
             "receive_id": chat_id, "msg_type": msg_type,
+            "content": json.dumps(content, ensure_ascii=False)})
+        return (data.get("data") or {}).get("message_id") or ""
+
+    def reply(self, message_id, msg_type, content):
+        """Post into the discussion thread rooted at ``message_id``."""
+        data = self._call("POST", f"/im/v1/messages/{urllib.parse.quote(message_id, safe='')}/reply", {
+            "msg_type": msg_type, "reply_in_thread": True,
             "content": json.dumps(content, ensure_ascii=False)})
         return (data.get("data") or {}).get("message_id") or ""
 
@@ -433,7 +440,10 @@ class FeishuAdapter(Adapter):
         if text or files:
             self.log("info", f"message from {user} in {ev.get('chat_id')}"
                              + (f" with {len(files)} file(s)" if files else ""))
-            self.hub.receive(self.name, ev.get("chat_id"), text, user=user, files=files)
+            # Only real threads split off; a plain quote-reply has a root but no thread.
+            root = ev.get("root_id") if ev.get("thread_id") else ""
+            self.hub.receive(self.name, thread_chat(ev.get("chat_id"), root), text,
+                             user=user, files=files)
 
     def _client(self):
         client = self.client
@@ -538,6 +548,9 @@ class FeishuAdapter(Adapter):
 
     def _create(self, chat_id, msg_type, content):
         try:
+            chat_id, root = split_chat(chat_id)
+            if root:
+                return self._client().reply(root, msg_type, content)
             return self._client().send(chat_id, msg_type, content)
         except RuntimeError as e:
             raise RuntimeError(f"feishu send failed: {e}") from None

@@ -1,4 +1,5 @@
-from ga_harness.channels import HELP, Adapter, Bindings, Hub, final_text, split_text
+from ga_harness.channels import (HELP, Adapter, Bindings, Hub, final_text, split_chat,
+                                 split_text, thread_chat)
 
 
 class FakeSessions:
@@ -427,5 +428,29 @@ def test_conductor_wakeup_reply_reaches_bound_chats(tmp_path):
                              "session_id": "s1", "message": msg})
         assert _wait_sent(a, 2) == [("1", "子任务已审核"), ("1", "自主推进已完成下一阶段")]
         assert _wait_sent(b, 2) == [("2", "子任务已审核"), ("2", "自主推进已完成下一阶段")]
+    finally:
+        hub.close()
+
+
+def test_thread_gets_its_own_session_and_follow_ups_reach_it(tmp_path):
+    hub, runs, sessions = make_hub(tmp_path, models=FakeModels())
+    try:
+        assert thread_chat("c1", "") == "c1" and split_chat("c1") == ("c1", "")
+        thread = thread_chat("c1", "m9")
+        assert split_chat(thread) == ("c1", "m9")
+        hub.command("fake", "c1", "/model 1")
+        main = hub.bindings.get("fake", "c1")
+        sessions.items[main]["project_id"] = "p1"
+        hub.receive("fake", "c1", "top level")
+        hub.receive("fake", thread, "in thread")
+        hub.receive("fake", thread, "follow up")
+        hub.receive("fake", thread_chat("c1", "m10"), "another thread")
+        sids = [run["session_id"] for _, run in runs.started]
+        ticket = hub.bindings.get("fake", thread)
+        assert sids[0] == main and sids[1] == sids[2] == ticket and ticket != main
+        assert sids[3] not in (main, ticket)
+        assert sessions.get(ticket)["state"]["model"] == "claude-a"
+        assert sessions.get(ticket)["project_id"] == "p1"
+        assert hub.bindings.get("fake", "c1") == main
     finally:
         hub.close()

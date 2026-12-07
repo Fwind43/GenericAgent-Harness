@@ -30,6 +30,8 @@ def on_message(data):
     emit({"type": "message", "message_id": getattr(msg, "message_id", "") or "",
           "chat_id": msg.chat_id, "msg_type": msg.message_type,
           "content": msg.content,
+          "root_id": getattr(msg, "root_id", "") or "",
+          "thread_id": getattr(msg, "thread_id", "") or "",
           "user": getattr(sender.sender_id, "open_id", "") or ""})
 
 

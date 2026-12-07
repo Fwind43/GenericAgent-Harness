@@ -198,3 +198,34 @@ def test_feishu_worker_exits_when_parent_is_gone():
     child.wait(timeout=10)
     thread.join(timeout=10)
     assert gone == [0]
+
+
+def test_feishu_thread_messages_use_a_thread_chat_and_reply_in_it():
+    feishu = _load_feishu()
+    adapter = feishu.FeishuAdapter("fs", "id", "secret")
+    got, calls = [], []
+
+    class Hub:
+        def receive(self, channel, chat, text, user=None, files=None):
+            got.append(chat)
+
+    class Client:
+        def send(self, chat_id, msg_type, content):
+            calls.append(("send", chat_id))
+            return "m1"
+
+        def reply(self, message_id, msg_type, content):
+            calls.append(("reply", message_id))
+            return "m2"
+
+    adapter.hub = Hub()
+    adapter._client = lambda: Client()
+    text = json.dumps({"text": "hi"})
+    base = {"chat_id": "oc_1", "msg_type": "text", "content": text, "user": "u"}
+    adapter.handle({**base, "message_id": "a"})
+    adapter.handle({**base, "message_id": "b", "root_id": "om_root"})  # quote reply, no thread
+    adapter.handle({**base, "message_id": "c", "root_id": "om_root", "thread_id": "omt_1"})
+    assert got == ["oc_1", "oc_1", "oc_1#t:om_root"]
+    adapter.send(got[0], "x")
+    adapter.send(got[2], "y")
+    assert calls == [("send", "oc_1"), ("reply", "om_root")]

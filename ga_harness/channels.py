@@ -46,6 +46,20 @@ PROGRESS_EVENTS = frozenset({"turn.start", "assistant.text", "tool.call", "tool.
 # continues an active session across turns.
 FOLLOW_SOURCES = frozenset({"conductor", "autopilot"})
 ALL_CHANNELS = "*"
+# A discussion thread inside a chat is its own chat key, so it binds its own session:
+# the thread is the work item, and follow-ups posted in it go straight to that session.
+THREAD_SEP = "#t:"
+
+
+def thread_chat(chat, thread):
+    """Chat key for ``thread`` inside ``chat`` (``chat`` itself when there is no thread)."""
+    return f"{chat}{THREAD_SEP}{thread}" if thread else str(chat)
+
+
+def split_chat(chat):
+    """``(parent chat, thread)`` for a chat key; ``thread`` is "" outside a thread."""
+    parent, _, thread = str(chat).partition(THREAD_SEP)
+    return parent, thread
 
 
 def final_text(message):
@@ -341,6 +355,12 @@ class Hub:
         sid = self.bindings.get(channel, chat)
         if self._session(sid):
             return sid
+        parent, thread = split_chat(chat)
+        if thread:
+            # A new thread starts where its chat is: same model/effort and project.
+            old = self._session(self.bindings.get(channel, parent))
+            return self._new_session(channel, chat, self._selection(old),
+                                     project_id=(old or {}).get("project_id") or "")
         return self._new_session(channel, chat)
 
     def receive(self, channel, chat, text, *, user=None, files=None):
