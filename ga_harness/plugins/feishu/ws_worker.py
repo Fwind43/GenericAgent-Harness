@@ -25,6 +25,12 @@ def emit(obj):
         sys.stdout.flush()
 
 
+def _mentions(msg):
+    """open_ids @-mentioned in a message ("" for entries without one, e.g. @all)."""
+    return [getattr(getattr(m, "id", None), "open_id", "") or ""
+            for m in getattr(msg, "mentions", None) or []]
+
+
 def on_message(data):
     msg, sender = data.event.message, data.event.sender
     emit({"type": "message", "message_id": getattr(msg, "message_id", "") or "",
@@ -32,6 +38,8 @@ def on_message(data):
           "content": msg.content,
           "root_id": getattr(msg, "root_id", "") or "",
           "thread_id": getattr(msg, "thread_id", "") or "",
+          "chat_type": getattr(msg, "chat_type", "") or "",
+          "mentions": _mentions(msg),
           "user": getattr(sender.sender_id, "open_id", "") or ""})
 
 

@@ -454,3 +454,48 @@ def test_thread_gets_its_own_session_and_follow_ups_reach_it(tmp_path):
         assert hub.bindings.get("fake", "c1") == main
     finally:
         hub.close()
+
+
+def test_observed_group_messages_become_background_of_next_run(tmp_path):
+    hub, runs, _ = make_hub(tmp_path)
+    try:
+        hub.observe("fake", "g1", "deploy failed on A", user="u1")
+        hub.observe("fake", "g1", "   ")
+        hub.observe("fake", "g2", "other chat")
+        assert runs.started == []
+        assert hub.receive("fake", "g1", "what happened?") == "r1"
+        task = runs.started[0][0]
+        assert "- u1: deploy failed on A" in task and "other chat" not in task
+        assert task.index("deploy failed") < task.index("what happened?")
+        hub.receive("fake", "g1", "again")
+        assert "deploy failed" not in runs.started[1][0]
+    finally:
+        hub.close()
+
+
+def test_observed_notes_are_bounded(tmp_path):
+    import ga_harness.channels as mod
+    hub, runs, _ = make_hub(tmp_path)
+    try:
+        for i in range(mod.OBSERVE_MAX + 5):
+            hub.observe("fake", "g1", f"m{i} " + "x" * 2000)
+        notes = hub.observed[("fake", "g1")]
+        assert len(notes) == mod.OBSERVE_MAX and notes[0][1].startswith("m5 ")
+        assert all(len(t) <= mod.OBSERVE_CHARS for _, t in notes)
+    finally:
+        hub.close()
+
+
+def test_proactive_receive_is_never_a_command_and_stays_quiet_when_busy(tmp_path):
+    import ga_harness.channels as mod
+    hub, runs, _ = make_hub(tmp_path)
+    try:
+        assert hub.receive("fake", "g1", "/new", proactive=True) == "r1"
+        task, run = runs.started[0]
+        assert task.startswith(mod.PROACTIVE_NOTE) and "/new" in task
+        runs.active[run["session_id"]] = {"id": "r1"}
+        assert hub.receive("fake", "g1", "alarm again", user="u2", proactive=True) is None
+        assert len(runs.started) == 1 and hub.outbox.empty()
+        assert hub.observed[("fake", "g1")] == [("u2", "alarm again")]
+    finally:
+        hub.close()

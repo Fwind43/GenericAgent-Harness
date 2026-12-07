@@ -229,3 +229,62 @@ def test_feishu_thread_messages_use_a_thread_chat_and_reply_in_it():
     adapter.send(got[0], "x")
     adapter.send(got[2], "y")
     assert calls == [("send", "oc_1"), ("reply", "om_root")]
+
+
+def test_feishu_group_modes_gate_unmentioned_messages():
+    feishu = _load_feishu()
+    got, seen = [], []
+
+    class Hub:
+        def receive(self, channel, chat, text, user=None, files=None, proactive=False):
+            got.append((text, proactive))
+
+        def observe(self, channel, chat, text, user=None):
+            seen.append((chat, text))
+
+    class Client:
+        def _call(self, method, path, *args, **kwargs):
+            assert path == "/bot/v3/info"
+            return {"bot": {"open_id": "ou_bot"}}
+
+    def make(mode, words=()):
+        adapter = feishu.FeishuAdapter("fs", "id", "secret", group_mode=mode, keywords=words)
+        adapter.hub = Hub()
+        adapter._client = lambda: Client()
+        return adapter
+
+    def ev(mid, text, **extra):
+        return {"message_id": mid, "chat_id": "oc_1", "msg_type": "text", "user": "u",
+                "content": json.dumps({"text": text}), "chat_type": "group", **extra}
+
+    adapter = make("observe", ["Alarm"])
+    adapter.handle(ev("1", "just chatting"))
+    adapter.handle(ev("2", "@_user_1 do it", mentions=["ou_bot"]))
+    adapter.handle(ev("3", "@_user_1 hi", mentions=["ou_other"]))
+    adapter.handle(ev("4", "prod ALARM fired"))
+    adapter.handle({**ev("5", "dm"), "chat_type": "p2p"})
+    assert got == [("do it", False), ("prod ALARM fired", True), ("dm", False)]
+    assert seen == [("oc_1", "just chatting"), ("oc_1", "hi")]
+
+    got.clear(), seen.clear()
+    make("mention").handle(ev("6", "noise"))
+    assert got == [] and seen == []
+    make("all").handle(ev("7", "noise"))
+    make("bogus").handle(ev("8", "legacy"))
+    assert got == [("noise", False), ("legacy", False)]
+
+
+def test_feishu_unknown_bot_id_treats_any_mention_as_addressed():
+    feishu = _load_feishu()
+    got = []
+
+    class Hub:
+        def receive(self, channel, chat, text, user=None, files=None):
+            got.append(text)
+
+    adapter = feishu.FeishuAdapter("fs", "id", "secret", group_mode="mention")
+    adapter.hub = Hub()  # no client: bot info cannot be fetched
+    adapter.handle({"message_id": "1", "chat_id": "oc_1", "msg_type": "text", "user": "u",
+                    "content": json.dumps({"text": "@_user_1 ping"}), "chat_type": "group",
+                    "mentions": ["ou_x"]})
+    assert got == ["ping"] and adapter.bot_id == ""

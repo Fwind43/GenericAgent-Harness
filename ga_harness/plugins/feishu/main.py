@@ -400,8 +400,15 @@ class TaskCard:
 class FeishuAdapter(Adapter):
     max_len = 4000
 
-    def __init__(self, name, app_id, app_secret, allowed=(), log=None, on_dead=None):
+    def __init__(self, name, app_id, app_secret, allowed=(), log=None, on_dead=None,
+                 group_mode="all", keywords=()):
         self.name = name
+        # Group messages that do not @ the bot: "all" runs them (legacy), "mention" drops
+        # them, "observe" only notes them as background for the next run.
+        self.group_mode = group_mode if group_mode in GROUP_MODES else "all"
+        # ...unless one of these words appears: then the bot takes the message up by itself.
+        self.keywords = tuple(k.strip().lower() for k in keywords if k and k.strip())
+        self.bot_id = None  # this bot's open_id; "" when it could not be fetched
         self.app_id, self.app_secret = app_id, app_secret
         self.allowed = set(allowed)
         self.log = log or (lambda level, text: None)
@@ -431,6 +438,17 @@ class FeishuAdapter(Adapter):
             return
         text = re.sub(r"@_user_\d+\s*", "",
                       message_text(ev.get("msg_type"), ev.get("content"))).strip()
+        # Only real threads split off; a plain quote-reply has a root but no thread.
+        chat = thread_chat(ev.get("chat_id"), ev.get("root_id") if ev.get("thread_id") else "")
+        proactive = False
+        if (ev.get("chat_type") == "group" and self.group_mode != "all"
+                and not self.addressed(ev)):
+            low = text.lower()
+            if not (text and any(k in low for k in self.keywords)):
+                if self.group_mode == "observe" and text:
+                    self.hub.observe(self.name, chat, text, user=user)
+                return
+            proactive = True
         files = []
         for key, kind, name in message_media(ev.get("msg_type"), ev.get("content")):
             try:
@@ -440,10 +458,28 @@ class FeishuAdapter(Adapter):
         if text or files:
             self.log("info", f"message from {user} in {ev.get('chat_id')}"
                              + (f" with {len(files)} file(s)" if files else ""))
-            # Only real threads split off; a plain quote-reply has a root but no thread.
-            root = ev.get("root_id") if ev.get("thread_id") else ""
-            self.hub.receive(self.name, thread_chat(ev.get("chat_id"), root), text,
-                             user=user, files=files)
+            extra = {"proactive": True} if proactive else {}
+            self.hub.receive(self.name, chat, text, user=user, files=files, **extra)
+
+    def bot_open_id(self):
+        if self.bot_id is None:
+            try:
+                data = self._client()._call("GET", "/bot/v3/info")
+                self.bot_id = (data.get("bot") or {}).get("open_id") or ""
+            except Exception as e:
+                self.bot_id = ""
+                self.log("error", f"bot info failed: {e}")
+        return self.bot_id
+
+    def addressed(self, ev):
+        """True when a group message @-mentions this bot."""
+        mentions = [m for m in ev.get("mentions") or [] if m]
+        if not mentions:
+            return False
+        bot = self.bot_open_id()
+        # Unknown bot id: Feishu pushes only @bot messages unless the app may read every
+        # group message, so any mention is the best signal left.
+        return bot in mentions if bot else True
 
     def _client(self):
         client = self.client
@@ -461,6 +497,7 @@ class FeishuAdapter(Adapter):
         if self.proc is not None or (self.reader is not None and self.reader.is_alive()):
             self.stop()
         self.stopping = False
+        self.bot_id = None
         self.client = FeishuApi(self.app_id, self.app_secret)
         # GAH_PARENT_PID: the receiver exits by itself if this process dies without stop().
         env = dict(os.environ, GAH_FEISHU_APP_ID=self.app_id,
@@ -612,7 +649,15 @@ FIELDS = [
      "required": True, "secret": True},
     {"key": "allowed_users", "label": "Allowed open_ids, comma separated (empty = everyone)",
      "label_zh": "允许的 open_id，逗号分隔（留空为所有人）"},
+    {"key": "group_mode",
+     "label": "Group messages without @bot: all (run) / mention (ignore) / observe (note only)",
+     "label_zh": "群内未@机器人的消息：all 照常处理 / mention 忽略 / observe 只记录不行动"},
+    {"key": "proactive_keywords",
+     "label": "Take over un-mentioned group messages containing these words, comma separated",
+     "label_zh": "未@时命中这些关键词则主动接手，逗号分隔（all 模式下无效）"},
 ]
+
+GROUP_MODES = ("all", "mention", "observe")
 
 
 ACCOUNTS = {"feishu": "https://accounts.feishu.cn", "lark": "https://accounts.larksuite.com"}
@@ -701,8 +746,13 @@ def apply(ctx, config):
         from ga_harness.packages import missing_for
         if missing_for(ctx.get("manifest") or _Manifest()):
             raise RuntimeError("lark-oapi is not installed; install it from the plugin manager")
+        mode = str(cfg.get("group_mode") or "all").strip().lower()
+        if mode not in GROUP_MODES:
+            raise RuntimeError("group_mode must be all, mention or observe")
+        words = re.split(r"[,，;；\n]", str(cfg.get("proactive_keywords") or ""))
         return FeishuAdapter(cid, app_id, app_secret, _allowed(cfg), log=log,
-                             on_dead=lambda err: manager.fail(cid, err))
+                             on_dead=lambda err: manager.fail(cid, err),
+                             group_mode=mode, keywords=words)
 
     return manager.register_provider(Provider(
         "feishu", factory, label="Feishu / Lark", label_zh="飞书", fields=FIELDS,
