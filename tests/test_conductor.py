@@ -929,3 +929,80 @@ def test_conductor_parent_keeps_only_read_only_tools(harness, monkeypatch):
     # The conductor plans and reviews: everything that edits or executes is disabled.
     assert sorted(disabled) == ["code_run", "file_patch", "file_write", "web_execute_js"]
     assert {"conductor_dispatch", "conductor_instruct", "conductor_say"} <= set(tools)
+
+
+
+def _reflect_record(rid, status, parent="parent", **extra):
+    return {"id": rid, "parent": parent, "title": rid, "status": status, "path": "",
+            "args": [], "timeout": 30, "triggers": 0, "created": 0, "error": "", **extra}
+
+
+def _reflections(tmp_path, records, published=None):
+    import threading
+
+    mod = _reflections_module()
+    return mod.Reflections(records, tmp_path / "reflect", threading.RLock(),
+                           lambda: published is not None and published.append(1), lambda parent: None)
+
+
+def test_reflect_drops_ended_sources_on_load(tmp_path):
+    """Issue #12: ended sources persisted in conductor.json must not pile up."""
+    records = {"a": _reflect_record("a", "stopped"), "b": _reflect_record("b", "done"),
+               "c": _reflect_record("c", "error"), "d": _reflect_record("d", "sleeping")}
+    reflections = _reflections(tmp_path, records)
+    # "d" was live before the restart: it is interrupted and, like the others, dropped.
+    assert reflections.listing("parent") == []
+    assert records == {}
+
+
+def test_reflect_stop_removes_source_but_reports_final_state(tmp_path):
+    records = {}
+    published = []
+    reflections = _reflections(tmp_path, records, published)
+    records["r1"] = _reflect_record("r1", "sleeping")  # live source started after load
+    assert [r["id"] for r in reflections.listing("parent")] == ["r1"]
+    result = reflections.operation({"session_id": "parent", "action": "stop", "reflect_id": "r1"})
+    assert result["status"] == "stopped" and published
+    assert reflections.listing("parent") == [] and records == {}
+    again = reflections.operation({"session_id": "parent", "action": "stop", "reflect_id": "r1"})
+    assert again["status"] == "stopped"
+    with pytest.raises(ValueError):
+        reflections.operation({"session_id": "other", "action": "stop", "reflect_id": "r1"})
+
+
+def test_reflect_error_source_kept_until_notice_delivered(tmp_path):
+    records = {}
+    reflections = _reflections(tmp_path, records)
+    records["r1"] = _reflect_record("r1", "sleeping")
+    with reflections.lock:
+        reflections._end(records["r1"], "error", "boom", notify=True)
+        reflections._prune()
+    # Hidden from the panel, but still owned so the conductor gets the error notice.
+    assert reflections.listing("parent") == []
+    assert reflections.owns("parent")
+    with reflections.lock:
+        item = reflections.ready("parent")
+        assert "boom" in reflections.claim(item)
+        reflections.submitted(item, "run-1")
+    assert records == {} and not reflections.owns("parent")
+
+
+def test_reflect_source_that_exits_is_pruned(tmp_path):
+    import time
+
+    published = []
+    reflections = _reflections(tmp_path, {}, published)
+    reflections.directory.mkdir(parents=True, exist_ok=True)
+    started = reflections.operation({"session_id": "parent", "action": "start",
+                                     "code": "def check():\n    return '/exit'\n"})
+    deadline = time.time() + 30
+    while time.time() < deadline and reflections.records:
+        time.sleep(0.1)
+    try:
+        assert reflections.records == {}
+        assert reflections.listing("parent") == []
+        assert not list(reflections.directory.glob(started["id"] + "*"))
+        assert reflections.operation({"session_id": "parent", "action": "stop",
+                                      "reflect_id": started["id"]})["status"] == "done"
+    finally:
+        reflections.close()

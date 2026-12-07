@@ -3,9 +3,16 @@
 All script code runs in a persistent child Python, never in the host. Metadata
 is in conductor.json; inline scripts and temporary IPC live beside that file.
 After a restart sources are explicitly interrupted, not silently replayed.
+
+A source that has stopped watching (stopped/done/error/interrupted) is dropped
+from the records once nothing is left to do for it: its worker thread has exited
+and any pending end-of-source notification for the conductor has been delivered
+or given up. The final state of recently ended sources stays answerable through
+``stop`` via a small in-memory cache, so callers still learn what happened.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from contextlib import ExitStack
 import json
 import math
@@ -29,6 +36,9 @@ class Reflections:
         self.publish, self.wake = publish, wake
         self.workers = {}
         self.closed = False
+        # Final public state of recently pruned sources (in memory only), so a
+        # late ``stop`` still reports how the source ended instead of failing.
+        self.ended = OrderedDict()
         for item in records.values():
             if item.get("status") not in TERMINAL:
                 item.update(status="interrupted", error="Host/plugin restarted; script state was lost. "
@@ -37,13 +47,40 @@ class Reflections:
                 item.pop("message", None)
             item.pop("notify_error", None)
             item.pop("retry_at", None)
+        self._prune()
 
     def public(self, item):
         return {k: v for k, v in item.items() if k not in {"message", "result", "args", "notify_error"}}
 
     def listing(self, parent):
+        """Sources still watching for ``parent``; ended sources are never listed."""
         with self.lock:
-            return [self.public(r) for r in self.records.values() if r["parent"] == parent]
+            return [self.public(r) for r in self.records.values()
+                    if r["parent"] == parent and r["status"] not in TERMINAL]
+
+    def owns(self, parent):
+        """Whether ``parent`` has a live source or an undelivered end notification."""
+        with self.lock:
+            return any(r["parent"] == parent for r in self.records.values())
+
+    def _prune(self):
+        # Caller holds the lock (or is the constructor). Drop ended sources whose
+        # worker has exited and whose end notification is no longer outstanding.
+        for rid, item in list(self.records.items()):
+            if (item.get("status") not in TERMINAL or item.get("notify_error")
+                    or rid in self.workers):
+                continue
+            self.records.pop(rid)
+            self.ended[rid] = self.public(item)
+            self.ended.move_to_end(rid)
+            while len(self.ended) > HISTORY:
+                self.ended.popitem(last=False)
+            path = Path(item.get("path") or "")
+            if path.name == rid + ".py" and path.parent == self.directory:
+                try:
+                    path.unlink()  # inline script written by start
+                except OSError:
+                    pass
 
     def operation(self, body):
         parent, action = body["session_id"], body.get("action", "list")
@@ -51,14 +88,23 @@ class Reflections:
             return {"reflections": self.listing(parent)}
         if action == "stop":
             with self.lock:
-                item = self.records.get(body.get("reflect_id"))
-                if not item or item["parent"] != parent:
+                rid = body.get("reflect_id")
+                item = self.records.get(rid)
+                if not item:
+                    # Already ended and pruned: report its final state.
+                    ended = self.ended.get(rid)
+                    if not ended or ended["parent"] != parent:
+                        raise ValueError("unknown reflect_id for this session")
+                    return dict(ended)
+                if item["parent"] != parent:
                     raise ValueError("unknown reflect_id for this session")
                 item.pop("notify_error", None)
                 item.pop("retry_at", None)
                 self._end(item, "stopped")
+                result = self.public(item)
+                self._prune()
             self.publish()
-            return self.public(item)
+            return result
         if action != "start":
             raise ValueError("action must be start, list or stop")
         code, path = body.get("code"), body.get("path")
@@ -104,12 +150,7 @@ class Reflections:
                 raise RuntimeError("reflect limit reached (4 per session, 16 globally)")
             if path and any(r["parent"] == parent and r["path"] == str(path) for r in live):
                 raise ValueError("this script is already registered for this session")
-            own = sorted((r for r in self.records.values() if r["parent"] == parent),
-                         key=lambda r: r["created"])
-            while len(own) >= HISTORY:
-                old = next(r for r in own if r["status"] in TERMINAL and r["id"] not in self.workers)
-                self.records.pop(old["id"])
-                own.remove(old)
+            self._prune()
             rid = "ref-" + uuid.uuid4().hex[:12]
             self.directory.mkdir(parents=True, exist_ok=True)
             if code:
@@ -153,6 +194,7 @@ class Reflections:
                     item.pop("notify_error", None)
                     item.pop("retry_at", None)
                     self._end(item, "stopped", reason)
+            self._prune()
 
     def ready(self, parent):
         # Caller holds lock; one event per run, so on_done receives its own result.
@@ -181,6 +223,7 @@ class Reflections:
         if item.get("notify_error") == "submitting":
             item.pop("notify_error", None)
             item.pop("retry_at", None)
+            self._prune()  # end notification delivered; the source can go
             return
         if item["status"] != "submitting":
             return
@@ -197,6 +240,7 @@ class Reflections:
             if count > retries:
                 item.pop("notify_error", None)
                 item.pop("retry_at", None)
+                self._prune()
             else:
                 item.update(notify_error="pending", retries=count, retry_at=time.time() + delay)
             return
@@ -205,6 +249,7 @@ class Reflections:
         count = item.get("retries", 0) + 1
         if count > retries:
             self._end(item, "error", "Wake submission failed: " + str(error))
+            self._prune()
         else:
             item.update(status="pending", retries=count, retry_at=time.time() + delay)
 
@@ -319,6 +364,11 @@ class Reflections:
         finally:
             with self.lock:
                 self.workers.pop(item["id"], None)
+                had = item["id"] in self.records
+                self._prune()
+                pruned = had and item["id"] not in self.records
+            if pruned and not self.closed:
+                self.publish()  # persist the removal of the ended source
 
     @staticmethod
     def _terminate(proc):
@@ -347,4 +397,6 @@ class Reflections:
                     pass
         for control in controls:
             control["thread"].join(timeout=2)
+        with self.lock:
+            self._prune()
         self.publish()

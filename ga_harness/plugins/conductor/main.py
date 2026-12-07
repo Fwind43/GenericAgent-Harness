@@ -1736,8 +1736,10 @@ def apply(ctx, config):
                     continue_delay = _note_parent_run(sid, record, data.get("message"))
                     handled_parent = True
                     store.save()  # persist waiting/idle_backoff state even without a tool call
-                if not parent and sid and task is None and reflections.listing(sid):
-                    parent = sid  # any top-level session: deliver a pending event-source wake
+                if not parent and sid and task is None and reflections.owns(sid):
+                    # any top-level session: deliver a pending event-source wake,
+                    # including the end notice of a source that already stopped
+                    parent = sid
             if handled_parent:
                 _publish()
             if parent:

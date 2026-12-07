@@ -307,10 +307,8 @@
       var _a2, _b2;
       return ((_b2 = (_a2 = data.children) == null ? void 0 : _a2[t.child]) == null ? void 0 : _b2.parent) === sid;
     }).sort((a, b) => (b.created ?? 0) - (a.created ?? 0));
-    const reflections = (data.reflections || []).filter((r) => r.parent === sid).sort(
-      (a, b) => Number(REFLECT_TERMINAL.has(a.status)) - Number(REFLECT_TERMINAL.has(b.status)) || (b.created ?? 0) - (a.created ?? 0)
-    );
-    const watching = reflections.filter((r) => !REFLECT_TERMINAL.has(r.status)).length;
+    const reflections = (data.reflections || []).filter((r) => r.parent === sid && !REFLECT_TERMINAL.has(r.status)).sort((a, b) => (b.created ?? 0) - (a.created ?? 0));
+    const watching = reflections.length;
     const reflectOn = !!((_c = data.reflect) == null ? void 0 : _c.includes(sid));
     if (!on && !active && !tasks.length && !reflectOn && !watching) return null;
     const running = tasks.filter((t) => t.status === "running").length;
@@ -395,7 +393,7 @@
             children: [
               watching ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-cd-dot running" }) : /* @__PURE__ */ jsxRuntime.jsx(ReflectIcon, {}),
               /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-cd-label", children: sdk.T("事件源", "Sources") }),
-              reflections.length ? /* @__PURE__ */ jsxRuntime.jsx("span", { children: `${watching}/${reflections.length}` }) : null,
+              watching ? /* @__PURE__ */ jsxRuntime.jsx("span", { children: watching }) : null,
               /* @__PURE__ */ jsxRuntime.jsx(Caret, {})
             ]
           }
@@ -406,7 +404,7 @@
               /* @__PURE__ */ jsxRuntime.jsx(ReflectIcon, {}),
               sdk.T("反射事件源", "Event sources")
             ] }),
-            /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-cd-hint", children: reflections.length ? sdk.T(`监听中 ${watching} · 共 ${reflections.length} 个`, `${watching} watching · ${reflections.length} total`) : sdk.T("循环监听外部条件，触发时唤醒指挥家", "Watches conditions in a loop and wakes the conductor") })
+            /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-cd-hint", children: reflections.length ? sdk.T(`监听中 ${watching} 个`, `${watching} watching`) : sdk.T("循环监听外部条件，触发时唤醒指挥家", "Watches conditions in a loop and wakes the conductor") })
           ] }),
           reflections.length ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-cd-list", children: reflections.map((r) => /* @__PURE__ */ jsxRuntime.jsx(ReflectRow, { item: r, busy, stop: (item) => run("reflect", { action: "stop", reflect_id: item.id }) }, r.id)) }) : /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-cd-empty", children: sdk.T("还没有事件源", "No event sources yet") })
         ] }) : null

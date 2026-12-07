@@ -281,10 +281,11 @@ function Panel({ api }: { api: PluginAPI }) {
   // Newest task first, so the latest dispatch is at the top of the panel.
   const tasks = data.tasks.filter(t => data.children?.[t.child]?.parent === sid)
     .sort((a, b) => (b.created ?? 0) - (a.created ?? 0));
-  const reflections = (data.reflections || []).filter(r => r.parent === sid).sort(
-    (a, b) => Number(REFLECT_TERMINAL.has(a.status)) - Number(REFLECT_TERMINAL.has(b.status)) || (b.created ?? 0) - (a.created ?? 0),
-  );
-  const watching = reflections.filter(r => !REFLECT_TERMINAL.has(r.status)).length;
+  // Sources that stopped watching are dropped (the backend prunes them too).
+  const reflections = (data.reflections || [])
+    .filter(r => r.parent === sid && !REFLECT_TERMINAL.has(r.status))
+    .sort((a, b) => (b.created ?? 0) - (a.created ?? 0));
+  const watching = reflections.length;
   const reflectOn = !!data.reflect?.includes(sid);
   if (!on && !active && !tasks.length && !reflectOn && !watching) return null;
   const running = tasks.filter(t => t.status === 'running').length;
@@ -363,7 +364,7 @@ function Panel({ api }: { api: PluginAPI }) {
           >
             {watching ? <span className="gah-cd-dot running" /> : <ReflectIcon />}
             <span className="gah-cd-label">{T('\u4e8b\u4ef6\u6e90', 'Sources')}</span>
-            {reflections.length ? <span>{`${watching}/${reflections.length}`}</span> : null}
+            {watching ? <span>{watching}</span> : null}
             <Caret />
           </button>
           {open === 'reflect' ? (
@@ -372,7 +373,7 @@ function Panel({ api }: { api: PluginAPI }) {
                 <span className="gah-cd-badge"><ReflectIcon />{T('\u53cd\u5c04\u4e8b\u4ef6\u6e90', 'Event sources')}</span>
                 <span className="gah-cd-hint">
                   {reflections.length
-                    ? T(`\u76d1\u542c\u4e2d ${watching} \u00b7 \u5171 ${reflections.length} \u4e2a`, `${watching} watching \u00b7 ${reflections.length} total`)
+                    ? T(`\u76d1\u542c\u4e2d ${watching} \u4e2a`, `${watching} watching`)
                     : T('\u5faa\u73af\u76d1\u542c\u5916\u90e8\u6761\u4ef6\uff0c\u89e6\u53d1\u65f6\u5524\u9192\u6307\u6325\u5bb6', 'Watches conditions in a loop and wakes the conductor')}
                 </span>
               </div>
