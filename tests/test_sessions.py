@@ -48,6 +48,31 @@ def test_sessions_isolation_and_cold_restart(tmp_path):
     assert restored.history == []
 
 
+def test_delete_cascades_only_to_resolved_direct_children(tmp_path):
+    store = Sessions(agent(), tmp_path / "sessions.sqlite3")
+    keep = store.current()["id"]
+    parent = store.change("new")["id"]
+    worker = store.create(parent_id=parent, title="worker")["id"]
+    branch = store.create(parent_id=parent, title="branch")["id"]
+    store.cascades.append(lambda sid: [worker, keep, "missing"] if sid == parent else [])
+
+    store.active.add(worker)
+    with pytest.raises(RuntimeError, match="child sessions"):
+        store.change("delete", parent)
+    assert {parent, worker, branch, keep} <= {s["id"] for s in store.listing()}
+
+    store.active.discard(worker)
+    assert store.change("delete", parent)["id"] == keep
+    # Unlisted children (e.g. worldline branches) and unrelated chats are left alone.
+    assert {s["id"] for s in store.listing()} == {keep, branch}
+
+    def broken(sid):
+        raise ValueError("boom")
+    store.cascades[:] = [broken]
+    store.change("delete", branch)
+    assert {s["id"] for s in store.listing()} == {keep}
+
+
 def test_deleting_current_selects_existing_chat(tmp_path):
     raw = agent()
     store = Sessions(raw, tmp_path / "sessions.sqlite3")

@@ -1863,6 +1863,16 @@ def apply(ctx, config):
         return rows
 
     ctx.provide("conductor.attention", attention)
+
+    def dispatched(sid):
+        # Deleting a conductor chat takes its dispatched child sessions with it.
+        with lock:
+            return [task["child"] for task in tasks.values() if task["parent"] == sid]
+
+    cascades = getattr(sessions, "cascades", None)
+    if cascades is not None:
+        cascades.append(dispatched)
+        ctx.scope.add(lambda: dispatched in cascades and cascades.remove(dispatched))
     ctx.on("run.event", on_instruction_event)
     ctx.on("run.finished", on_finished)
     script, style = HERE / "client.js", HERE / "client.css"

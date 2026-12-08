@@ -131,6 +131,9 @@ class Sessions:
         # Optional scope resolver for root chats: (base, project_id) -> (workspace, project_id).
         # Without it a root chat copies the current chat's scope.
         self.root_scope = None
+        # Resolvers sid -> ids of child sessions deleted together with it (e.g. a
+        # conductor's dispatched workers). Only direct, live children are honoured.
+        self.cascades = []
         # Per-request "chat on screen" (parallel mode only). Each web client names the chat it
         # shows; current() then answers for that client instead of the host-wide selection.
         self._viewer = threading.local()
@@ -830,7 +833,20 @@ class Sessions:
                 restore(self.agent, selected["state"])
             return selected
 
+    def _cascade(self, sid):
+        found = []
+        for resolve in list(self.cascades):
+            try:
+                found.extend(child for child in resolve(sid) or () if isinstance(child, str) and child != sid)
+            except Exception:
+                # A broken plugin must not make chats undeletable.
+                logging.getLogger(__name__).warning("sessions: cascade resolver failed", exc_info=True)
+        return found
+
     def change(self, action, sid=None, title=None, *, workspace=None, project_id=None, parent_id=None, tail=None):
+        # Resolved before taking the lock: a resolver may take a plugin lock under which
+        # that plugin creates sessions.
+        extra = self._cascade(sid) if action == "delete" else []
         with self.lock:
             if not self.parallel:
                 self._idle()
@@ -849,6 +865,14 @@ class Sessions:
                 fallback = self.root_scope(current, None)
             if action == "delete" and sid in self.active:
                 raise RuntimeError("cancel the session's run before deleting it")
+            if extra:
+                with self._db() as db:
+                    live = {row[0] for row in db.execute(
+                        "SELECT id FROM sessions WHERE deleted=0 AND parent_id=?", (sid,))}
+                extra = [child for child in dict.fromkeys(extra) if child in live]
+                if any(child in self.active for child in extra):
+                    # All or nothing: never leave a half-deleted conductor behind.
+                    raise RuntimeError("cancel the runs of this session's child sessions before deleting it")
             with self._db() as db:
                 if action == "rename":
                     if not isinstance(title, str) or not title.strip() or len(title.strip()) > 120:
@@ -862,12 +886,12 @@ class Sessions:
                     db.execute("UPDATE sessions SET read_at=? WHERE id=?",
                                (time.time() if action == "read" else 0, sid))
                 elif action == "delete":
-                    db.execute("UPDATE sessions SET deleted=1 WHERE id=?", (sid,))
+                    db.executemany("UPDATE sessions SET deleted=1 WHERE id=?", [(gone,) for gone in (sid, *extra)])
                     # Another client may delete the host-wide selection without showing it;
                     # that must still be repointed, but without moving this client's own view.
-                    shown = sid == current["id"]
+                    shown = current["id"] in (sid, *extra)
                     host = db.execute("SELECT value FROM meta WHERE key='current'").fetchone()
-                    if shown or (host and host[0] == sid):
+                    if shown or (host and host[0] in (sid, *extra)):
                         # Fall back to the next existing top-level chat (same project first, in sidebar
                         # order); only create a fresh one when nothing is left.
                         row = db.execute(

@@ -160,7 +160,8 @@ def harness(conductor, tmp_path, monkeypatch):
             register_worker_plugin=lambda name: lambda: None,
             active_for=lambda sid: None,
         ),
-        "sessions": SimpleNamespace(path=tmp_path / "sessions.json", get=lambda sid: {"messages": []}),
+        "sessions": SimpleNamespace(path=tmp_path / "sessions.json", get=lambda sid: {"messages": []},
+                                    cascades=[]),
         "conductor.reflect": _reflections_module().Reflections,
     })
     ctx = SimpleNamespace(
@@ -183,6 +184,16 @@ def harness(conductor, tmp_path, monkeypatch):
     for close in reversed(cleanup):
         if callable(close):
             close()
+
+
+def test_deleting_conductor_cascades_to_dispatched_children(harness):
+    harness.store.data["tasks"].update({
+        "task-0": task_record(0), "task-1": task_record(1, resolved=False),
+        "other": {**task_record(2), "id": "other", "parent": "someone-else"},
+    })
+    (resolve,) = harness.services["sessions"].cascades
+    assert resolve("parent") == ["child-0", "child-1"]
+    assert resolve("child-0") == []
 
 
 def task_record(index=0, *, resolved=True, review="verified", stage=1):
