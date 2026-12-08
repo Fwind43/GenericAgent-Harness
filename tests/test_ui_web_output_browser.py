@@ -546,6 +546,95 @@ def test_swarm_steer_note_and_reply_to_render_as_wake_card(output_app, browser):
     page.close()
 
 
+def _ask(question, tid="1.0"):
+    return {"id": tid, "name": "ask_user", "status": "done", "ok": True, "seconds": 0.1,
+            "args": {"question": question, "candidates": ["yes", "no"]}, "data": "waiting"}
+
+
+def _reply(text):
+    return {"role": "assistant", "status": "done", "text": text, "turns": [
+        {"turn": 1, "summary": text, "status": "done", "reply": text, "tools": []}]}
+
+
+def ask_variant(kind):
+    """Histories for who answers (or does not answer) a conductor ask_user."""
+    asker = {"role": "assistant", "status": "done", "text": "", "turns": [
+        {"turn": 1, "summary": "ask", "status": "done", "reply": "", "tools": [_ask("QUESTION-A")]},
+        {"turn": 2, "summary": "more", "status": "done", "reply": "AFTER-ASK", "tools": []}]}
+    messages = [{"role": "user", "status": "done", "text": "start"}, asker]
+    if kind == "channel":
+        messages += [{"role": "user", "status": "done", "source": "channel:wecom", "text": "ANSWER"}, _reply("THANKS")]
+    elif kind == "steer":
+        # The user answered mid-run; the steer note landed after the question's turn.
+        asker["notes"] = [{"kind": "steer", "text": "ANSWER", "turn": 2, "data": {"steer_id": "s1"}}]
+    elif kind == "swarm":
+        messages += [{"role": "user", "status": "done", "source": "swarm", "text": "[Swarm] worker done"}, _reply("SWARM-OK")]
+    elif kind == "plugin":
+        messages += [{"role": "user", "status": "done", "source": "scheduler", "text": "scheduled task"}, _reply("SCHED-OK")]
+    elif kind == "reflect":
+        messages += [{"role": "user", "status": "done", "source": "conductor-reflect",
+                      "text": "[Conductor event \u00b7 watch (ref-1)]\nnew issue\nAction: triage"}, _reply("EVT-OK")]
+    return messages
+
+
+@pytest.mark.parametrize("kind,want", [("channel", "answered"), ("steer", "answered"),
+                                       ("swarm", "open"), ("plugin", "open"), ("reflect", "open")])
+def test_conductor_ask_user_answer_sources(conductor_app, browser, kind, want):
+    """Only a real user/channel reply (or a steer after the question) marks ask_user answered."""
+    fe, _, base = conductor_app
+    fe.messages = ask_variant(kind)
+    page = browser.new_page(locale="zh-CN", viewport={"width": 1280, "height": 900})
+    errors = []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    page.goto(base)
+    page.wait_for_selector(".msg")
+    asks = page.locator("#scroll .tool.ask-user:visible")
+    pw.expect(asks).to_have_count(1)
+    ask = asks.first
+    status = ask.locator("summary .tst")
+    if want == "answered":
+        pw.expect(status).to_have_text("\u5df2\u56de\u7b54")
+        assert "answered" in ask.get_attribute("class")
+    else:
+        pw.expect(status).to_have_text("\u7b49\u5f85\u56de\u590d")
+        assert "answered" not in (ask.get_attribute("class") or "")
+        assert ask.locator(".ask-candidate").first.is_enabled()
+    assert not errors, errors
+    page.close()
+
+
+def test_conductor_multiple_ask_user_only_latest_waits(conductor_app, browser):
+    """An earlier question superseded by a later one is not left waiting; the newest one is."""
+    fe, _, base = conductor_app
+    fe.messages = [
+        {"role": "user", "status": "done", "text": "start"},
+        {"role": "assistant", "status": "done", "text": "", "turns": [
+            {"turn": 1, "summary": "a1", "status": "done", "reply": "", "tools": [_ask("Q-ONE")]},
+            {"turn": 2, "summary": "a2", "status": "done", "reply": "", "tools": [_ask("Q-TWO", "2.0")]},
+            {"turn": 3, "summary": "more", "status": "done", "reply": "MID", "tools": []}]},
+        {"role": "user", "status": "done", "source": "conductor", "text": "[Conductor] Delegated task(s) finished:\n- t1 \u00b7 job \u00b7 done\n0 task(s) still running.",
+         "metadata": {"conductor": {"kind": "wake", "tasks": [{"id": "t1", "title": "job", "status": "done"}], "running": 0}}},
+        {"role": "assistant", "status": "done", "text": "", "turns": [
+            {"turn": 1, "summary": "a3", "status": "done", "reply": "", "tools": [_ask("Q-THREE")]}]},
+    ]
+    page = browser.new_page(locale="zh-CN", viewport={"width": 1280, "height": 900})
+    errors = []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    page.goto(base)
+    page.wait_for_selector(".msg")
+    asks = page.locator("#scroll .tool.ask-user:visible")
+    pw.expect(asks).to_have_count(3)
+    # Only the newest question waits for a reply; earlier ones read as asked, not pending.
+    waiting = page.locator("#scroll .tool.ask-user:visible:has(summary .tst.wait)")
+    pw.expect(waiting).to_have_count(1)
+    assert "Q-THREE" in waiting.first.locator("summary .targ").inner_text()
+    for n in range(2):
+        assert asks.nth(n).locator("summary .tst.wait").count() == 0
+        assert "answered" not in (asks.nth(n).get_attribute("class") or "")
+    assert not errors, errors
+    page.close()
+
+
 def conductor_history(runs=12):
     messages = []
     for n in range(runs):
