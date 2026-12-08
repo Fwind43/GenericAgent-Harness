@@ -29,13 +29,64 @@ struct Runtime {
     backend_token: Mutex<Option<String>>,
     worker: Mutex<Option<thread::JoinHandle<()>>>,
     status: Mutex<StartupStatus>,
+    /// Last time a re-shown startup page was sent back to the backend.
+    resumed: Mutex<Option<Instant>>,
     quitting: AtomicBool,
     ready_to_exit: AtomicBool,
 }
 
+/// Entry URL that hands the session token to the backend; it answers with a cookie and a
+/// redirect to `/`, so the token never stays in the address bar.
+fn backend_entry(base: &tauri::Url, token: &str) -> tauri::Url {
+    let mut url = base.clone();
+    url.query_pairs_mut().append_pair("gah_token", token);
+    url
+}
+
+/// Where the bundled startup page should go when it is shown again after the backend is
+/// already up (a reload or a WebView recovery can bring it back). `None` while starting or
+/// after a failure, so the page keeps showing progress or the error.
+fn resume_target(
+    error: Option<&str>,
+    base: Option<&tauri::Url>,
+    token: Option<&str>,
+) -> Option<tauri::Url> {
+    match (error, base, token) {
+        (None, Some(base), Some(token)) => Some(backend_entry(base, token)),
+        _ => None,
+    }
+}
+
+const RESUME_RETRY: Duration = Duration::from_secs(3);
+
+fn resume_due(last: Option<Instant>, now: Instant) -> bool {
+    last.map_or(true, |last| {
+        now.saturating_duration_since(last) >= RESUME_RETRY
+    })
+}
+
 #[tauri::command]
-fn startup_status(state: tauri::State<'_, Arc<Runtime>>) -> StartupStatus {
-    state.status.lock().unwrap().clone()
+fn startup_status(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Arc<Runtime>>,
+) -> StartupStatus {
+    let status = state.status.lock().unwrap().clone();
+    if window.label() == "main" {
+        let base = state.backend_url.lock().unwrap().clone();
+        let token = state.backend_token.lock().unwrap().clone();
+        // The supervisor navigates only once per backend; re-send a startup page that polls
+        // after that (issue #13) instead of leaving it on the last progress line.
+        if let Some(url) = resume_target(status.error.as_deref(), base.as_ref(), token.as_deref()) {
+            // The page keeps polling until the navigation commits; re-issuing it every poll
+            // would restart a slow load forever.
+            let mut resumed = state.resumed.lock().unwrap();
+            if resume_due(*resumed, Instant::now()) {
+                *resumed = Some(Instant::now());
+                let _ = window.navigate(url);
+            }
+        }
+    }
+    status
 }
 
 fn show_main(app: &tauri::AppHandle) {
@@ -233,7 +284,7 @@ fn supervise(app: tauri::AppHandle, state: Arc<Runtime>, startup_url: tauri::Url
             backend.check_running()?;
             if !loaded {
                 if let Some(ready) = backend.ready() {
-                    let mut url = tauri::Url::parse(&ready.url).map_err(|e| e.to_string())?;
+                    let url = tauri::Url::parse(&ready.url).map_err(|e| e.to_string())?;
                     if url.scheme() != "http"
                         || url.host_str() != Some("127.0.0.1")
                         || url.port().is_none()
@@ -253,11 +304,14 @@ fn supervise(app: tauri::AppHandle, state: Arc<Runtime>, startup_url: tauri::Url
                     .map_err(|e| e.to_string())?;
                     *state.backend_url.lock().unwrap() = Some(url.clone());
                     *state.backend_token.lock().unwrap() = Some(backend.token.clone());
-                    url.query_pairs_mut()
-                        .append_pair("gah_token", &backend.token);
+                    {
+                        let mut status = state.status.lock().unwrap();
+                        status.stage = "正在进入主界面".into();
+                        status.detail = String::new();
+                    }
                     app.get_webview_window("main")
                         .ok_or("主窗口已关闭")?
-                        .navigate(url)
+                        .navigate(backend_entry(&url, &backend.token))
                         .map_err(|e| e.to_string())?;
                     *paths.running.lock().unwrap() = Some(paths.next());
                     updates::running(&app, code.map(|(version, _)| version.clone()));
@@ -547,4 +601,44 @@ fn main() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base() -> tauri::Url {
+        tauri::Url::parse("http://127.0.0.1:53014/").unwrap()
+    }
+
+    #[test]
+    fn backend_entry_carries_token() {
+        let url = backend_entry(&base(), "a b&c");
+        assert_eq!(url.origin(), base().origin());
+        assert_eq!(url.path(), "/");
+        let pairs: Vec<_> = url.query_pairs().into_owned().collect();
+        assert_eq!(pairs, vec![("gah_token".to_string(), "a b&c".to_string())]);
+    }
+
+    #[test]
+    fn startup_page_resumes_once_backend_is_ready() {
+        // Issue #13: after ready, a reloaded startup page must be sent back to the backend.
+        let url = resume_target(None, Some(&base()), Some("tok")).unwrap();
+        assert_eq!(url, backend_entry(&base(), "tok"));
+    }
+
+    #[test]
+    fn startup_page_stays_while_starting_or_failed() {
+        assert!(resume_target(None, None, None).is_none());
+        assert!(resume_target(None, Some(&base()), None).is_none());
+        assert!(resume_target(Some("boom"), Some(&base()), Some("tok")).is_none());
+    }
+
+    #[test]
+    fn resume_is_throttled_while_navigation_is_pending() {
+        let now = Instant::now();
+        assert!(resume_due(None, now));
+        assert!(!resume_due(Some(now), now + Duration::from_millis(250)));
+        assert!(resume_due(Some(now), now + RESUME_RETRY));
+    }
 }
