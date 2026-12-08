@@ -18,12 +18,66 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import uuid
+
+# IPC files are swapped in with os.replace. On Windows that (and opening the file) fails
+# with PermissionError (WinError 5 / Errno 13) while the runner has the file open, so a
+# replace is retried briefly and a failed read just means "not ready yet".
+REPLACE_RETRY = 5.0
+MAX_RESPONSE = 200000
+
+
+def _replace_retry(src, dst, timeout=REPLACE_RETRY):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            os.replace(src, dst)
+            return
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.02)
+
+
+def _read_reply(path):
+    try:
+        if path.stat().st_size > MAX_RESPONSE:
+            raise RuntimeError("oversized reflect response")
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _rmtree_retry(path, timeout=REPLACE_RETRY):
+    # Even after the runner was waited for, Windows can briefly keep its stderr/IPC
+    # files locked (handle teardown, AV/indexer scans); retry instead of leaking them.
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            shutil.rmtree(path)
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
+def _exited(proc, errors):
+    message = f"reflect process exited ({proc.returncode})"
+    try:
+        tail = errors.read_bytes()[-2000:].decode("utf-8", "replace").strip()
+    except OSError:
+        tail = ""
+    return message + (": " + tail if tail else "")
+
 
 TERMINAL = {"stopped", "done", "error", "interrupted"}
 SOURCE = "conductor-reflect"
@@ -274,16 +328,18 @@ class Reflections:
         seq = 0
         try:
             with ExitStack() as cleanup:
-                tmp = cleanup.enter_context(tempfile.TemporaryDirectory(
-                    prefix=item["id"] + "-", dir=self.directory))
-                directory = Path(tmp)
+                directory = Path(tempfile.mkdtemp(prefix=item["id"] + "-", dir=self.directory))
+                cleanup.callback(_rmtree_retry, directory)
                 if stop.is_set():
                     return
-                proc = subprocess.Popen(
-                    [sys.executable, "-u", str(Path(__file__).with_name("reflect_runner.py")),
-                     str(directory), item["path"]], stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                errors = directory / "runner.err"
+                # The runner's stderr is kept (not DEVNULL) so a crash is diagnosable.
+                with open(errors, "wb") as err:
+                    proc = subprocess.Popen(
+                        [sys.executable, "-u", str(Path(__file__).with_name("reflect_runner.py")),
+                         str(directory), item["path"]], stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL, stderr=err,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 cleanup.callback(self._terminate, proc)
                 with self.lock:
                     control["proc"] = proc
@@ -295,22 +351,21 @@ class Reflections:
                     seq += 1
                     staged = directory / "request.tmp"
                     staged.write_text(json.dumps(dict(seq=seq, op=op, **body)), encoding="utf-8")
-                    os.replace(staged, directory / "request.json")
+                    _replace_retry(staged, directory / "request.json")
                     deadline = time.time() + item["timeout"]
                     if item.get("expires") is not None:
                         deadline = min(deadline, item["expires"])
                     while not stop.is_set():
-                        response = directory / "response.json"
-                        if response.exists():
-                            if response.stat().st_size > 200000:
-                                raise RuntimeError("oversized reflect response")
-                            reply = json.loads(response.read_text(encoding="utf-8"))
-                            if reply.get("seq") == seq:
-                                if reply.get("error"):
-                                    raise RuntimeError(reply["error"])
-                                return reply
+                        reply = _read_reply(directory / "response.json")
+                        if isinstance(reply, dict) and reply.get("seq") == seq:
+                            if reply.get("error"):
+                                raise RuntimeError(reply["error"])
+                            return reply
                         if proc.poll() is not None:
-                            raise RuntimeError(f"reflect process exited ({proc.returncode})")
+                            reply = _read_reply(directory / "response.json")  # final reply may race exit
+                            if isinstance(reply, dict) and reply.get("seq") == seq and reply.get("error"):
+                                raise RuntimeError(reply["error"])
+                            raise RuntimeError(_exited(proc, errors))
                         if time.time() >= deadline:
                             raise TimeoutError(f"reflect {op} timed out")
                         stop.wait(0.1)
@@ -333,7 +388,7 @@ class Reflections:
                         due = status == "sleeping" and now >= item["next_check"]
                         result = item.get("result", "")
                     if proc.poll() is not None:
-                        raise RuntimeError(f"reflect process exited ({proc.returncode})")
+                        raise RuntimeError(_exited(proc, errors))
                     if due or status == "callback":
                         reply = request("check") if due else request("done", result=result)
                         with self.lock:

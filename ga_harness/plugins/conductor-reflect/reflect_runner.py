@@ -1,6 +1,11 @@
 """Isolated reflect script process. Only the supervisor reads/writes the IPC directory.
 
-Script stdout/stderr are discarded by the caller; they cannot corrupt the protocol.
+Script stdout is discarded by the caller and stderr goes to ``runner.err`` in the IPC
+directory; neither can corrupt the protocol.
+
+IPC files are swapped in with ``os.replace``. On Windows replacing (or opening) a file
+while the other process has it open fails with PermissionError (WinError 5 / Errno 13),
+so every read treats OSError as "not ready yet" and every replace is retried briefly.
 There is deliberately no model/session access here. This is isolation, NOT a sandbox.
 """
 from __future__ import annotations
@@ -15,10 +20,36 @@ import time
 import traceback
 
 MAX_TEXT = 20_000
+REPLACE_RETRY = 5.0  # seconds; bounded retry for a destination briefly held open by the peer
 
 
-def main():
-    directory, path = Path(sys.argv[1]), Path(sys.argv[2])
+def replace_retry(src, dst, timeout=REPLACE_RETRY):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            os.replace(src, dst)
+            return
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.02)
+
+
+def read_json(path):
+    """Parsed body, or None while the file is missing or briefly locked by the peer."""
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def write_reply(directory, reply):
+    tmp = directory / "response.tmp"
+    tmp.write_text(json.dumps(reply, ensure_ascii=False), encoding="utf-8")
+    replace_retry(tmp, directory / "response.json")
+
+
+def main(directory, path, state):
     sys.path.insert(0, str(path.parent))
     os.chdir(path.parent)
     module, stamp, args = None, None, []
@@ -41,15 +72,11 @@ def main():
         module, stamp = candidate, current
 
     while True:
-        request = directory / "request.json"
-        if not request.exists():
+        body = read_json(directory / "request.json")
+        if not isinstance(body, dict) or body.get("seq") in (None, seen):
             time.sleep(0.1)
             continue
-        body = json.loads(request.read_text(encoding="utf-8"))
-        if body["seq"] == seen:
-            time.sleep(0.1)
-            continue
-        seen = body["seq"]
+        seen = state["seq"] = body["seq"]
         try:
             op = body["op"]
             value = None
@@ -76,12 +103,29 @@ def main():
                      "once": bool(getattr(module, "ONCE", False))}
         except BaseException:
             reply = {"seq": seen, "error": traceback.format_exc()[-4000:]}
-        tmp = directory / "response.tmp"
-        tmp.write_text(json.dumps(reply, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, directory / "response.json")
+        write_reply(directory, reply)
         if "error" in reply:
             return
 
 
+def run():
+    directory, path = Path(sys.argv[1]), Path(sys.argv[2])
+    state = {"seq": None}
+    try:
+        main(directory, path, state)
+    except BaseException as error:
+        if isinstance(error, SystemExit) and not error.code:
+            raise
+        text = traceback.format_exc()
+        sys.stderr.write("reflect runner crashed:\n" + text)
+        sys.stderr.flush()
+        if state["seq"] is not None:
+            try:  # Let the supervisor report the real cause instead of a bare exit code.
+                write_reply(directory, {"seq": state["seq"], "error": text[-4000:]})
+            except BaseException:
+                pass
+        raise SystemExit(1)
+
+
 if __name__ == "__main__":
-    main()
+    run()

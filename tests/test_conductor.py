@@ -1034,3 +1034,98 @@ def test_reading_status_does_not_create_progress(harness):
         role = harness.services["conductor"]({"session_id": sid, "op": "role"})
         assert role["progress"]["stage"] == 1 and role["progress"]["status"] == "active"
     assert not {"opened-one", "opened-two"} & set(harness.store.data["progress"])
+
+
+def _hammer(directory, names, stop):
+    """Keep opening/reading the IPC files like a scanner/AV would (locks them on Windows)."""
+    import time
+
+    reads = 0
+    while not stop.is_set():
+        for folder in directory.glob("*"):
+            for name in names:
+                try:
+                    with open(folder / name, "rb") as handle:
+                        handle.read()
+                        time.sleep(0.002)  # hold the handle so os.replace collides
+                    reads += 1
+                except OSError:
+                    pass
+    return reads
+
+
+def test_reflect_survives_concurrent_readers_of_ipc_files(tmp_path):
+    """Windows: os.replace over a file another process has open raises PermissionError.
+
+    A reader hammering request.json/response.json must not kill the runner, and the
+    init -> check round must still deliver the event (wake the parent).
+    """
+    import threading
+    import time
+
+    woke = []
+    reflections = _reflections_module().Reflections(
+        {}, tmp_path / "reflect", threading.RLock(), lambda: None, woke.append)
+    reflections.directory.mkdir(parents=True, exist_ok=True)
+    stop = threading.Event()
+    hammers = [threading.Thread(target=_hammer, args=(reflections.directory, names, stop), daemon=True)
+               for names in (["request.json"], ["response.json"], ["request.json", "response.json"])]
+    for thread in hammers:
+        thread.start()
+    try:
+        started = reflections.operation({"session_id": "parent", "action": "start", "code": (
+            "import time\n"
+            "def init(args):\n    time.sleep(0.3)\n"
+            "def check():\n    time.sleep(0.3)\n    return 'event fired'\n")})
+        deadline = time.time() + 30
+        while time.time() < deadline and not woke:
+            time.sleep(0.05)
+        item = reflections.records[started["id"]]
+        assert woke == ["parent"], item
+        assert item["status"] == "pending" and item["message"] == "event fired", item
+        proc = reflections.workers[started["id"]]["proc"]
+        assert proc.poll() is None  # the runner is still alive after the round
+    finally:
+        stop.set()
+        for thread in hammers:
+            thread.join(timeout=5)
+        reflections.close()
+
+
+def test_reflect_runner_crash_reports_stderr(tmp_path):
+    """A runner that dies outside the protocol surfaces its stderr instead of a bare code."""
+    import threading
+    import time
+
+    woke = []
+    records = {}
+    reflections = _reflections_module().Reflections(
+        records, tmp_path / "reflect", threading.RLock(), lambda: None, woke.append)
+    reflections.directory.mkdir(parents=True, exist_ok=True)
+    started = reflections.operation({"session_id": "parent", "action": "start", "code": (
+        "import os, sys\n"
+        "def init(args):\n    sys.stderr.write('boom-from-runner\\n'); sys.stderr.flush(); os._exit(3)\n"
+        "def check():\n    return ''\n")})
+    deadline = time.time() + 30
+    while time.time() < deadline and not woke:
+        time.sleep(0.05)
+    try:
+        assert woke == ["parent"]
+        item = records[started["id"]]
+        assert item["status"] == "error"
+        assert "exited (3)" in item["error"] and "boom-from-runner" in item["error"]
+    finally:
+        reflections.close()
+
+
+def test_reflect_runner_outer_guard_writes_traceback(tmp_path):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    runner = Path(__file__).resolve().parents[1] / "ga_harness" / "plugins" / "conductor-reflect" / "reflect_runner.py"
+    proc = subprocess.run([sys.executable, str(runner), str(tmp_path), str(tmp_path / "missing" / "s.py")],
+                          capture_output=True, text=True, encoding="utf-8", errors="replace",
+                          timeout=30)
+    assert proc.returncode == 1
+    assert "reflect runner crashed" in proc.stderr and "Traceback" in proc.stderr
