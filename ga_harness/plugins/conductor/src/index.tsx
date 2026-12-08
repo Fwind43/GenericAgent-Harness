@@ -270,6 +270,12 @@ function Panel({ api }: { api: PluginAPI }) {
   useEffect(() => { setOpen(null); }, [sid]);
   // A task id clicked in a wake card opens the task list and points at that task.
   const [focus, setFocus] = useState<{ id: string } | null>(null);
+  // Resolved tasks fold into one line; pointing at one of them unfolds the group.
+  const [showResolved, setShowResolved] = useState(false);
+  useEffect(() => { setShowResolved(false); }, [sid]);
+  useEffect(() => {
+    if (focus && data?.tasks.some(t => t.id === focus.id && t.resolved)) setShowResolved(true);
+  }, [focus]);
   useEffect(() => {
     const jump = (event: Event) => { const id = (event as CustomEvent).detail?.id; if (typeof id === 'string' && id) { setOpen('tasks'); setFocus({ id }); } };
     window.addEventListener('gah:conductor-task', jump);
@@ -283,7 +289,7 @@ function Panel({ api }: { api: PluginAPI }) {
     row.classList.add('flash');
     const timer = window.setTimeout(() => row.classList.remove('flash'), 1600);
     return () => { window.clearTimeout(timer); row.classList.remove('flash'); };
-  }, [focus, open]);
+  }, [focus, open, showResolved]);
   if (!data || !sid) return null;
   if (data.children?.[sid]) {
     return (
@@ -304,6 +310,11 @@ function Panel({ api }: { api: PluginAPI }) {
   const watching = reflections.length;
   const reflectOn = !!data.reflect?.includes(sid);
   if (!on && !active && !tasks.length && !reflectOn && !watching) return null;
+  const pending = tasks.filter(t => !t.resolved);
+  const resolved = tasks.filter(t => t.resolved);
+  const row = (task: Task) => (
+    <TaskRow key={task.id} task={task} busy={busy} act={(path, t) => run(path, { task_id: t.id })} enter={enter} load={load} />
+  );
   const running = tasks.filter(t => t.status === 'running').length;
   const done = tasks.filter(t => t.status !== 'running').length;
   const progress = data.progress;
@@ -448,9 +459,14 @@ function Panel({ api }: { api: PluginAPI }) {
               ) : null}
               {tasks.length ? (
                 <div className="gah-cd-list">
-                  {tasks.map(task => (
-                    <TaskRow key={task.id} task={task} busy={busy} act={(path, t) => run(path, { task_id: t.id })} enter={enter} load={load} />
-                  ))}
+                  {pending.map(row)}
+                  {resolved.length ? (
+                    <button type="button" className="gah-cd-fold" aria-expanded={showResolved} onClick={() => setShowResolved(!showResolved)}>
+                      <Caret />
+                      <span>{T(`\u5df2\u7ed3\u6848 ${resolved.length} \u4e2a`, `${resolved.length} resolved`)}</span>
+                    </button>
+                  ) : null}
+                  {showResolved ? resolved.map(row) : null}
                 </div>
               ) : (
                 <div className="gah-cd-empty">{T('\u8fd8\u6ca1\u6709\u5b50\u4efb\u52a1', 'No tasks yet')}</div>

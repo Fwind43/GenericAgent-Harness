@@ -295,6 +295,13 @@
       setOpen(null);
     }, [sid]);
     const [focus, setFocus] = react.useState(null);
+    const [showResolved, setShowResolved] = react.useState(false);
+    react.useEffect(() => {
+      setShowResolved(false);
+    }, [sid]);
+    react.useEffect(() => {
+      if (focus && (data == null ? void 0 : data.tasks.some((t) => t.id === focus.id && t.resolved))) setShowResolved(true);
+    }, [focus]);
     react.useEffect(() => {
       const jump = (event) => {
         var _a2;
@@ -310,16 +317,16 @@
     react.useEffect(() => {
       var _a2;
       if (!focus || open !== "tasks") return;
-      const row = [...((_a2 = pop.current) == null ? void 0 : _a2.querySelectorAll("[data-task]")) ?? []].find((el) => el.dataset.task === focus.id);
-      if (!row) return;
-      row.scrollIntoView({ block: "nearest" });
-      row.classList.add("flash");
-      const timer = window.setTimeout(() => row.classList.remove("flash"), 1600);
+      const row2 = [...((_a2 = pop.current) == null ? void 0 : _a2.querySelectorAll("[data-task]")) ?? []].find((el) => el.dataset.task === focus.id);
+      if (!row2) return;
+      row2.scrollIntoView({ block: "nearest" });
+      row2.classList.add("flash");
+      const timer = window.setTimeout(() => row2.classList.remove("flash"), 1600);
       return () => {
         window.clearTimeout(timer);
-        row.classList.remove("flash");
+        row2.classList.remove("flash");
       };
-    }, [focus, open]);
+    }, [focus, open, showResolved]);
     if (!data || !sid) return null;
     if ((_a = data.children) == null ? void 0 : _a[sid]) {
       return /* @__PURE__ */ jsxRuntime.jsxs("span", { className: "gah-cd-chip child", title: sdk.T("本会话由指挥家派发，结果会自动回报父会话", "Dispatched by a conductor; the result is reported back to the parent session"), children: [
@@ -337,6 +344,9 @@
     const watching = reflections.length;
     const reflectOn = !!((_c = data.reflect) == null ? void 0 : _c.includes(sid));
     if (!on && !active && !tasks.length && !reflectOn && !watching) return null;
+    const pending = tasks.filter((t) => !t.resolved);
+    const resolved = tasks.filter((t) => t.resolved);
+    const row = (task) => /* @__PURE__ */ jsxRuntime.jsx(TaskRow, { task, busy, act: (path, t) => run(path, { task_id: t.id }), enter, load }, task.id);
     const running = tasks.filter((t) => t.status === "running").length;
     const done = tasks.filter((t) => t.status !== "running").length;
     const progress = data.progress;
@@ -500,7 +510,14 @@
               /* @__PURE__ */ jsxRuntime.jsx("p", { children: progress.reason })
             ] }) : null
           ] }) : null,
-          tasks.length ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-cd-list", children: tasks.map((task) => /* @__PURE__ */ jsxRuntime.jsx(TaskRow, { task, busy, act: (path, t) => run(path, { task_id: t.id }), enter, load }, task.id)) }) : /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-cd-empty", children: sdk.T("还没有子任务", "No tasks yet") })
+          tasks.length ? /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-cd-list", children: [
+            pending.map(row),
+            resolved.length ? /* @__PURE__ */ jsxRuntime.jsxs("button", { type: "button", className: "gah-cd-fold", "aria-expanded": showResolved, onClick: () => setShowResolved(!showResolved), children: [
+              /* @__PURE__ */ jsxRuntime.jsx(Caret, {}),
+              /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T(`已结案 ${resolved.length} 个`, `${resolved.length} resolved`) })
+            ] }) : null,
+            showResolved ? resolved.map(row) : null
+          ] }) : /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-cd-empty", children: sdk.T("还没有子任务", "No tasks yet") })
         ] }) : null
       ] }) : null
     ] });
