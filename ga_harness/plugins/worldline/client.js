@@ -184,10 +184,13 @@
     return typeof content === "string" ? content : "";
   }
   function Worldline({ api }) {
+    var _a2, _b;
     const { state } = sdk.useHost();
     const variants = state.worldline || {};
+    const conducting = !!state.session_id && !!((_b = (_a2 = state.conductor) == null ? void 0 : _a2.enabled) == null ? void 0 : _b.includes(state.session_id));
     const wlKey = [
       state.session_id || "",
+      conducting ? "c" : "",
       state.running ? "1" : "0",
       state.messages.length,
       state.messages.map((m, i) => (m == null ? void 0 : m.role) === "user" ? `${i}:u:${textOf(m)}` : `${i}:${(m == null ? void 0 : m.role) || ""}`).join(""),
@@ -198,24 +201,29 @@
       const sid = state.session_id;
       if (!thread || !sid) return;
       const paint = () => {
-        var _a2;
+        var _a3;
         observer.disconnect();
         const busy = state.running || pending.has(sid);
         const nodes = Array.from(thread.children).filter((node) => node.classList.contains("msg"));
         const offset = Math.max(0, state.messages.length - nodes.length);
         let lastUser = -1;
-        for (let i = offset - 1; i >= 0; i--) if (((_a2 = state.messages[i]) == null ? void 0 : _a2.role) === "user") {
+        for (let i = offset - 1; i >= 0; i--) if (((_a3 = state.messages[i]) == null ? void 0 : _a3.role) === "user") {
           lastUser = i;
           break;
         }
         nodes.forEach((node, position) => {
-          var _a3, _b, _c;
+          var _a4, _b2, _c;
           const index = offset + position;
-          (_a3 = node.querySelector(":scope > .gah-wl-bar")) == null ? void 0 : _a3.remove();
-          (_b = node.querySelector(".gah-wl-branch")) == null ? void 0 : _b.remove();
+          (_a4 = node.querySelector(":scope > .gah-wl-bar")) == null ? void 0 : _a4.remove();
+          (_b2 = node.querySelector(".gah-wl-branch")) == null ? void 0 : _b2.remove();
           const message = state.messages[index];
           const mine = !!editing && editing.sid === sid && editing.index === index && (message == null ? void 0 : message.role) === "user";
           const open = node.querySelector(":scope > .gah-wl-edit");
+          if (conducting) {
+            open == null ? void 0 : open.remove();
+            node.classList.remove("gah-wl-editing", MARK);
+            return;
+          }
           if (!mine && open) open.remove();
           node.classList.toggle("gah-wl-editing", mine);
           if (mine && editing) {

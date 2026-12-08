@@ -267,7 +267,18 @@ def apply(ctx, config):
             raise ValueError("session_id required")
         if runs.active_for(sid):
             raise RuntimeError("wait for the running task to finish")
+        if _conducting(sid):
+            raise RuntimeError("worldlines are off in conductor mode: its tasks cannot be rewound with the chat")
         return sid, sessions.get(sid)
+
+    def _conducting(sid):
+        # The conductor's task ledger lives outside the conversation, so rewinding or
+        # branching the chat would leave dispatched tasks the new history knows nothing about.
+        mode = ctx.get("conductor.mode")
+        try:
+            return bool(mode is not None and mode.enabled(sid))
+        except Exception:
+            return False
 
 
     def _guard(fn):

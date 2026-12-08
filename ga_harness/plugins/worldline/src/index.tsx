@@ -170,8 +170,11 @@ function textOf(message: unknown) {
 function Worldline({ api }: { api: PluginAPI }) {
   const { state } = useHost();
   const variants = ((state as unknown as { worldline?: Variants }).worldline || {});
+  const conducting = !!state.session_id
+    && !!(state as unknown as { conductor?: { enabled?: string[] } }).conductor?.enabled?.includes(state.session_id);
   const wlKey = [
     state.session_id || '',
+    conducting ? 'c' : '',
     state.running ? '1' : '0',
     state.messages.length,
     state.messages.map((m, i) => m?.role === 'user' ? `${i}:u:${textOf(m)}` : `${i}:${m?.role || ''}`).join('\u0001'),
@@ -197,6 +200,12 @@ function Worldline({ api }: { api: PluginAPI }) {
         const message = state.messages[index];
         const mine = !!editing && editing.sid === sid && editing.index === index && message?.role === 'user';
         const open = node.querySelector(':scope > .gah-wl-edit') as (HTMLElement & { gahSync?: (running: boolean) => void }) | null;
+        if (conducting) {
+          // Conductor tasks live outside the chat and cannot be rewound with it: no bar, no branch.
+          open?.remove();
+          node.classList.remove('gah-wl-editing', MARK);
+          return;
+        }
         if (!mine && open) open.remove();
         node.classList.toggle('gah-wl-editing', mine);
         if (mine && editing) {
