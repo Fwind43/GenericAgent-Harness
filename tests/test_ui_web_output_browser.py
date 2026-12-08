@@ -216,12 +216,14 @@ def test_admin_style_tool_receipts(conductor_app, browser, width, locale):
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.goto(base)
     open_process(page)
-    page.locator(".step > summary").first.click()
-    rows = page.locator(".tool > summary")
+    # The chat also shows the unanswered ask_user (issue #14); these checks are about the step log.
+    proc = page.locator("#gah-view-conductor")
+    proc.locator(".step > summary").first.click()
+    rows = proc.locator(".tool > summary")
     assert rows.count() == 7
     expected = (["\u6d4f\u89c8", "\u8bfb\u53d6", "\u6267\u884c", "\u7f16\u8f91", "\u5199\u5165", "\u8be2\u95ee", "\u5de5\u5177"]
                 if locale == "zh-CN" else ["Browse", "Read", "Run", "Edit", "Write", "Ask", "Tool"])
-    assert page.locator(".tool .tkind").all_text_contents() == expected
+    assert proc.locator(".tool .tkind").all_text_contents() == expected
     assert rows.nth(0).locator(".tname").inner_text() == "web_execute_js"
     assert rows.nth(0).locator(".targ").inner_text() == "JavaScript"
     assert rows.nth(1).locator(".targ").inner_text() == "index.html \u00b7 L176\u2013214"
@@ -229,12 +231,12 @@ def test_admin_style_tool_receipts(conductor_app, browser, width, locale):
     assert rows.nth(2).locator(".targ").inner_text() == "PowerShell"
     assert rows.nth(2).locator(".tst").inner_text() == ("\u6267\u884c\u4e2d" if locale == "zh-CN" else "Running")
     assert rows.nth(3).locator(".tst").inner_text() == ("\u5931\u8d25" if locale == "zh-CN" else "Failed")
-    assert page.locator('.tool[data-state="ok"] .tst').count() == 0
-    assert page.locator(".tool img, .tool script").count() == 0
+    assert proc.locator('.tool[data-state="ok"] .tst').count() == 0
+    assert proc.locator(".tool img, .tool script").count() == 0
     assert not page.evaluate("window.__receiptXSS || false")
     # ask_user receipts open by default so the question is visible; every other receipt starts closed.
-    assert page.locator(".tool:not(.ask-user) .tool-body:visible").count() == 0
-    assert page.locator(".tool.ask-user .tool-body:visible").count() == 1
+    assert proc.locator(".tool:not(.ask-user) .tool-body:visible").count() == 0
+    assert proc.locator(".tool.ask-user .tool-body:visible").count() == 1
     for theme in ["light", "dark", "warm"]:
         page.evaluate("v => document.documentElement.dataset.theme=v", theme)
         assert_layout(page)
@@ -251,12 +253,12 @@ def test_admin_style_tool_receipts(conductor_app, browser, width, locale):
         page.evaluate("document.getElementById('scroll').scrollTop=0")
         shot(page, f"{width}-{locale}-{theme}-receipts")
     rows.nth(1).press("Enter")
-    assert page.locator(".tool").nth(1).evaluate("d => d.open")
-    assert "C:/project/ui/index.html" in page.locator(".tool").nth(1).locator("pre").first.inner_text()
-    assert page.locator(".tool").nth(1).locator("pre").last.inner_text() == "<safe> & readable"
-    assert "0.3s" in page.locator(".tool").nth(1).locator(".tool-meta").inner_text()
+    assert proc.locator(".tool").nth(1).evaluate("d => d.open")
+    assert "C:/project/ui/index.html" in proc.locator(".tool").nth(1).locator("pre").first.inner_text()
+    assert proc.locator(".tool").nth(1).locator("pre").last.inner_text() == "<safe> & readable"
+    assert "0.3s" in proc.locator(".tool").nth(1).locator(".tool-meta").inner_text()
     rows.nth(1).press("Space")
-    assert not page.locator(".tool").nth(1).evaluate("d => d.open")
+    assert not proc.locator(".tool").nth(1).evaluate("d => d.open")
     assert not errors, errors
     page.close()
 
@@ -583,6 +585,59 @@ def test_conductor_process_shows_last_run_after_switching_view(conductor_app, br
     # The newest run must be scrolled fully into view (not hidden below the fold or under the composer).
     assert box["gap"] <= 2, box
     assert box["bottom"] <= min(box["view"], box["composer"]) + 1, box
+    assert not errors, errors
+    page.close()
+
+
+def ask_history(answered):
+    ask = {"id": "1.0", "name": "ask_user", "status": "done", "ok": True, "seconds": 0.1,
+           "args": {"question": "QUESTION-14", "candidates": ["yes", "no"]}, "data": "waiting"}
+    messages = [
+        {"role": "user", "status": "done", "text": "start"},
+        {"role": "assistant", "status": "done", "text": "", "turns": [
+            {"turn": 1, "summary": "ask", "status": "done", "reply": "", "tools": [ask]},
+            # Autopilot kept going after the question: ask_user is no longer the last turn.
+            {"turn": 2, "summary": "more", "status": "done", "reply": "AFTER-ASK", "tools": []}]},
+    ]
+    if answered:
+        messages += [
+            {"role": "user", "status": "done", "source": "conductor", "text": "[Conductor] Delegated task(s) finished:\n- t1 \u00b7 job \u00b7 done\n0 task(s) still running.",
+             "metadata": {"conductor": {"kind": "wake", "tasks": [{"id": "t1", "title": "job", "status": "done"}], "running": 0}}},
+            {"role": "assistant", "status": "done", "text": "woke", "turns": [
+                {"turn": 1, "summary": "woke", "status": "done", "reply": "WOKE", "tools": []}]},
+            {"role": "user", "status": "done", "text": "ANSWER-14"},
+            {"role": "assistant", "status": "done", "text": "thanks", "turns": [
+                {"turn": 1, "summary": "thanks", "status": "done", "reply": "THANKS", "tools": []}]},
+        ]
+    return messages
+
+
+@pytest.mark.parametrize("answered", [False, True])
+def test_conductor_ask_user_stays_in_chat(conductor_app, browser, answered):
+    """Issue #14: a conductor ask_user that is not the final turn still shows in the chat."""
+    fe, _, base = conductor_app
+    fe.messages = ask_history(answered)
+    page = browser.new_page(locale="zh-CN", viewport={"width": 1280, "height": 900})
+    errors = []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    page.goto(base)
+    page.wait_for_selector(".msg")
+    asks = page.locator("#scroll .tool.ask-user:visible")
+    pw.expect(asks).to_have_count(1)
+    ask = asks.first
+    pw.expect(ask.locator(".ask-question")).to_contain_text("QUESTION-14") if not answered else None
+    status = ask.locator("summary .tst")
+    if answered:
+        pw.expect(status).to_have_text("\u5df2\u56de\u7b54")
+        assert "answered" in ask.get_attribute("class")
+        assert not ask.evaluate("d => d.open")
+        assert "QUESTION-14" in ask.locator("summary .targ").inner_text()
+        ask.locator("summary").click()
+        assert ask.locator(".ask-candidate").first.is_disabled()
+    else:
+        pw.expect(status).to_have_text("\u7b49\u5f85\u56de\u590d")
+        assert ask.evaluate("d => d.open")
+        assert ask.locator(".ask-candidate").first.is_enabled()
     assert not errors, errors
     page.close()
 

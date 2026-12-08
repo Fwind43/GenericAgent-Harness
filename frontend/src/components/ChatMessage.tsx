@@ -60,7 +60,7 @@ function Summary({ text }: { text?: string }) {
 }
 // Slot "tool": a plugin may take over the rendering of the tool calls it selects.
 // ``turn``/``position`` locate the call inside its message; with MessageIndex they address /api/tool-data.
-type ToolProps = { tool: ToolCall; awaiting: boolean; turn?: number; position?: number };
+type ToolProps = { tool: ToolCall; awaiting: boolean; answered?: boolean; turn?: number; position?: number };
 const MessageIndex = createContext<number | null>(null);
 function Tool(props: ToolProps) {
   return <Slot name="tool" props={props}><ToolView {...props} /></Slot>;
@@ -87,20 +87,22 @@ function ToolResult({ tool, turn, position }: Omit<ToolProps, 'awaiting'>) {
     : T('已截断，原长 ', 'Truncated, original ') + (tool.data_chars ?? '?') + T(' 字符', ' chars');
   return <pre>{format(tool.data) + '…\n\n' + note}</pre>;
 }
-const ToolView = memo(function ToolView({ tool, awaiting, turn, position }: ToolProps) {
+const ToolView = memo(function ToolView({ tool, awaiting, answered = false, turn, position }: ToolProps) {
   const ask = window.GAHOutput.askUserPayload(tool.name, tool.args, tool.data);
   const receipt = { ...window.GAHOutput.toolSummary(tool.name, tool.args) };
   if (ask) receipt.target = receipt.detail = ask.question || T('等待回复', 'Awaiting reply');
   const state = ask && awaiting && (tool.status !== 'done' || tool.ok) ? 'wait' : tool.status !== 'done' ? 'run' : tool.ok ? 'ok' : 'fail';
-  const status = state === 'wait' ? T('等待回复', 'Awaiting reply') : state === 'run' ? T('执行中', 'Running') : state === 'fail' ? T('失败', 'Failed') : ask ? T('已提问', 'Asked') : T('已完成', 'Completed');
+  // An ask_user question the user has since replied to reads as answered, not as still pending.
+  const replied = !!ask && answered && state === 'ok';
+  const status = state === 'wait' ? T('等待回复', 'Awaiting reply') : state === 'run' ? T('执行中', 'Running') : state === 'fail' ? T('失败', 'Failed') : replied ? T('已回答', 'Answered') : ask ? T('已提问', 'Asked') : T('已完成', 'Completed');
   const seconds = tool.seconds == null ? null : Number(tool.seconds);
   const elapsed = state !== 'run' && state !== 'wait' && seconds != null && Number.isFinite(seconds) && seconds >= 0 ? ` · ${seconds.toFixed(1)}s` : '';
   const raw = <>{tool.args != null && <><div className="lbl">{T('参数', 'Arguments')}</div><pre>{format(tool.args)}</pre></>}
     {tool.status === 'done' && <><div className="lbl">{T('结果', 'Result')}</div><ToolResult tool={tool} turn={turn} position={position} /></>}</>;
-  return <Disclosure className={'tool' + (ask ? ' ask-user' : '')} chevron="start" initial={!!ask} state={state}
+  return <Disclosure className={'tool' + (ask ? ' ask-user' : '') + (replied ? ' answered' : '')} chevron="start" initial={!!ask && !replied} state={state}
     label={[receipt.kind, tool.name || receipt.tool, receipt.detail, status + elapsed].filter(Boolean).join(' · ')} title={<>
       <span className="tkind">{receipt.kind}</span><span className="tname" title={tool.name || receipt.tool}>{receipt.tool}</span>
-      {state !== 'ok' && <span className={'tst ' + state}>{status}</span>}
+      {(state !== 'ok' || replied) && <span className={'tst ' + (replied ? 'answered' : state)}>{status}</span>}
       <span className="targ" title={receipt.detail}>{receipt.target}</span>
     </>}><div className="tool-body">
       <div className={'tool-meta ' + state}>{status + elapsed}</div>
@@ -108,7 +110,7 @@ const ToolView = memo(function ToolView({ tool, awaiting, turn, position }: Tool
         {ask.question ? <Markdown text={ask.question} className="ask-question" />
           : <div className="ask-hint">{T('未解析到问题，请展开原始数据查看。', 'Could not parse the question. Expand raw data to inspect it.')}</div>}
         {!!ask.candidates.length && <div className="ask-candidates" role="group" aria-label={T('候选回答', 'Suggested replies')}>
-          {ask.candidates.map((candidate, i) => <button key={i} type="button" className="ask-candidate" disabled={state === 'fail'}
+          {ask.candidates.map((candidate, i) => <button key={i} type="button" className="ask-candidate" disabled={state === 'fail' || replied}
             title={T('填入输入框，不会自动发送', 'Fill the composer without sending')} onClick={() => host.emit('draft', candidate)}>{candidate}</button>)}
         </div>}
         {awaiting && state !== 'fail' && <div className="ask-hint">{ask.candidates.length
@@ -295,8 +297,27 @@ function SteerBubble({ text, received }: { text: string; received: boolean }) {
   </div>;
 }
 type TalkItem = { at: number; order: number; key: string; node: ReactNode; user?: boolean };
-function talkItems(m: Message, turns: Turn[], running: boolean, awaiting: boolean): TalkItem[] {
+/** A question the user is meant to answer: ask_user that has not failed. */
+const isQuestion = (tool: ToolCall) => window.GAHOutput.isAskUser(tool.name) && (tool.status !== 'done' || tool.ok);
+const asksUser = (m?: Message) => m?.role === 'assistant' && (m.turns ?? []).some(turn => turn?.tools.some(isQuestion));
+/** What became of a message's ask_user after it: the user replied ('answered'), a later
+ * question took its place ('superseded'), or it is still waiting ('open'). Wake-ups,
+ * event notices and conductor-sent messages are not the user's reply. */
+type AskFate = 'open' | 'answered' | 'superseded';
+/** A message the user typed (here or through a channel), not one a plugin submitted for them. */
+const isUserReply = (m: Message) => m.role === 'user' && !isConductorWake(m) && !isSwarmWake(m)
+  && (!m.source || m.source === 'user' || m.source.startsWith('channel:'));
+function askFate(messages: Message[] | undefined, index: number | null): AskFate {
+  if (!messages || index == null) return 'open';
+  for (const later of messages.slice(index + 1)) {
+    if (isUserReply(later)) return 'answered';
+    if (asksUser(later)) return 'superseded';
+  }
+  return 'open';
+}
+function talkItems(m: Message, turns: Turn[], running: boolean, fate: AskFate): TalkItem[] {
   const items: TalkItem[] = [];
+  const asks: { at: number; turn: Turn; tool: ToolCall; i: number }[] = [];
   const norm = (t: string) => t.split(/\s+/).filter(Boolean).join(' ');
   const said = new Set<string>();
   turns.forEach((turn, index) => {
@@ -305,6 +326,7 @@ function talkItems(m: Message, turns: Turn[], running: boolean, awaiting: boolea
       const text = tool.name === SAY_TOOL ? sayText(tool).trim() : '';
       if (text) said.add(norm(text));
       if (text) items.push({ at, order: 1, key: `say-${at}-${i}`, node: <Markdown text={spokenText(text)} className="body talk-say" /> });
+      if (isQuestion(tool)) asks.push({ at, turn, tool, i });
     });
     // Words written alongside conductor_finish are the closing message to the user.
     const closing = turn.reply?.trim() || '';
@@ -325,10 +347,16 @@ function talkItems(m: Message, turns: Turn[], running: boolean, awaiting: boolea
   if (fin && !running && fin.reply?.trim() && !said.has(norm(fin.reply))) {
     items.push({ at: fin.turn ?? turns.length, order: 2, key: 'final', node: <Markdown text={fin.reply} className="body talk-say" /> });
   }
-  // A pending ask_user question needs its answer form in view, not in the log.
-  if (fin && awaiting) fin.tools.forEach((tool, i) => {
-    if (window.GAHOutput.isAskUser(tool.name)) items.push({ at: fin.turn ?? turns.length, order: 2, key: `ask-${i}`,
-      node: <Tool tool={tool} turn={fin.turn} position={i} awaiting /> });
+  // A question to the user is conversation, wherever it falls in the run: it stays in the
+  // chat (not only in the step log), waiting while open and marked answered once replied to.
+  const failed = m.status === 'aborted' || m.status === 'error';
+  const steers = (m.notes ?? []).filter(note => note.kind === 'steer' && !!note.text && !note.text.startsWith(SWARM_HEAD));
+  asks.forEach(({ at, turn, tool, i }, n) => {
+    const latest = n === asks.length - 1;
+    const answered = steers.some(note => typeof note.turn === 'number' && note.turn >= at) || (latest && fate === 'answered');
+    const awaiting = latest && !answered && !failed && fate === 'open';
+    items.push({ at, order: 2, key: `ask-${at}-${i}`,
+      node: <Tool tool={tool} turn={turn.turn} position={i} awaiting={awaiting} answered={answered} /> });
   });
   items.sort((a, b) => (a.at === b.at ? 0 : a.at - b.at) || a.order - b.order);
   return items;
@@ -402,6 +430,10 @@ function StepsBody({ m, turns, running, awaiting, finalQuestion }: { m: Message;
 const MessageView = memo(function MessageView({ message: m, last, foldKey, foldCount = 0, foldOpen, foldHidden, onFold }: { message: Message; last: boolean; foldKey?: string; foldCount?: number; foldOpen?: boolean; foldHidden?: boolean; onFold?: (key: string) => void }) {
   const conductorChat = useConductorChat();
   const queue = useQueue();
+  const index = useContext(MessageIndex);
+  // A primitive snapshot, so only messages that asked the user re-render as the thread grows.
+  const askState = () => asksUser(m) ? askFate((host.getSnapshot().state as unknown as { messages?: Message[] }).messages, index) : 'open';
+  const fate = useSyncExternalStore(host.subscribe, askState, askState);
   if (isConductorWake(m)) return isQuietConductorWake(m) ? null : <ConductorWake m={m} />;
   if (isSwarmWake(m)) return <SwarmWake m={m} />;
   const turns = shownTurns(m, (m.turns ?? []).filter(Boolean)), running = m.status === 'running', fin = turns.at(-1);
@@ -412,7 +444,7 @@ const MessageView = memo(function MessageView({ message: m, last, foldKey, foldC
   const reply = (fin ? fin.reply : text) || '';
   const awaiting = last && finalQuestion;
   const talk = conductorChat || turns.some(t => t.tools.some(tool => tool.name === SAY_TOOL));
-  const items = talk && m.role === 'assistant' && (turns.length > 0 || running) ? talkItems(m, turns, running, awaiting) : null;
+  const items = talk && m.role === 'assistant' && (turns.length > 0 || running) ? talkItems(m, turns, running, fate) : null;
   // In a conductor chat a message sent mid-run shows at once; steering it in is background work.
   if (items && conductorChat && running && last) (queue ?? []).forEach(q => {
     const received = m.notes?.some(note => note.kind === 'steer' && (note.data as { steer_id?: string } | null)?.steer_id === q.id);
