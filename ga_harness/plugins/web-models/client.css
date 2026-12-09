@@ -37,7 +37,7 @@
 .gah-picker-filter{flex:1;padding:5px 8px;font-size:12px}
 .gah-picker-count{flex:none;color:var(--muted);font-size:11px;font-variant-numeric:tabular-nums}
 .gah-picker-search:focus-visible,.gah-picker-filter:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
-.gah-picker-models{flex:1 1 auto;overscroll-behavior:contain;scrollbar-width:thin}
+.gah-picker-models{flex:1 1 auto;min-height:min(132px,30dvh);overscroll-behavior:contain;scrollbar-width:thin}
 /* Compact settings workspace: browse on the left, edit on the right. */
 .gah-model-dialog [hidden]{display:none!important}
 .gah-settings-panel.gah-model-dialog>.dialog-content.model-workspace{display:flex;flex-direction:column;gap:12px;padding:14px 20px 16px;overflow:hidden}

@@ -34,6 +34,22 @@
     announce(sid, binding);
     return binding;
   }
+  const optionRequests = /* @__PURE__ */ new Map();
+  const optionData = /* @__PURE__ */ new Map();
+  function loadOptions(api, agent, refresh = false) {
+    let request = optionRequests.get(agent);
+    if (!request || refresh) {
+      request = api.get(`options?agent=${encodeURIComponent(agent)}${refresh ? "&refresh=1" : ""}`).then((data) => {
+        optionData.set(agent, data);
+        return data;
+      });
+      request.catch(() => {
+        if (optionRequests.get(agent) === request) optionRequests.delete(agent);
+      });
+      optionRequests.set(agent, request);
+    }
+    return request;
+  }
   function OptionSelect({ option, value, label, disabled, onChange }) {
     var _a, _b;
     if (!((_a = option == null ? void 0 : option.options) == null ? void 0 : _a.length)) return null;
@@ -63,7 +79,7 @@
       let current = true;
       setOptions(null);
       setError("");
-      api.get(`options?agent=${encodeURIComponent(binding.agent)}${retry ? "&refresh=1" : ""}`).then((data) => {
+      loadOptions(api, binding.agent, retry > 0).then((data) => {
         if (current) setOptions(data);
       }).catch((err) => {
         if (current) setError(sdk.errorText(err));
@@ -171,30 +187,194 @@
     const { state } = sdk.useHost();
     return state.session_id ? /* @__PURE__ */ jsxRuntime.jsx(BoundPicker, { api, sid: state.session_id, running: !!state.running, children }, state.session_id) : /* @__PURE__ */ jsxRuntime.jsx(jsxRuntime.Fragment, { children });
   }
+  const ICONS = { claude: "C", codex: "X", agy: "A", opencode: "O", gemini: "G", kiro: "K" };
+  function AgentIcon({ agent }) {
+    return /* @__PURE__ */ jsxRuntime.jsx("span", { className: `acp-icon acp-icon-${agent.id}`, "aria-hidden": "true", children: ICONS[agent.id] || agent.name.slice(0, 1).toUpperCase() });
+  }
+  const nameOf = (option, value) => {
+    var _a;
+    return value && ((_a = option == null ? void 0 : option.options.find((o) => o.value === value)) == null ? void 0 : _a.name) || value || "";
+  };
+  const matchText = (q, ...texts) => !q || texts.some((s) => !!s && s.toLowerCase().includes(q));
+  function Channel({ api, agent, open, toggle, bound, locked, q, pick, setEffortNow }) {
+    var _a, _b, _c;
+    const isBound = !!(bound == null ? void 0 : bound.enabled) && bound.agent === agent.id;
+    const [options, setOptions] = react.useState(optionData.get(agent.id) || null);
+    const [error, setError] = react.useState("");
+    const [retry, setRetry] = react.useState(0);
+    const [effort, setEffort] = react.useState(isBound ? (bound == null ? void 0 : bound.effort) || "" : "");
+    react.useEffect(() => {
+      if (!open || !agent.available) return;
+      let current = true;
+      if (retry) setOptions(null);
+      setError("");
+      loadOptions(api, agent.id, retry > 0).then((data) => {
+        if (current) setOptions(data);
+      }).catch((err) => {
+        if (current) setError(sdk.errorText(err));
+      });
+      return () => {
+        current = false;
+      };
+    }, [api, agent.id, agent.available, open, retry]);
+    const loading = open && agent.available && !options && !error;
+    const status = !agent.available ? sdk.T("未安装", "not installed") : isBound ? sdk.T("使用中", "in use") + ((bound == null ? void 0 : bound.model) ? " · " + nameOf(options == null ? void 0 : options.model, bound.model) : "") : "@" + agent.id;
+    const models = ((_a = options == null ? void 0 : options.model) == null ? void 0 : _a.options) || [];
+    const shownModels = matchText(q, agent.id, agent.name) ? models : models.filter((m) => matchText(q, m.value, m.name));
+    const defaultName = nameOf(options == null ? void 0 : options.model, (_b = options == null ? void 0 : options.model) == null ? void 0 : _b.current);
+    const efforts = ((_c = options == null ? void 0 : options.effort) == null ? void 0 : _c.options) || [];
+    const chooseEffort = (value) => {
+      setEffort(value);
+      if (isBound) setEffortNow(value);
+    };
+    const currentModel = isBound ? (bound == null ? void 0 : bound.model) || "" : null;
+    return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: `acp-channel${open ? " open" : ""}${isBound ? " bound" : ""}`, "data-agent-id": agent.id, children: [
+      /* @__PURE__ */ jsxRuntime.jsxs(
+        "button",
+        {
+          type: "button",
+          className: "gah-picker-option acp-channel-row",
+          "aria-expanded": open,
+          disabled: !agent.available,
+          title: agent.available ? (agent.command || "") + sdk.T("\n也可在消息开头写 @", "\nOr start a message with @") + agent.id : sdk.T("未找到命令：", "Command not found: ") + (agent.command || "").split(" ")[0],
+          onClick: toggle,
+          children: [
+            /* @__PURE__ */ jsxRuntime.jsx(AgentIcon, { agent }),
+            /* @__PURE__ */ jsxRuntime.jsx("span", { className: "acp-channel-name", children: agent.name }),
+            /* @__PURE__ */ jsxRuntime.jsx("small", { className: "acp-channel-status", children: status }),
+            agent.available ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "acp-caret", "aria-hidden": "true", children: open ? "▾" : "▸" }) : null
+          ]
+        }
+      ),
+      open ? /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "acp-channel-body", children: [
+        loading ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "acp-channel-note", children: sdk.T("正在读取模型…（首次需要启动该 Agent）", "Loading models… (starts the agent the first time)") }) : null,
+        error ? /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "acp-channel-note acp-error", title: error, children: [
+          sdk.T("读取失败：", "Could not load: "),
+          error,
+          /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "acp-link", onClick: () => setRetry((n) => n + 1), children: sdk.T("重试", "Retry") })
+        ] }) : null,
+        options && efforts.length ? /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "acp-efforts", role: "group", "aria-label": sdk.T("推理强度", "Reasoning effort"), children: [
+          /* @__PURE__ */ jsxRuntime.jsx("span", { className: "acp-efforts-label", children: sdk.T("强度", "Effort") }),
+          [{ value: "", name: sdk.T("默认", "Default") }, ...efforts].map((o) => {
+            var _a2;
+            return /* @__PURE__ */ jsxRuntime.jsx(
+              "button",
+              {
+                type: "button",
+                className: `acp-chip${effort === o.value ? " active" : ""}`,
+                "aria-pressed": effort === o.value,
+                disabled: locked,
+                title: o.value ? o.name : sdk.T("Agent 默认：", "Agent default: ") + (nameOf(options.effort, (_a2 = options.effort) == null ? void 0 : _a2.current) || "—"),
+                onClick: () => chooseEffort(o.value),
+                children: o.name
+              },
+              o.value || "_"
+            );
+          })
+        ] }) : null,
+        options ? /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "acp-models", role: "listbox", "aria-label": agent.name + sdk.T(" 模型", " models"), children: [
+          matchText(q, agent.id, agent.name) ? /* @__PURE__ */ jsxRuntime.jsxs(
+            "button",
+            {
+              type: "button",
+              role: "option",
+              "aria-selected": currentModel === "",
+              className: `gah-picker-option acp-model${currentModel === "" ? " active" : ""}`,
+              disabled: locked,
+              onClick: () => pick(agent.id, "", effort),
+              children: [
+                /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("默认模型", "Default model") }),
+                defaultName ? /* @__PURE__ */ jsxRuntime.jsx("small", { children: defaultName }) : null
+              ]
+            }
+          ) : null,
+          shownModels.map((m) => /* @__PURE__ */ jsxRuntime.jsxs(
+            "button",
+            {
+              type: "button",
+              role: "option",
+              "aria-selected": currentModel === m.value,
+              className: `gah-picker-option acp-model${currentModel === m.value ? " active" : ""}`,
+              disabled: locked,
+              title: m.value,
+              onClick: () => pick(agent.id, m.value, effort),
+              children: [
+                /* @__PURE__ */ jsxRuntime.jsx("span", { children: m.name }),
+                m.name !== m.value ? /* @__PURE__ */ jsxRuntime.jsx("small", { children: m.value }) : null
+              ]
+            },
+            m.value
+          )),
+          !models.length ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "acp-channel-note", children: sdk.T("该 Agent 未提供模型列表，将使用它的默认模型。", "This agent lists no models; its default is used.") }) : null,
+          /* @__PURE__ */ jsxRuntime.jsxs(
+            "button",
+            {
+              type: "button",
+              className: "acp-link acp-channel-refresh",
+              disabled: loading,
+              onClick: () => setRetry((n) => n + 1),
+              children: [
+                "↻ ",
+                sdk.T("刷新模型列表", "Refresh models")
+              ]
+            }
+          )
+        ] }) : null
+      ] }) : null
+    ] });
+  }
   function AgentMenu({ api, close, query }) {
     const { state } = sdk.useHost();
     const [retry, setRetry] = react.useState(0);
     const [busy, setBusy] = react.useState(false);
+    const [bound, setBound] = react.useState(null);
+    const [openId, setOpenId] = react.useState(null);
     const agents = useAgents(api, retry);
     const sid = state.session_id;
+    react.useEffect(() => {
+      if (!sid) return;
+      let current = true;
+      api.get(`direct?session_id=${encodeURIComponent(sid)}`).then((data) => {
+        if (!current) return;
+        const b = data;
+        setBound(b);
+        if (b.enabled && b.agent) setOpenId((id) => id ?? b.agent);
+      }).catch(() => {
+        if (current) setBound(null);
+      });
+      const listen = (event) => {
+        const { sid: changed, binding } = event.detail;
+        if (changed === sid) setBound(binding);
+      };
+      bindings.addEventListener("change", listen);
+      return () => {
+        current = false;
+        bindings.removeEventListener("change", listen);
+      };
+    }, [api, sid]);
     const q = typeof query === "string" ? query.trim().toLowerCase() : "";
-    const shown = agents.filter((a) => !q || a.id.includes(q) || a.name.toLowerCase().includes(q));
+    const shown = agents.filter((a) => {
+      var _a, _b;
+      return matchText(q, a.id, a.name) || (((_b = (_a = optionData.get(a.id)) == null ? void 0 : _a.model) == null ? void 0 : _b.options) || []).some((m) => matchText(q, m.value, m.name));
+    });
     if (!sid || !shown.length && q) return null;
-    async function pick(agent) {
-      if (!sid || busy || state.running || !agent.available) return;
+    const locked = busy || !!state.running;
+    async function save(changes, done) {
+      if (!sid || locked) return;
       setBusy(true);
       try {
-        await bind(api, sid, { agent: agent.id });
-        close == null ? void 0 : close();
+        await bind(api, sid, changes);
+        if (done) close == null ? void 0 : close();
       } catch (err) {
         api.notice(sdk.errorText(err));
       } finally {
         setBusy(false);
       }
     }
+    const autoOpen = q && shown.length === 1 ? shown[0].id : null;
     return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "acp-menu", children: [
       /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "acp-menu-title", children: [
-        /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("ACP Agent", "ACP agents") }),
+        /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("ACP 渠道", "ACP channels") }),
         /* @__PURE__ */ jsxRuntime.jsx(
           "button",
           {
@@ -206,19 +386,18 @@
           }
         )
       ] }),
-      shown.map((a) => /* @__PURE__ */ jsxRuntime.jsxs(
-        "button",
+      shown.map((a) => /* @__PURE__ */ jsxRuntime.jsx(
+        Channel,
         {
-          type: "button",
-          className: "gah-picker-option acp-menu-item",
-          "data-agent-id": a.id,
-          disabled: busy || !!state.running || !a.available,
-          title: a.available ? (a.command || "") + sdk.T("\n也可在消息开头写 @", "\nOr start a message with @") + a.id : sdk.T("未找到命令：", "Command not found: ") + (a.command || "").split(" ")[0],
-          onClick: () => pick(a),
-          children: [
-            /* @__PURE__ */ jsxRuntime.jsx("span", { children: a.name }),
-            /* @__PURE__ */ jsxRuntime.jsx("small", { children: a.available ? "@" + a.id : sdk.T("未安装", "not installed") })
-          ]
+          api,
+          agent: a,
+          q,
+          bound,
+          locked,
+          open: (openId ?? autoOpen) === a.id,
+          toggle: () => setOpenId((id) => (id ?? autoOpen) === a.id ? "" : a.id),
+          pick: (agent, model, effort) => save({ agent, model, effort }, true),
+          setEffortNow: (effort) => save({ effort })
         },
         a.id
       ))

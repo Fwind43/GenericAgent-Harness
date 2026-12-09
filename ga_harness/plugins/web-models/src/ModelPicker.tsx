@@ -51,7 +51,10 @@ function NativeModelPicker({ api }: { api: PluginAPI }) {
       list.scrollTop = Math.max(0, offset - (list.clientHeight - chosen.offsetHeight) / 2);
     }
     window.addEventListener('resize', position);
-    return () => { window.removeEventListener('resize', position); if (node.matches(':popover-open')) node.hidePopover(); };
+    // Slotted sections (e.g. an expanding ACP channel) change the height after opening;
+    // re-anchor so the popover keeps ending above the trigger instead of covering it.
+    const resize = new ResizeObserver(position); resize.observe(node);
+    return () => { resize.disconnect(); window.removeEventListener('resize', position); if (node.matches(':popover-open')) node.hidePopover(); };
   }, [open]);
   const select = (path: string, body: unknown, choice: { model?: string; effort?: string }) => {
     close(true); setPending(choice);

@@ -53,7 +53,10 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
         list.scrollTop = Math.max(0, offset - (list.clientHeight - chosen.offsetHeight) / 2);
       }
       window.addEventListener("resize", position);
+      const resize = new ResizeObserver(position);
+      resize.observe(node);
       return () => {
+        resize.disconnect();
         window.removeEventListener("resize", position);
         if (node.matches(":popover-open")) node.hidePopover();
       };
