@@ -31,7 +31,9 @@ export function Credentials({ base, secret, hasKey, hiddenURL, disabled, onBase,
       try { setStored(await reveal()); } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
     }
   };
-  const value = secret || (show && stored !== null ? stored : '');
+  // Once edited, the draft wins even when empty; otherwise clearing a revealed key would snap back to it.
+  const [edited, setEdited] = useState(false);
+  const value = edited || secret ? secret : show && stored !== null ? stored : '';
   return <>
     <Field label="API Base URL" wide>
       <input required disabled={disabled} value={base} autoComplete="off" spellCheck={false} placeholder="https://api.example.com/v1" onChange={event => onBase(event.target.value)} />
@@ -42,7 +44,7 @@ export function Credentials({ base, secret, hasKey, hiddenURL, disabled, onBase,
       <div className="model-secret-input">
         <input id="model-api-key" type={show ? 'text' : 'password'} autoComplete="new-password" spellCheck={false} required={!hasKey} disabled={disabled} value={value}
           placeholder={hasKey ? T('\u5df2\u914d\u7f6e\uff0c\u7559\u7a7a\u4e0d\u4fee\u6539', 'Configured; leave empty to keep') : T('\u5bc6\u94a5\u6216 ${ENV_NAME}', 'API key or ${ENV_NAME}')}
-          onChange={event => onSecret(event.target.value)} />
+          onChange={event => { setEdited(true); onSecret(event.target.value); }} />
         <button type="button" className="secondary" disabled={disabled} aria-pressed={show} onClick={() => { void toggle(); }}>{show ? T('\u9690\u85cf', 'Hide') : T('\u663e\u793a', 'Show')}</button>
       </div>
       <small>{error || T('\u652f\u6301 ${ENV_NAME}\uff1b\u70b9\u51fb\u663e\u793a\u53ef\u67e5\u770b\u5df2\u4fdd\u5b58\u7684\u5bc6\u94a5\u3002', 'Supports ${ENV_NAME}; press Show to view the stored key.')}</small>

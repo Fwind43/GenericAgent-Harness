@@ -395,7 +395,8 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
         }
       }
     };
-    const value = secret || (show && stored !== null ? stored : "");
+    const [edited, setEdited] = react.useState(false);
+    const value = edited || secret ? secret : show && stored !== null ? stored : "";
     return /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
       /* @__PURE__ */ jsxRuntime.jsxs(Field, { label: "API Base URL", wide: true, children: [
         /* @__PURE__ */ jsxRuntime.jsx("input", { required: true, disabled, value: base, autoComplete: "off", spellCheck: false, placeholder: "https://api.example.com/v1", onChange: (event) => onBase(event.target.value) }),
@@ -415,7 +416,10 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
               disabled,
               value,
               placeholder: hasKey ? sdk.T("已配置，留空不修改", "Configured; leave empty to keep") : sdk.T("密钥或 ${ENV_NAME}", "API key or ${ENV_NAME}"),
-              onChange: (event) => onSecret(event.target.value)
+              onChange: (event) => {
+                setEdited(true);
+                onSecret(event.target.value);
+              }
             }
           ),
           /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "secondary", disabled, "aria-pressed": show, onClick: () => {

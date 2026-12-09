@@ -333,6 +333,74 @@ def test_search_and_provider_filter_crud(browser, models_app):
         page.close()
 
 
+def test_revealed_api_key_can_be_cleared_and_replaced(browser, models_app):
+    # Issue #17: after Show, deleting the revealed key must not snap back to the stored one.
+    store, base = models_app
+    page = browser.new_page(locale="zh-CN", viewport={"width": 1280, "height": 1000})
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    stored = lambda pid: store.secret({"provider": pid})["apikey"]
+    try:
+        dialog = open_models(page, base)
+        show_providers(dialog)
+        items = dialog.locator(".model-list-item")
+        items.filter(has_text="Acme").first.click()
+        form = model_form(dialog)
+        pw.expect(form.get_by_label("\u670d\u52a1\u5546\u6807\u8bc6")).to_have_value("acme")
+        key = form.get_by_label("API Key", exact=True)
+        name = form.get_by_label("\u663e\u793a\u540d\u79f0", exact=True)
+        save = button(form, "\u4fdd\u5b58\u5e76\u751f\u6548")
+        pw.expect(key).to_have_value("")
+        button(form, "\u663e\u793a").click()
+        pw.expect(key).to_have_value("synthetic-acme")
+        pw.expect(key).to_have_attribute("type", "text")
+        # Delete it the way a user does: select all, then Backspace.
+        key.click()
+        key.press("Control+a")
+        key.press("Backspace")
+        pw.expect(key).to_have_value("")
+        page.wait_for_timeout(200)
+        pw.expect(key).to_have_value("")
+        # Hiding and showing again keeps the cleared draft rather than restoring the stored key.
+        button(form, "\u9690\u85cf").click()
+        pw.expect(key).to_have_value("")
+        button(form, "\u663e\u793a").click()
+        pw.expect(key).to_have_value("")
+        # Cleared but not replaced => saving keeps the stored key.
+        name.fill("Acme cleared")
+        save.click()
+        pw.expect(items.filter(has_text="Acme cleared")).to_have_count(1)
+        assert stored("acme") == "synthetic-acme"
+        # A new value typed after clearing is what gets saved.
+        items.filter(has_text="Acme cleared").first.click()
+        button(form, "\u663e\u793a").click()
+        pw.expect(key).to_have_value("synthetic-acme")
+        key.click()
+        key.press("Control+a")
+        key.press("Backspace")
+        pw.expect(key).to_have_value("")
+        key.type("synthetic-replaced")
+        pw.expect(key).to_have_value("synthetic-replaced")
+        save.click()
+        pw.expect(save).to_be_disabled()
+        assert stored("acme") == "synthetic-replaced"
+        # Hidden state is unchanged: empty, password, and an untouched save keeps the key.
+        items.filter(has_text="Beta").first.click()
+        pw.expect(form.get_by_label("\u670d\u52a1\u5546\u6807\u8bc6")).to_have_value("beta")
+        pw.expect(key).to_have_value("")
+        pw.expect(key).to_have_attribute("type", "password")
+        key.fill("typed-then-erased")
+        key.fill("")
+        pw.expect(key).to_have_value("")
+        name.fill("Beta renamed")
+        save.click()
+        pw.expect(items.filter(has_text="Beta renamed")).to_have_count(1)
+        assert stored("beta") == "synthetic-beta"
+        assert not errors
+    finally:
+        page.close()
+
+
 @pytest.mark.parametrize("width", [1280, 390])
 def test_reopened_settings_ignores_queued_close(browser, models_app, width):
     _, base = models_app
