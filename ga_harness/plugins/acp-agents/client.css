@@ -10,3 +10,12 @@
 .acp-controls .acp-agent.active { border-color: var(--accent, #2f81f7); color: var(--accent, #2f81f7); }
 .acp-controls .acp-refresh { min-width: 26px; padding: 0 4px; }
 .acp-controls .acp-error { color: var(--danger, #cf222e); font-size: 12px; white-space: nowrap; }
+.acp-menu { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--border); }
+.acp-menu-title { display: flex; align-items: center; justify-content: space-between; padding: 2px 8px; font-size: 12px; opacity: .7; }
+.acp-menu-title .acp-refresh { border: 0; background: none; color: inherit; cursor: pointer; }
+.acp-menu-item small { margin-left: auto; opacity: .6; }
+.acp-mention-anchor { position: relative; }
+.acp-mention { position: absolute; left: -6px; right: -6px; bottom: calc(100% + 16px); z-index: 20; max-height: 260px; overflow-y: auto; padding: 4px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); box-shadow: 0 8px 30px #0002; }
+.acp-mention-item { display: flex; gap: 10px; align-items: baseline; padding: 7px 10px; border-radius: 8px; cursor: pointer; font-size: 13px; min-width: 0; }
+.acp-mention-item.active { background: var(--bg); }
+.acp-mention-item small { opacity: .65; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -111,6 +111,7 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
           ] }, item.id)),
           !items.length && /* @__PURE__ */ jsxRuntime.jsx("p", { className: "gah-picker-empty", children: sdk.T("没有匹配的模型", "No matching models") })
         ] }),
+        /* @__PURE__ */ jsxRuntime.jsx(api.slots.Slot, { name: "web-models/picker-menu", props: { close: () => close(true), query } }),
         effort && /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-picker-effort", children: [
           /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-picker-label", children: [
             sdk.T("推理强度", "Reasoning effort"),
@@ -1450,6 +1451,7 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
   }
   Models.setup = (api) => {
     api.slots.define("web-models/picker", "hoc");
+    api.slots.define("web-models/picker-menu", "list");
   };
   sdk.defineReact("web-models", Models);
   exports.Models = Models;

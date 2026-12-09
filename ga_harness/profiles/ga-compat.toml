@@ -153,7 +153,7 @@ name = "swarm"
 [[plugins]]
 name = "vlm-tool"
 
-# ACP direct chat: bind a session to an Agent Client Protocol agent (Claude Code, Codex,
-# Antigravity, OpenCode, ...) from the model picker; Conductor can dispatch [acp:<agent>] children
+# ACP agents: pick an Agent Client Protocol agent (Claude Code, Codex, Antigravity, OpenCode, ...)
+# in the model menu or start a message with @agent; Conductor dispatches with model acp:<agent>
 [[plugins]]
 name = "acp-agents"

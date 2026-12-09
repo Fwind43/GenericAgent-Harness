@@ -520,13 +520,43 @@ def apply(ctx, config):
             log.warning("conductor: model catalog unavailable: %s", error)
             return None
 
+    def _acp():
+        """The ACP agents service ({list, bind, binding}) when that plugin runs, else None."""
+        try:
+            return ctx.get("acp.agents")
+        except Exception:
+            return None
+
+    def _acp_split(name):
+        """"acp:<agent>[:<agent model>]" -> (agent, model) or None for ordinary models."""
+        if not isinstance(name, str) or not name.lower().startswith("acp:"):
+            return None
+        agent, _, model = name[4:].partition(":")
+        return agent.strip().lower(), model.strip()
+
+    def _acp_name(value):
+        agent, model = _acp_split(value)
+        service = _acp()
+        if service is None:
+            raise ValueError("ACP agents are unavailable: enable the acp-agents plugin")
+        known = {row["id"]: row for row in service["list"]()}
+        if agent not in known:
+            raise ValueError(f"unknown ACP agent {agent!r}; agents: {', '.join(known) or 'none'}")
+        if not known[agent].get("available"):
+            raise ValueError(f"ACP agent {agent!r} is not installed on this machine "
+                             f"({known[agent].get('command')})")
+        return {"model": f"acp:{agent}" + (f":{model}" if model else ""), "model_key": None}
+
     def _model_name(value):
         """Resolve a requested model to {"model": name, "model_key": key}: its unique
         configuration key first, then an unambiguous exact name, case-insensitive
-        name or model id. A name shared by several models must be given by key."""
+        name or model id. A name shared by several models must be given by key.
+        "acp:<agent>[:<model>]" names an external ACP coding agent instead."""
         if not isinstance(value, str) or not value.strip():
             raise ValueError("model must be a configured model key or name")
         value = value.strip()
+        if _acp_split(value):
+            return _acp_name(value)
         rows = _catalog()
         if rows is None:
             raise RuntimeError("model selection is unavailable (no model catalog)")
@@ -594,6 +624,17 @@ def apply(ctx, config):
 
     def _apply_selection(task, model, effort):
         values = {}
+        acp = _acp_split((model or {}).get("model"))
+        service = _acp() if model else None
+        if acp:
+            if service is None:
+                raise RuntimeError("ACP agents are unavailable: enable the acp-agents plugin")
+            # The child runs as the agent: bind it and leave its GAH model untouched.
+            service["bind"](task["child"], agent=acp[0], model=acp[1])
+            task.update(model=model["model"], model_key=None)
+            model = None
+        elif model and service is not None and service["binding"](task["child"]).get("enabled"):
+            service["bind"](task["child"], agent="")  # back to a GAH model
         if model:
             values.update(model)  # name + key (None clears a stale key)
         if effort:
@@ -1129,6 +1170,8 @@ def apply(ctx, config):
         return {"models": [{"key": r.get("key"), "name": r["name"], "model": r.get("model"),
                             "provider": r.get("provider")} for r in rows] if rows is not None else None,
                 "efforts": list(EFFORTS),
+                "acp_agents": [{"model": "acp:" + a["id"], "name": a["name"], "available": a.get("available")}
+                               for a in (_acp() or {"list": list})["list"]()],
                 "conductor": view(own_model, own_effort),
                 "default": view(_stored(default), default.get("effort")),
                 "effective_default": view(model, effort),

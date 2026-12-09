@@ -260,6 +260,7 @@ export function Models({ api }: { api: PluginAPI }) {
 
 Models.setup = (api: PluginAPI) => {
   api.slots.define('web-models/picker', 'hoc');
+  api.slots.define('web-models/picker-menu', 'list');
 };
 
 defineReact('web-models', Models);

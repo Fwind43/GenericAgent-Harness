@@ -17,6 +17,8 @@ import time
 
 DIRECT_RPC = 'acp-agents.direct'
 SLUG = r'[A-Za-z0-9][A-Za-z0-9._:/\[\]@+-]{0,255}'
+# "@claude fix the tests" / "@codex:gpt-5.5 review this" at the start of a user message.
+MENTION = re.compile(r'\s*@([a-z0-9][a-z0-9_-]{0,31})(?::(\S+))?(?:\s+|$)', re.I)
 AGENTS = {
     'claude': {'name': 'Claude Code', 'command': ['npx', '-y', '@agentclientprotocol/claude-agent-acp']},
     'codex': {'name': 'Codex', 'command': ['npx', '-y', '@agentclientprotocol/codex-acp']},
@@ -372,6 +374,9 @@ def direct_store(runs, sessions, config):
     with runs.lock, closing(connect()) as db, db:
         db.execute('CREATE TABLE IF NOT EXISTS direct (sid TEXT PRIMARY KEY, agent TEXT, '
                    'acp_agent TEXT, acp_session TEXT, model TEXT, effort TEXT)')
+        # One-off "@agent" messages keep their own agent conversation per (session, agent).
+        db.execute('CREATE TABLE IF NOT EXISTS mention (sid TEXT, agent TEXT, acp_session TEXT, '
+                   'PRIMARY KEY (sid, agent))')
 
     def read(sid):
         with closing(connect()) as db:
@@ -384,25 +389,32 @@ def direct_store(runs, sessions, config):
                 'default_agent': config.get('default_agent') or 'claude'}
 
     def rpc(body, call):
-        if body.get('auto'):
-            # Conductor children opt in by title: "[acp:claude] ..." or "[acp:codex:gpt-5.5] ...".
-            try:
-                title = (sessions.get(call.session_id, light=True) or {}).get('title') or ''
-            except ValueError:
-                title = ''
-            tag = re.match(r'\s*\[acp:([a-z0-9][a-z0-9_-]{0,31})(?::(' + SLUG + r'))?\]', title, re.I)
-            if tag and tag.group(1).lower() in agents(config):
-                with closing(connect()) as db, db:
-                    db.execute('INSERT OR IGNORE INTO direct(sid,agent,model) VALUES(?,?,?)',
-                               (call.session_id, tag.group(1).lower(), tag.group(2)))
+        sid = call.session_id
+        mention = body.get('mention')
+        bound = read(sid)
+        if mention and mention != bound['agent']:
+            if mention not in agents(config):
+                raise ValueError('Unknown agent ' + str(mention))
+            with closing(connect()) as db, db:
+                if 'acp_session' in body:
+                    value = body['acp_session']
+                    if not isinstance(value, str) or not value or len(value) > 512:
+                        raise ValueError('Invalid ACP session ID')
+                    db.execute('INSERT OR REPLACE INTO mention(sid,agent,acp_session) VALUES(?,?,?)',
+                               (sid, mention, value))
+                row = db.execute('SELECT acp_session FROM mention WHERE sid=? AND agent=?',
+                                 (sid, mention)).fetchone()
+            return {'agent': mention, 'enabled': True, 'mention': True,
+                    'acp_session': row[0] if row else None, 'model': '', 'effort': ''}
         if 'acp_session' in body:
             value = body['acp_session']
             if not isinstance(value, str) or not value or len(value) > 512:
                 raise ValueError('Invalid ACP session ID')
             with closing(connect()) as db, db:
                 db.execute('UPDATE direct SET acp_session=?, acp_agent=agent WHERE sid=? AND agent IS NOT NULL',
-                           (value, call.session_id))
-        return read(call.session_id)
+                           (value, sid))
+            bound = read(sid)
+        return bound
 
     def route(request):
         body = request['body'] if request['method'] == 'POST' else request['query']
@@ -417,39 +429,53 @@ def direct_store(runs, sessions, config):
             changes = {k: body[k] for k in ('agent', 'model', 'effort') if k in body}
             if not changes:
                 return 400, {'error': 'agent, model or effort required'}
-            for key, value in changes.items():
-                if not isinstance(value, str) or (value and not re.fullmatch(SLUG, value)):
-                    return 400, {'error': f'{key} must be an identifier, or empty'}
             try:
-                known = agents(config)
+                return bind(sid, **changes)
+            except LookupError as exc:
+                return 409, {'error': str(exc)}
             except ValueError as exc:
                 return 400, {'error': str(exc)}
-            if changes.get('agent') and changes['agent'] not in known:
-                return 400, {'error': 'Unknown agent ' + changes['agent']}
-            with runs.lock:
-                if runs.active_for(sid):
-                    return 409, {'error': 'Wait for the current run to finish.'}
-                with closing(connect()) as db, db:
-                    db.execute('INSERT OR IGNORE INTO direct(sid) VALUES(?)', (sid,))
-                    if 'agent' in changes:
-                        old = db.execute('SELECT agent FROM direct WHERE sid=?', (sid,)).fetchone()[0]
-                        if changes['agent'] and old != changes['agent']:
-                            # Model/effort values are agent-specific. The ACP session is keyed to
-                            # acp_agent, so switching agents starts a fresh agent session.
-                            db.execute('UPDATE direct SET model=NULL, effort=NULL WHERE sid=?', (sid,))
-                        db.execute('UPDATE direct SET agent=? WHERE sid=?', (changes['agent'] or None, sid))
-                    for key in ('model', 'effort'):
-                        if key in changes:
-                            db.execute(f'UPDATE direct SET {key}=? WHERE sid=?', (changes[key] or None, sid))
         return read(sid)
 
-    return rpc, route
+    def bind(sid, **changes):
+        """Bind/unbind a GAH session to an agent (agent='' unbinds) and set its model/effort.
+        Shared by the picker route and the 'acp.agents' service used by the conductor."""
+        for key, value in changes.items():
+            if key not in ('agent', 'model', 'effort'):
+                raise ValueError('unknown field ' + key)
+            if value is None:
+                changes[key] = value = ''
+            if not isinstance(value, str) or (value and not re.fullmatch(SLUG, value)):
+                raise ValueError(f'{key} must be an identifier, or empty')
+        if changes.get('agent') and changes['agent'] not in agents(config):
+            raise ValueError('Unknown agent ' + changes['agent'])
+        with runs.lock:
+            if runs.active_for(sid):
+                raise LookupError('Wait for the current run to finish.')
+            with closing(connect()) as db, db:
+                db.execute('INSERT OR IGNORE INTO direct(sid) VALUES(?)', (sid,))
+                if 'agent' in changes:
+                    old = db.execute('SELECT agent FROM direct WHERE sid=?', (sid,)).fetchone()[0]
+                    if changes['agent'] and old != changes['agent']:
+                        # Model/effort values are agent-specific. The ACP session is keyed to
+                        # acp_agent, so switching agents starts a fresh agent session.
+                        db.execute('UPDATE direct SET model=NULL, effort=NULL WHERE sid=?', (sid,))
+                    db.execute('UPDATE direct SET agent=? WHERE sid=?', (changes['agent'] or None, sid))
+                for key in ('model', 'effort'):
+                    if key in changes:
+                        db.execute(f'UPDATE direct SET {key}=? WHERE sid=?', (changes[key] or None, sid))
+        return read(sid)
+
+    return rpc, route, bind, read
 
 
 def mount_web(ctx, config):
     runs, sessions = ctx.get('runs'), ctx.get('sessions')
-    direct_rpc, route = direct_store(runs, sessions, config)
+    direct_rpc, route, bind, read = direct_store(runs, sessions, config)
     ctx.scope.add(runs.register_rpc(DIRECT_RPC, direct_rpc))
+    # Other plugins (the conductor) bind sessions to agents through this service:
+    # list() -> [{key, name, ...}], bind(sid, agent=, model=, effort=), binding(sid).
+    ctx.provide('acp.agents', {'list': lambda: agent_list(config), 'bind': bind, 'binding': read})
     here = Path(__file__).resolve().parent
 
     def listing(request):
@@ -623,7 +649,17 @@ def direct_request(ctx, config, request, nxt):
     if request.get('source', 'user') not in ('user', 'conductor'):
         return nxt(request)
     bridge = ctx.get('run.host')
-    binding = bridge.call(DIRECT_RPC, {'auto': True} if request.get('source') == 'conductor' else {}, timeout=10)
+    query = request.get('query') if isinstance(request.get('query'), str) else ''
+    mention = MENTION.match(query) if request.get('source', 'user') == 'user' else None
+    if mention:
+        try:
+            known = agents(config)
+        except ValueError:
+            known = {}
+        if mention.group(1).lower() not in known or (mention.group(2) and not re.fullmatch(SLUG, mention.group(2))):
+            mention = None  # "@someone" that is not an agent stays ordinary text
+    ask = {'mention': mention.group(1).lower()} if mention else {}
+    binding = bridge.call(DIRECT_RPC, ask, timeout=10)
     if not binding.get('enabled'):
         return nxt(request)
     key = binding['agent']
@@ -632,6 +668,10 @@ def direct_request(ctx, config, request, nxt):
         raise RuntimeError(f'ACP agent {key!r} is not configured')
     cwd = ctx.get('run.context').get('workspace') or os.getcwd()
     model, effort = binding.get('model') or '', binding.get('effort') or ''
+    if mention:
+        query = query[mention.end():].strip() or query.strip()
+        if mention.group(2):
+            model = mention.group(2)
     label = spec['name'] + (' · ' + model if model else '')
     turn = Turn(ctx, label)
     ctx.emit('assistant.metadata', {'model': f'acp:{key}' + (f':{model}' if model else '')})
@@ -645,11 +685,11 @@ def direct_request(ctx, config, request, nxt):
         client.initialize()
         result, resumed = client.open(cwd, binding.get('acp_session'))
         if client.session != binding.get('acp_session'):
-            bridge.call(DIRECT_RPC, {'acp_session': client.session}, timeout=10)
+            bridge.call(DIRECT_RPC, {**ask, 'acp_session': client.session}, timeout=10)
         found = options_of(result)
         apply_choice(client, found, 'model', model)
         apply_choice(client, found, 'effort', effort)
-        text = request['query']
+        text = query
         if binding.get('acp_session') and not resumed:
             text = ('[Note: the previous agent session could not be resumed; this is a fresh session '
                     'without earlier context.]\n\n' + text)
@@ -685,13 +725,12 @@ def apply(ctx, config):
                 names = ', '.join(f'{k} ({v["name"]})' for k, v in agents(config).items())
             except ValueError:
                 names = ', '.join(AGENTS)
-            text += ('\nACP agent children: when the user asks for an external coding agent (Claude Code, Codex, '
-                     'Antigravity, OpenCode, ...), dispatch with conductor_dispatch and start the child title with '
-                     '[acp:<agent>] (or [acp:<agent>:<model>] to pick its model). That child session talks to the '
-                     'agent over ACP: its objective goes verbatim to the agent in the child workspace and the '
-                     'agent\'s reply becomes the child result. Leave the dispatch model unset. Write each objective '
-                     'self-contained; use conductor_send to continue the same agent conversation. '
-                     'Agents: ' + names + '.\n')
+            text += ('\nExternal coding agents (ACP): to hand a task to Claude Code, Codex, Antigravity, OpenCode '
+                     '... call conductor_dispatch with model "acp:<agent>" (or "acp:<agent>:<agent model>"); '
+                     'conductor_models lists them under acp_agents. That child talks to the agent: its objective '
+                     'goes verbatim to the agent in the child workspace and the agent\'s reply becomes the child '
+                     'result, so write each objective self-contained; conductor_send continues the same agent '
+                     'conversation. Agents: ' + names + '.\n')
         return text
 
     ctx.on('ga.system_prompt', prompt)

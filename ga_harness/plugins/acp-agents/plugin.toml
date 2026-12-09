@@ -1,10 +1,11 @@
 name = "acp-agents"
-version = "0.1.0"
+version = "0.2.0"
 category = "extension"
 entry = "main:apply"
 inject = ["ga.tools?", "run.context?", "run.host?"]
-description = "Chat with ACP coding agents (Claude Code, Codex, Antigravity, OpenCode, Gemini CLI, Kiro, custom) inside GAH sessions; Conductor can dispatch [acp:<agent>] child sessions."
-description_zh = "在 GAH 会话中通过 ACP 直接与外部编码 Agent（Claude Code、Codex、Antigravity、OpenCode、Gemini CLI、Kiro 或自定义）对话；指挥家可派发 [acp:<agent>] 子会话。"
+provides = ["acp.agents"]
+description = "Chat with ACP coding agents (Claude Code, Codex, Antigravity, OpenCode, Gemini CLI, Kiro, custom) inside GAH sessions: pick one in the model menu or start a message with @agent; Conductor dispatches with model acp:<agent>."
+description_zh = "在 GAH 会话中通过 ACP 与外部编码 Agent（Claude Code、Codex、Antigravity、OpenCode、Gemini CLI、Kiro 或自定义）对话：在模型菜单中选择，或在消息开头写 @agent；指挥家以模型 acp:<agent> 派工。"
 
 [settings.default_agent]
 type = "string"

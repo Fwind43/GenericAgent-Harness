@@ -1,5 +1,39 @@
 (function(jsxRuntime, react, sdk) {
   "use strict";
+  let agentList = null;
+  function loadAgents(api, refresh = false) {
+    if (!agentList || refresh) {
+      agentList = api.get("agents").then((data) => data.items || []);
+      agentList.catch(() => {
+        agentList = null;
+      });
+    }
+    return agentList;
+  }
+  function useAgents(api, retry = 0) {
+    const [agents, setAgents] = react.useState([]);
+    react.useEffect(() => {
+      let current = true;
+      loadAgents(api, retry > 0).then((items) => {
+        if (current) setAgents(items);
+      }).catch((err) => {
+        if (current) api.notice(sdk.errorText(err));
+      });
+      return () => {
+        current = false;
+      };
+    }, [api, retry]);
+    return agents;
+  }
+  const bindings = new EventTarget();
+  function announce(sid, binding) {
+    bindings.dispatchEvent(new CustomEvent("change", { detail: { sid, binding } }));
+  }
+  async function bind(api, sid, changes) {
+    const binding = await api.post("direct", { session_id: sid, ...changes });
+    announce(sid, binding);
+    return binding;
+  }
   function OptionSelect({ option, value, label, disabled, onChange }) {
     var _a, _b;
     if (!((_a = option == null ? void 0 : option.options) == null ? void 0 : _a.length)) return null;
@@ -76,103 +110,184 @@
       error ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "acp-error", role: "status", title: error, children: sdk.T("选项读取失败", "Could not load options") }) : null
     ] });
   }
-  function DirectSwitch({ api, sid, running, children }) {
+  function BoundPicker({ api, sid, running, children }) {
     const [binding, setBinding] = react.useState(null);
-    const [agents, setAgents] = react.useState([]);
     const [busy, setBusy] = react.useState(false);
-    const [failed, setFailed] = react.useState(false);
-    const [retry, setRetry] = react.useState(0);
+    const agents = useAgents(api);
     react.useEffect(() => {
       let current = true;
       api.get(`direct?session_id=${encodeURIComponent(sid)}`).then((data) => {
-        if (current) {
-          setBinding(data);
-          setFailed(false);
-        }
+        if (current) setBinding(data);
       }).catch(() => {
-        if (current) setFailed(true);
+        if (current) setBinding(null);
       });
       return () => {
         current = false;
       };
-    }, [api, sid, running, retry]);
+    }, [api, sid, running]);
     react.useEffect(() => {
-      let current = true;
-      api.get("agents").then((data) => {
-        if (current) setAgents(data.items || []);
-      }).catch((err) => {
-        if (current) api.notice(sdk.errorText(err));
-      });
-      return () => {
-        current = false;
+      const listen = (event) => {
+        const { sid: changed, binding: next } = event.detail;
+        if (changed === sid) setBinding(next);
       };
-    }, [api, retry]);
+      bindings.addEventListener("change", listen);
+      return () => bindings.removeEventListener("change", listen);
+    }, [sid]);
+    if (!(binding == null ? void 0 : binding.enabled) || !binding.agent) return /* @__PURE__ */ jsxRuntime.jsx(jsxRuntime.Fragment, { children });
     async function save(changes) {
-      if (!binding || failed || busy || running) return;
+      if (busy || running) return;
       setBusy(true);
       try {
-        setBinding(await api.post("direct", { session_id: sid, ...changes }));
+        await bind(api, sid, changes);
       } catch (err) {
         api.notice(sdk.errorText(err));
       } finally {
         setBusy(false);
       }
     }
-    if (failed || !binding) {
-      return /* @__PURE__ */ jsxRuntime.jsxs("span", { className: "acp-controls", children: [
-        /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "acp-agent", disabled: !failed, onClick: () => setRetry((n) => n + 1), children: failed ? sdk.T("重读 ACP 状态", "Reload ACP state") : sdk.T("读取中…", "Loading…") }),
-        children
-      ] });
-    }
-    const enabled = binding.enabled && !!binding.agent;
     const disabled = busy || running;
     const known = agents.some((a) => a.id === binding.agent);
     return /* @__PURE__ */ jsxRuntime.jsxs("span", { className: "acp-controls", children: [
       /* @__PURE__ */ jsxRuntime.jsxs(
         "select",
         {
-          className: "acp-agent" + (enabled ? " active" : ""),
-          value: enabled ? binding.agent : "",
+          className: "acp-agent active",
+          value: binding.agent,
           disabled,
           "aria-label": sdk.T("回复者", "Replies with"),
-          title: enabled ? sdk.T("由该 ACP Agent 回复；切回 GAH 保留其对话", "This ACP agent replies; switching to GAH keeps its conversation") : sdk.T("选择一个 ACP Agent 直接回复", "Pick an ACP agent to reply directly"),
+          title: sdk.T("由该 ACP Agent 回复；选 GAH 切回模型，Agent 对话会保留", "This ACP agent replies; pick GAH to switch back — its conversation is kept"),
           onChange: (event) => save({ agent: event.target.value }),
           children: [
             /* @__PURE__ */ jsxRuntime.jsx("option", { value: "", children: "GAH" }),
-            enabled && !known ? /* @__PURE__ */ jsxRuntime.jsx("option", { value: binding.agent, children: binding.agent }) : null,
-            agents.map((a) => /* @__PURE__ */ jsxRuntime.jsxs(
-              "option",
-              {
-                value: a.id,
-                disabled: !a.available,
-                title: a.available ? a.command || "" : sdk.T("未找到命令：", "Command not found: ") + (a.command || "").split(" ")[0],
-                children: [
-                  a.name,
-                  a.available ? "" : sdk.T("（未安装）", " (not installed)")
-                ]
-              },
-              a.id
-            ))
+            known ? null : /* @__PURE__ */ jsxRuntime.jsx("option", { value: binding.agent, children: binding.agent }),
+            agents.map((a) => /* @__PURE__ */ jsxRuntime.jsx("option", { value: a.id, disabled: !a.available, children: a.name }, a.id))
           ]
         }
       ),
-      enabled ? /* @__PURE__ */ jsxRuntime.jsx(AgentOptions, { api, binding, disabled, save }) : children
+      /* @__PURE__ */ jsxRuntime.jsx(AgentOptions, { api, binding, disabled, save })
     ] });
   }
   function AcpPicker({ api, children }) {
     const { state } = sdk.useHost();
-    return state.session_id ? /* @__PURE__ */ jsxRuntime.jsx(DirectSwitch, { api, sid: state.session_id, running: !!state.running, children }, state.session_id) : /* @__PURE__ */ jsxRuntime.jsx(jsxRuntime.Fragment, { children });
+    return state.session_id ? /* @__PURE__ */ jsxRuntime.jsx(BoundPicker, { api, sid: state.session_id, running: !!state.running, children }, state.session_id) : /* @__PURE__ */ jsxRuntime.jsx(jsxRuntime.Fragment, { children });
   }
-  function Panel() {
-    return null;
+  function AgentMenu({ api, close, query }) {
+    const { state } = sdk.useHost();
+    const [retry, setRetry] = react.useState(0);
+    const [busy, setBusy] = react.useState(false);
+    const agents = useAgents(api, retry);
+    const sid = state.session_id;
+    const q = typeof query === "string" ? query.trim().toLowerCase() : "";
+    const shown = agents.filter((a) => !q || a.id.includes(q) || a.name.toLowerCase().includes(q));
+    if (!sid || !shown.length && q) return null;
+    async function pick(agent) {
+      if (!sid || busy || state.running || !agent.available) return;
+      setBusy(true);
+      try {
+        await bind(api, sid, { agent: agent.id });
+        close == null ? void 0 : close();
+      } catch (err) {
+        api.notice(sdk.errorText(err));
+      } finally {
+        setBusy(false);
+      }
+    }
+    return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "acp-menu", children: [
+      /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "acp-menu-title", children: [
+        /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("ACP Agent", "ACP agents") }),
+        /* @__PURE__ */ jsxRuntime.jsx(
+          "button",
+          {
+            type: "button",
+            className: "acp-refresh",
+            title: sdk.T("重新检测已安装的 Agent", "Detect installed agents again"),
+            onClick: () => setRetry((n) => n + 1),
+            children: "↻"
+          }
+        )
+      ] }),
+      shown.map((a) => /* @__PURE__ */ jsxRuntime.jsxs(
+        "button",
+        {
+          type: "button",
+          className: "gah-picker-option acp-menu-item",
+          "data-agent-id": a.id,
+          disabled: busy || !!state.running || !a.available,
+          title: a.available ? (a.command || "") + sdk.T("\n也可在消息开头写 @", "\nOr start a message with @") + a.id : sdk.T("未找到命令：", "Command not found: ") + (a.command || "").split(" ")[0],
+          onClick: () => pick(a),
+          children: [
+            /* @__PURE__ */ jsxRuntime.jsx("span", { children: a.name }),
+            /* @__PURE__ */ jsxRuntime.jsx("small", { children: a.available ? "@" + a.id : sdk.T("未安装", "not installed") })
+          ]
+        },
+        a.id
+      ))
+    ] });
+  }
+  function Mentions({ api }) {
+    const agents = useAgents(api);
+    const [draft, setDraft] = react.useState("");
+    const [focused, setFocused] = react.useState(false);
+    const [active, setActive] = react.useState(0);
+    const [dismissed, setDismissed] = react.useState(false);
+    react.useEffect(() => api.onHost("composer-draft", (value) => {
+      setDraft(value);
+      setActive(0);
+      setDismissed(false);
+    }), [api]);
+    react.useEffect(() => api.onHost("composer-focus", setFocused), [api]);
+    const match = /^\s*@([a-z0-9_-]*)$/i.exec(draft);
+    const q = match ? match[1].toLowerCase() : "";
+    const items = match && focused && !dismissed ? agents.filter((a) => a.available && (a.id.startsWith(q) || a.name.toLowerCase().startsWith(q))) : [];
+    const selected = Math.min(active, Math.max(items.length - 1, 0));
+    const pick = (index) => {
+      const item = items[index];
+      if (item) sdk.host.emit("draft", `@${item.id} `);
+    };
+    react.useEffect(() => api.onHost("composer-key", (event) => {
+      if (!items.length || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") setActive((selected + (event.key === "ArrowDown" ? 1 : items.length - 1)) % items.length);
+      else if (event.key === "Tab" || event.key === "Enter" && !event.shiftKey) pick(selected);
+      else if (event.key === "Escape") setDismissed(true);
+      else return;
+      event.preventDefault();
+      event.stopPropagation();
+    }), [api, items, selected]);
+    return /* @__PURE__ */ jsxRuntime.jsx(sdk.PluginSlot, { api, name: "composer-top", children: /* @__PURE__ */ jsxRuntime.jsx("div", { className: "acp-mention-anchor", children: items.length ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "acp-mention", role: "listbox", "aria-label": sdk.T("ACP Agent", "ACP agents"), children: items.map((a, index) => /* @__PURE__ */ jsxRuntime.jsxs(
+      "div",
+      {
+        className: "acp-mention-item" + (index === selected ? " active" : ""),
+        role: "option",
+        "aria-selected": index === selected,
+        onMouseDown: (event) => {
+          event.preventDefault();
+          pick(index);
+        },
+        children: [
+          /* @__PURE__ */ jsxRuntime.jsxs("span", { children: [
+            "@",
+            a.id
+          ] }),
+          /* @__PURE__ */ jsxRuntime.jsxs("small", { children: [
+            a.name,
+            sdk.T(" · 本条消息交给它", " · sends this message to it")
+          ] })
+        ]
+      },
+      a.id
+    )) }) : null }) });
+  }
+  function Panel({ api }) {
+    return /* @__PURE__ */ jsxRuntime.jsx(Mentions, { api });
   }
   Panel.setup = (api) => {
     try {
       api.slots.wrap("web-models/picker", ({ children }) => /* @__PURE__ */ jsxRuntime.jsx(AcpPicker, { api, children }));
+      api.slots.add("web-models/picker-menu", (props) => /* @__PURE__ */ jsxRuntime.jsx(AgentMenu, { api, close: typeof props.close === "function" ? props.close : void 0, query: props.query }));
     } catch {
       api.notice(sdk.T(
-        "ACP 直聊需要更新 GAH 前端（缺少 web-models/picker 插槽）。",
-        "Update the GAH frontend to use ACP direct chat (web-models/picker slot required)."
+        "ACP Agent 需要更新 GAH 前端（缺少 web-models/picker 插槽）。",
+        "Update the GAH frontend to use ACP agents (web-models/picker slots required)."
       ));
     }
   };
