@@ -1,0 +1,165 @@
+"""GA's own tools served to ACP agents as a stdio MCP server.
+
+Launched by the ACP agent (listed in session/new ``mcpServers``) as
+``python ga_mcp.py --ga-root <GA dir> --cwd <workspace>``. Each tools/call runs the
+matching ``GenericAgentHandler.do_<name>`` from GA's ``ga.py``, so behaviour (path
+resolution, output limits, browser bridge) is exactly GA's. Transport is MCP stdio:
+one JSON-RPC 2.0 message per line; stdout carries protocol only, logs go to stderr.
+"""
+import argparse
+import json
+import os
+import sys
+import threading
+
+TOOLS = ('code_run', 'file_read', 'file_patch', 'file_write', 'web_scan', 'web_execute_js')
+PROTOCOL = '2025-06-18'
+# GA schemas let the model put code/content in its reply body; over MCP only arguments exist.
+REQUIRED = {'code_run': ['script'], 'file_write': ['path', 'content'], 'file_patch': ['path', 'old_content', 'new_content'],
+            'file_read': ['path'], 'web_execute_js': ['script']}
+NOTE = {'code_run': ' Pass the code in the `script` argument.',
+        'file_write': ' Pass the full text in the `content` argument.',
+        'web_execute_js': ' Pass the JavaScript (or a .js file path) in the `script` argument.'}
+
+
+class Parent:
+    """The slice of GA's agent that GenericAgentHandler touches while running tools."""
+    verbose = False
+    task_dir = None
+    intervene = extrakeyinfo = None
+
+    class llmclient:
+        class backend:
+            history = []
+
+    def get_ctx_multiplier(self):
+        return 1
+
+
+class Response:
+    content = ''
+
+
+def load(ga_root, cwd):
+    ga_root = os.path.abspath(ga_root)
+    if ga_root not in sys.path:
+        sys.path.insert(0, ga_root)
+    import ga  # noqa: E402  (GA's tool library)
+    from agent_loop import StepOutcome, json_default
+    schema_path = os.path.join(ga_root, 'assets', 'tools_schema.json')
+    with open(schema_path, encoding='utf-8') as f:
+        text = f.read()
+    schema = json.loads(text if os.name == 'nt' else text.replace('powershell', 'bash'))
+    tools = []
+    for item in schema:
+        fn = item.get('function') or {}
+        name = fn.get('name')
+        if name not in TOOLS:
+            continue
+        params = json.loads(json.dumps(fn.get('parameters') or {'type': 'object', 'properties': {}}))
+        params.setdefault('type', 'object')
+        if name in REQUIRED:
+            params['required'] = REQUIRED[name]
+        tools.append({'name': name, 'description': (fn.get('description') or '') + NOTE.get(name, ''),
+                      'inputSchema': params})
+    handler = ga.GenericAgentHandler(Parent(), None, cwd)
+    handler.print = lambda *a, **k: print(*a, file=sys.stderr, **{x: y for x, y in k.items() if x != 'file'})
+    return handler, tools, StepOutcome, json_default
+
+
+def run_tool(handler, StepOutcome, json_default, name, args):
+    method = getattr(handler, 'do_' + name, None)
+    if name not in TOOLS or method is None:
+        return f'Unknown tool: {name}', True
+    args = dict(args or {})
+    outcome, log = None, []
+    try:
+        gen = method(args, Response())
+        if isinstance(gen, StepOutcome):
+            outcome = gen
+        elif gen is not None:
+            try:
+                while True:
+                    chunk = next(gen)
+                    if isinstance(chunk, str):
+                        log.append(chunk)
+            except StopIteration as stop:
+                outcome = stop.value
+    except Exception as exc:  # report, never kill the server
+        return f'{type(exc).__name__}: {exc}', True
+    data = outcome.data if isinstance(outcome, StepOutcome) else outcome
+    if data is None:
+        data = ''.join(log).strip()
+    text = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False, default=json_default)
+    error = isinstance(data, dict) and data.get('status') == 'error'
+    return text, error
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--ga-root', required=True)
+    ap.add_argument('--cwd', default=os.getcwd())
+    opts = ap.parse_args()
+    out = sys.stdout
+    sys.stdout = sys.stderr  # GA prints freely; keep stdout for protocol only
+    try:
+        out.reconfigure(encoding='utf-8', newline='\n')
+        sys.stdin.reconfigure(encoding='utf-8')
+    except (AttributeError, ValueError):
+        pass
+    cwd = os.path.abspath(opts.cwd)
+    os.makedirs(cwd, exist_ok=True)
+    os.chdir(cwd)
+    handler, tools, StepOutcome, json_default = load(opts.ga_root, cwd)
+    lock = threading.Lock()
+    running = []
+
+    def send(msg):
+        with lock:
+            out.write(json.dumps(msg, ensure_ascii=False) + '\n')
+            out.flush()
+
+    def call(mid, params):
+        text, error = run_tool(handler, StepOutcome, json_default, params.get('name'), params.get('arguments'))
+        send({'jsonrpc': '2.0', 'id': mid, 'result': {'content': [{'type': 'text', 'text': text}], 'isError': error}})
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        method, mid = msg.get('method'), msg.get('id')
+        params = msg.get('params') or {}
+        if method == 'notifications/cancelled':
+            handler.code_stop_signal.append(1)  # stops a running code_run
+            continue
+        if mid is None:
+            continue  # other notifications (initialized, ...)
+        if method == 'initialize':
+            send({'jsonrpc': '2.0', 'id': mid, 'result': {
+                'protocolVersion': params.get('protocolVersion') or PROTOCOL,
+                'capabilities': {'tools': {'listChanged': False}},
+                'serverInfo': {'name': 'ga-tools', 'version': '1'},
+                'instructions': 'GenericAgent (GA) tools: run code, read/patch/write files, and drive the '
+                                "user's real browser (web_scan / web_execute_js). Relative paths resolve "
+                                'against the workspace.'}})
+        elif method == 'tools/list':
+            send({'jsonrpc': '2.0', 'id': mid, 'result': {'tools': tools}})
+        elif method == 'tools/call':
+            handler.code_stop_signal.clear()
+            worker = threading.Thread(target=call, args=(mid, params), daemon=True)
+            worker.start()
+            running.append(worker)
+        elif method == 'ping':
+            send({'jsonrpc': '2.0', 'id': mid, 'result': {}})
+        else:
+            send({'jsonrpc': '2.0', 'id': mid, 'error': {'code': -32601, 'message': f'Method not found: {method}'}})
+    for worker in running:  # stdin closed: finish in-flight calls before exiting
+        worker.join(timeout=5)
+
+
+if __name__ == '__main__':
+    main()

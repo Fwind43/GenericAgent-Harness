@@ -1,5 +1,5 @@
 name = "acp-agents"
-version = "0.2.0"
+version = "0.3.0"
 category = "extension"
 entry = "main:apply"
 inject = ["ga.tools?", "run.context?", "run.host?"]
@@ -30,3 +30,15 @@ type = "integer"
 default = 600
 label = "ACP inactivity timeout in seconds (1–3600)"
 label_zh = "ACP 无进展超时秒数（1–3600）"
+
+[settings.ga_memory]
+type = "boolean"
+default = true
+label = "Seed GA memory (L1 indexes + L0/L2/L3/L4 paths) into new agent sessions"
+label_zh = "新建 Agent 会话时注入 GA 记忆（L1 索引 + L0/L2/L3/L4 路径）"
+
+[settings.ga_tools]
+type = "boolean"
+default = true
+label = "Expose GA tools (code_run, file_*, web_scan, web_execute_js) to agents as the MCP server ga-tools"
+label_zh = "以 MCP 服务 ga-tools 向 Agent 提供 GA 工具（code_run、file_*、web_scan、web_execute_js）"

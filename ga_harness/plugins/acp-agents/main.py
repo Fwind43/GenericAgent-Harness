@@ -11,6 +11,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -232,9 +233,9 @@ class Acp:
         self.caps = result.get('agentCapabilities') or {}
         return result
 
-    def open(self, cwd, session_id=None):
+    def open(self, cwd, session_id=None, mcp_servers=None):
         """Resume/load session_id when supported, else create a new session. Returns (result, resumed)."""
-        params = {'cwd': cwd, 'mcpServers': []}
+        params = {'cwd': cwd, 'mcpServers': list(mcp_servers or [])}
         if session_id:
             try:
                 if 'resume' in (self.caps.get('sessionCapabilities') or {}):
@@ -653,6 +654,80 @@ class Turn:
         return ''.join(self.text)
 
 
+MEMORY_L1_LIMIT = 12000
+
+
+def ga_root():
+    """GA's install directory, taken from the GA modules loaded into this run worker."""
+    for name in ('agentmain', 'ga'):
+        module = sys.modules.get(name)
+        if module is not None and getattr(module, '__file__', None):
+            return Path(module.__file__).resolve().parent
+    return None
+
+
+def read_limited(path, limit):
+    try:
+        text = Path(path).read_text(encoding='utf-8', errors='replace').strip()
+    except OSError:
+        return ''
+    return text if len(text) <= limit else text[:limit] + '\n...[truncated; read the file for the rest]'
+
+
+def memory_context(ctx, root=None, tools=False):
+    """GA memory for a fresh agent session: L1 indexes inline, L0/L2/L3/L4 as readable paths."""
+    root = root or ga_root()
+    if root is None or not (root / 'memory').is_dir():
+        return ''
+    mem = root / 'memory'
+    parts = ['[GA MEMORY] You share GenericAgent (GA) long-term memory. Consult it before decisions; '
+             'read files on demand. Use absolute paths below.',
+             f'- L0 meta-SOP (read before writing any memory): {mem / "memory_management_sop.md"}',
+             f'- L1 insight index (below): {mem / "global_mem_insight.txt"}',
+             f'- L2 global facts: {mem / "global_mem.txt"}',
+             f'- L3 SOPs/utils: {mem}/*.md and *.py',
+             f'- L4 raw past sessions: {mem / "L4_raw_sessions"}',
+             'Memory files may only be patched, never overwritten. Never read or move key/secret files.']
+    if tools:
+        parts.append('- GA tools are available through the MCP server "ga-tools" (code_run, file_read, '
+                     'file_patch, file_write, web_scan, web_execute_js). GA SOPs name these tools; use them '
+                     'when an SOP relies on them, e.g. web_scan / web_execute_js for the user\'s real browser.')
+    insight = read_limited(mem / 'global_mem_insight.txt', MEMORY_L1_LIMIT)
+    if insight:
+        parts.append('\n[Global L1 Insight]\n' + insight)
+    try:
+        agent = ctx.get('ga.agent') if ctx.has('ga.agent') else None
+        project = getattr(agent, '_ga_project_mode_name', None)
+    except Exception:
+        project = None
+    if project:
+        pmem = root / 'temp' / 'projects' / project / 'memory'
+        if pmem.is_dir():
+            parts.append(f'\n[Project memory: {project}] Project rules supplement global ones.'
+                         f'\n- L0: {pmem / "memory_management_sop.md"}\n- L2: {pmem / "project_mem.txt"}'
+                         f'\n- L3: {pmem}/*.md and *.py')
+            pinsight = read_limited(pmem / 'project_mem_insight.txt', MEMORY_L1_LIMIT // 2)
+            if pinsight:
+                parts.append('[Project L1]\n' + pinsight)
+    return '\n'.join(parts) + '\n[/GA MEMORY]\n\n'
+
+
+def python_executable():
+    exe = sys.executable or ''
+    if exe and not getattr(sys, 'frozen', False) and 'python' in Path(exe).name.lower():
+        return exe
+    return shutil.which('python3') or shutil.which('python') or exe
+
+
+def ga_tools_server(root, cwd):
+    """ACP stdio MCP server entry exposing GA's own tools (see ga_mcp.py)."""
+    if root is None or not (root / 'ga.py').is_file():
+        return None
+    return {'name': 'ga-tools', 'command': python_executable(),
+            'args': [str(Path(__file__).resolve().parent / 'ga_mcp.py'), '--ga-root', str(root), '--cwd', cwd],
+            'env': [{'name': 'PYTHONUTF8', 'value': '1'}, {'name': 'PYTHONIOENCODING', 'value': 'utf-8'}]}
+
+
 def direct_request(ctx, config, request, nxt):
     if request.get('source', 'user') not in ('user', 'conductor'):
         return nxt(request)
@@ -691,7 +766,9 @@ def direct_request(ctx, config, request, nxt):
         client = Acp(spec, cwd, timeout=timeout, stopped=bridge.cancelled.is_set,
                      on_update=turn.update, permission=config.get('permission') or 'allow')
         client.initialize()
-        result, resumed = client.open(cwd, binding.get('acp_session'))
+        root = ga_root()
+        tools = ga_tools_server(root, cwd) if config.get('ga_tools', True) else None
+        result, resumed = client.open(cwd, binding.get('acp_session'), [tools] if tools else [])
         if client.session != binding.get('acp_session'):
             bridge.call(DIRECT_RPC, {**ask, 'acp_session': client.session}, timeout=10)
         found = options_of(result)
@@ -701,6 +778,8 @@ def direct_request(ctx, config, request, nxt):
         if binding.get('acp_session') and not resumed:
             text = ('[Note: the previous agent session could not be resumed; this is a fresh session '
                     'without earlier context.]\n\n' + text)
+        if not resumed and config.get('ga_memory', True):
+            text = memory_context(ctx, root, tools=bool(tools)) + text  # agent keeps it for later turns
         response = client.request('session/prompt', {'sessionId': client.session,
                                                       'prompt': [{'type': 'text', 'text': text}]})
         stop_reason = response.get('stopReason')
