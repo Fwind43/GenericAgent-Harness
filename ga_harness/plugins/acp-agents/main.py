@@ -607,7 +607,9 @@ class Turn:
     # Conductor tools reach the agent through the ga-tools MCP server, so clients title
     # them e.g. ``mcp__ga-tools__conductor_say`` or ``ga-tools.conductor_say``. GAH's UI
     # and channels key on the bare name (conductor_say is the user-facing reply).
-    CONDUCTOR_TITLE = re.compile(r'(?:mcp__[\w-]+__|[\w-]+[./:]\s*)?(conductor_[a-z]+(?:_[a-z]+)*)'
+    # Some clients (agy) add a verb and use single underscores: ``Run mcp_ga-tools_conductor_say``.
+    CONDUCTOR_TITLE = re.compile(r'(?:[A-Za-z]+:?\s+)?(?:mcp_{1,2}[\w-]+?_{1,2}|[\w-]+[./:]\s*)?'
+                                 r'(conductor_[a-z]+(?:_[a-z]+)*)'
                                  r'(?:\s*\(.*\))?')
 
     @classmethod

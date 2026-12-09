@@ -83,6 +83,10 @@ def test_bridge_rejects_bad_token(acp):
     ("mcp__ga-tools__conductor_say", "conductor_say"),
     ("ga-tools.conductor_dispatch", "conductor_dispatch"),
     ("conductor_say (ga-tools MCP Server)", "conductor_say"),
+    ("Run mcp_ga-tools_conductor_say", "conductor_say"),
+    ("mcp_ga-tools_conductor_dispatch", "conductor_dispatch"),
+    ("Run mcp__ga-tools__conductor_send", "conductor_send"),
+    ("Run cmd /c dir", "Run cmd /c dir"),
     ("Read file", "Read file"),
 ])
 def test_tool_titles_normalise_to_conductor_names(acp, title, name):
