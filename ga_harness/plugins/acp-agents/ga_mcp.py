@@ -5,10 +5,15 @@ Launched by the ACP agent (listed in session/new ``mcpServers``) as
 matching ``GenericAgentHandler.do_<name>`` from GA's ``ga.py``, so behaviour (path
 resolution, output limits, browser bridge) is exactly GA's. Transport is MCP stdio:
 one JSON-RPC 2.0 message per line; stdout carries protocol only, logs go to stderr.
+
+With ``--bridge <port>`` (token in ``GAH_BRIDGE_TOKEN``) it also serves the conductor
+tools of the GAH run that started the agent: each call is one JSON line over a
+loopback TCP connection to that run (see ``ConductorBridge`` in main.py).
 """
 import argparse
 import json
 import os
+import socket
 import sys
 import threading
 
@@ -95,10 +100,35 @@ def run_tool(handler, StepOutcome, json_default, name, args):
     return text, error
 
 
+def bridge_request(port, token, payload, timeout=None):
+    """One request to the run's conductor bridge; returns the decoded reply."""
+    with socket.create_connection(('127.0.0.1', port), timeout=30) as conn:
+        conn.settimeout(timeout)
+        conn.sendall((json.dumps({**payload, 'token': token}, ensure_ascii=False) + '\n').encode('utf-8'))
+        data = b''
+        while not data.endswith(b'\n'):
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    return json.loads(data.decode('utf-8') or '{}')
+
+
+def bridge_tools(port, token):
+    tools = []
+    for item in bridge_request(port, token, {'op': 'list'}, timeout=30).get('tools') or []:
+        fn = item.get('function') or item
+        if fn.get('name'):
+            tools.append({'name': fn['name'], 'description': fn.get('description') or '',
+                          'inputSchema': fn.get('parameters') or {'type': 'object', 'properties': {}}})
+    return tools
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--ga-root', required=True)
+    ap.add_argument('--ga-root')
     ap.add_argument('--cwd', default=os.getcwd())
+    ap.add_argument('--bridge', type=int)
     opts = ap.parse_args()
     out = sys.stdout
     sys.stdout = sys.stderr  # GA prints freely; keep stdout for protocol only
@@ -110,7 +140,17 @@ def main():
     cwd = os.path.abspath(opts.cwd)
     os.makedirs(cwd, exist_ok=True)
     os.chdir(cwd)
-    handler, tools, StepOutcome, json_default = load(opts.ga_root, cwd)
+    handler, tools, StepOutcome, json_default = load(opts.ga_root, cwd) if opts.ga_root else (None, [], None, None)
+    token = os.environ.pop('GAH_BRIDGE_TOKEN', '')
+    remote = set()
+    if opts.bridge:
+        try:
+            extra = bridge_tools(opts.bridge, token)
+        except (OSError, ValueError) as exc:
+            print(f'conductor bridge unavailable: {exc}', file=sys.stderr)
+            extra = []
+        remote = {t['name'] for t in extra}
+        tools = tools + extra
     lock = threading.Lock()
     running = []
 
@@ -120,7 +160,18 @@ def main():
             out.flush()
 
     def call(mid, params):
-        text, error = run_tool(handler, StepOutcome, json_default, params.get('name'), params.get('arguments'))
+        name = params.get('name')
+        if name in remote:
+            try:
+                reply = bridge_request(opts.bridge, token, {'op': 'call', 'name': name,
+                                                             'args': params.get('arguments') or {}})
+                text, error = str(reply.get('text') or ''), not reply.get('ok')
+            except (OSError, ValueError) as exc:
+                text, error = f'conductor bridge error: {exc}', True
+        elif handler is None:
+            text, error = f'Unknown tool: {name}', True
+        else:
+            text, error = run_tool(handler, StepOutcome, json_default, name, params.get('arguments'))
         send({'jsonrpc': '2.0', 'id': mid, 'result': {'content': [{'type': 'text', 'text': text}], 'isError': error}})
 
     for line in sys.stdin:
@@ -134,7 +185,8 @@ def main():
         method, mid = msg.get('method'), msg.get('id')
         params = msg.get('params') or {}
         if method == 'notifications/cancelled':
-            handler.code_stop_signal.append(1)  # stops a running code_run
+            if handler is not None:
+                handler.code_stop_signal.append(1)  # stops a running code_run
             continue
         if mid is None:
             continue  # other notifications (initialized, ...)
@@ -143,13 +195,16 @@ def main():
                 'protocolVersion': params.get('protocolVersion') or PROTOCOL,
                 'capabilities': {'tools': {'listChanged': False}},
                 'serverInfo': {'name': 'ga-tools', 'version': '1'},
-                'instructions': 'GenericAgent (GA) tools: run code, read/patch/write files, and drive the '
-                                "user's real browser (web_scan / web_execute_js). Relative paths resolve "
-                                'against the workspace.'}})
+                'instructions': ('GenericAgent (GA) tools: run code, read/patch/write files, and drive the '
+                                 "user's real browser (web_scan / web_execute_js). Relative paths resolve "
+                                 'against the workspace.' if handler is not None else '')
+                                + (' Conductor tools (conductor_*): delegate work to worker sessions; '
+                                   'see the conductor instructions in the prompt.' if remote else '')}})
         elif method == 'tools/list':
             send({'jsonrpc': '2.0', 'id': mid, 'result': {'tools': tools}})
         elif method == 'tools/call':
-            handler.code_stop_signal.clear()
+            if handler is not None and params.get('name') not in remote:
+                handler.code_stop_signal.clear()
             worker = threading.Thread(target=call, args=(mid, params), daemon=True)
             worker.start()
             running.append(worker)

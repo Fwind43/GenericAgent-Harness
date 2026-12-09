@@ -812,6 +812,7 @@ def test_worker_exposes_autopilot_tools_without_conductor_mode(harness, monkeypa
     services = {"run.host": host, "ga.tools": ga_tools}
     wctx = SimpleNamespace(
         has=services.__contains__,
+        provide=services.__setitem__,
         get=services.get,
         on=hooks.__setitem__,
         scope=SimpleNamespace(add=lambda fn: None),
@@ -929,6 +930,7 @@ def test_conductor_parent_keeps_only_read_only_tools(harness, monkeypatch):
     services = {"run.host": host, "ga.tools": ga_tools}
     wctx = SimpleNamespace(
         has=services.__contains__,
+        provide=services.__setitem__,
         get=services.get,
         on=hooks.__setitem__,
         scope=SimpleNamespace(add=lambda fn: None),
@@ -940,6 +942,17 @@ def test_conductor_parent_keeps_only_read_only_tools(harness, monkeypatch):
     # The conductor plans and reviews: everything that edits or executes is disabled.
     assert sorted(disabled) == ["code_run", "file_patch", "file_write", "web_execute_js"]
     assert {"conductor_dispatch", "conductor_instruct", "conductor_say"} <= set(tools)
+
+    # Direct (ACP) turns bypass GA's loop and reach the same role through conductor.bridge.
+    bridge = services["conductor.bridge"]
+    assert bridge.role() == "parent"
+    names = {t["function"]["name"] for t in bridge.tools()}
+    assert {"conductor_dispatch", "conductor_instruct", "conductor_say"} <= names
+    assert "### Conductor mode" in bridge.prompt()
+    assert len(bridge.prompt(full=False)) < len(bridge.prompt())
+    assert bridge.call("conductor_say", {"text": "hi"})[0]
+    assert not bridge.call("conductor_say", {"text": " "})[0]
+    assert not bridge.call("conductor_nope", {})[0]
 
 
 

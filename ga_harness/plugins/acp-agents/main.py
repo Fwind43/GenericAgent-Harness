@@ -604,9 +604,17 @@ class Turn:
         if tid in self.open_tools and tool.get('status') in self.DONE:
             self.finish_tool(tid, tool['status'] == 'completed')
 
-    @staticmethod
-    def tool_name(tool):
-        return str(tool.get('title') or tool.get('kind') or 'tool')[:200]
+    # Conductor tools reach the agent through the ga-tools MCP server, so clients title
+    # them e.g. ``mcp__ga-tools__conductor_say`` or ``ga-tools.conductor_say``. GAH's UI
+    # and channels key on the bare name (conductor_say is the user-facing reply).
+    CONDUCTOR_TITLE = re.compile(r'(?:mcp__[\w-]+__|[\w-]+[./:]\s*)?(conductor_[a-z]+(?:_[a-z]+)*)'
+                                 r'(?:\s*\(.*\))?')
+
+    @classmethod
+    def tool_name(cls, tool):
+        title = str(tool.get('title') or tool.get('kind') or 'tool').strip()
+        match = cls.CONDUCTOR_TITLE.fullmatch(title)
+        return match.group(1) if match else title[:200]
 
     def finish_tool(self, tid, ok):
         tool = self.tools[tid]
@@ -719,13 +727,101 @@ def python_executable():
     return shutil.which('python3') or shutil.which('python') or exe
 
 
-def ga_tools_server(root, cwd):
-    """ACP stdio MCP server entry exposing GA's own tools (see ga_mcp.py)."""
-    if root is None or not (root / 'ga.py').is_file():
+class ConductorBridge:
+    """Loopback endpoint through which ga_mcp.py reaches this run's conductor tools.
+
+    The conductor role lives in the GAH worker (service ``conductor.bridge``), but the
+    ACP agent calls tools in its own MCP subprocess, so each call comes back here as
+    one JSON line ``{op: list|call, name, args, token}`` and is answered on the same
+    connection. Bound to 127.0.0.1 and guarded by a per-run random token."""
+
+    def __init__(self, impl):
+        import secrets
+        import socket
+        self.impl = impl
+        self.token = secrets.token_urlsafe(24)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.bind(('127.0.0.1', 0))
+        self.sock.listen(8)
+        self.port = self.sock.getsockname()[1]
+        self.closed = False
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while not self.closed:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def _serve(self, conn):
+        import hmac
+        with conn:
+            try:
+                conn.settimeout(30)
+                data = b''
+                while not data.endswith(b'\n') and len(data) < 4_000_000:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+                conn.settimeout(None)
+                msg = json.loads(data.decode('utf-8') or '{}')
+                if not hmac.compare_digest(str(msg.get('token') or ''), self.token):
+                    reply = {'ok': False, 'text': 'Error: bad bridge token.'}
+                elif msg.get('op') == 'list':
+                    reply = {'tools': self.impl.tools()}
+                elif msg.get('op') == 'call':
+                    args = msg.get('args') if isinstance(msg.get('args'), dict) else {}
+                    ok, text = self.impl.call(str(msg.get('name') or ''), args)
+                    reply = {'ok': bool(ok), 'text': str(text)}
+                else:
+                    reply = {'ok': False, 'text': 'Error: unknown bridge op.'}
+            except Exception as exc:  # noqa: BLE001 - report to the agent, keep serving
+                reply = {'ok': False, 'text': f'Error: {type(exc).__name__}: {exc}'}
+            try:
+                conn.sendall((json.dumps(reply, ensure_ascii=False) + '\n').encode('utf-8'))
+            except OSError:
+                pass
+
+    def close(self):
+        self.closed = True
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def ga_tools_server(root, cwd, bridge=None):
+    """ACP stdio MCP server entry exposing GA's own tools (see ga_mcp.py) and, with a
+    ConductorBridge, this run's conductor tools. ``root=None`` serves only the bridge."""
+    if root is not None and not (root / 'ga.py').is_file():
+        root = None
+    if root is None and bridge is None:
         return None
-    return {'name': 'ga-tools', 'command': python_executable(),
-            'args': [str(Path(__file__).resolve().parent / 'ga_mcp.py'), '--ga-root', str(root), '--cwd', cwd],
-            'env': [{'name': 'PYTHONUTF8', 'value': '1'}, {'name': 'PYTHONIOENCODING', 'value': 'utf-8'}]}
+    args = [str(Path(__file__).resolve().parent / 'ga_mcp.py'), '--cwd', cwd]
+    if root is not None:
+        args += ['--ga-root', str(root)]
+    env = [{'name': 'PYTHONUTF8', 'value': '1'}, {'name': 'PYTHONIOENCODING', 'value': 'utf-8'}]
+    if bridge is not None:
+        args += ['--bridge', str(bridge.port)]
+        env.append({'name': 'GAH_BRIDGE_TOKEN', 'value': bridge.token})
+    return {'name': 'ga-tools', 'command': python_executable(), 'args': args, 'env': env}
+
+
+CONDUCTOR_NOTE = ('\n[Conductor tools for this session come from the `ga-tools` MCP server; your '
+                  'client may show them with a prefix, e.g. `mcp__ga-tools__conductor_dispatch`. '
+                  'Use them exactly as the conductor instructions above describe.]\n')
+
+
+def conductor_of(ctx):
+    """The run's conductor bridge when this session is a conductor parent, else None."""
+    impl = ctx.get('conductor.bridge')
+    try:
+        return impl if impl is not None and impl.role() == 'parent' else None
+    except Exception:  # noqa: BLE001 - conductor unavailable: plain chat
+        return None
 
 
 def direct_request(ctx, config, request, nxt):
@@ -761,13 +857,17 @@ def direct_request(ctx, config, request, nxt):
     turn.start()
     timeout = max(1, min(int(config.get('timeout') or 600), 3600))
     error, stop_reason, usage = None, None, None
-    client = None
+    client = server = None
     try:
+        conductor = conductor_of(ctx)
+        if conductor is not None:
+            server = ConductorBridge(conductor)
         client = Acp(spec, cwd, timeout=timeout, stopped=bridge.cancelled.is_set,
                      on_update=turn.update, permission=config.get('permission') or 'allow')
         client.initialize()
         root = ga_root()
-        tools = ga_tools_server(root, cwd) if config.get('ga_tools', True) else None
+        ga_on = bool(config.get('ga_tools', True) and root is not None and (root / 'ga.py').is_file())
+        tools = ga_tools_server(root if ga_on else None, cwd, server)
         result, resumed = client.open(cwd, binding.get('acp_session'), [tools] if tools else [])
         if client.session != binding.get('acp_session'):
             bridge.call(DIRECT_RPC, {**ask, 'acp_session': client.session}, timeout=10)
@@ -779,7 +879,12 @@ def direct_request(ctx, config, request, nxt):
             text = ('[Note: the previous agent session could not be resumed; this is a fresh session '
                     'without earlier context.]\n\n' + text)
         if not resumed and config.get('ga_memory', True):
-            text = memory_context(ctx, root, tools=bool(tools)) + text  # agent keeps it for later turns
+            text = memory_context(ctx, root, tools=ga_on) + text  # agent keeps it for later turns
+        if conductor is not None:
+            # Full instructions once per agent session; later turns only the live state.
+            head = conductor.prompt(full=not resumed)
+            if head.strip():
+                text = head.rstrip() + (CONDUCTOR_NOTE if not resumed else '\n') + '\n' + text
         response = client.request('session/prompt', {'sessionId': client.session,
                                                       'prompt': [{'type': 'text', 'text': text}]})
         stop_reason = response.get('stopReason')
@@ -789,6 +894,8 @@ def direct_request(ctx, config, request, nxt):
     finally:
         if client:
             client.close()
+        if server:
+            server.close()
     reply = turn.finish(stop_reason, usage, error)
     if error:
         raise RuntimeError(f'{spec["name"]}: {error}')

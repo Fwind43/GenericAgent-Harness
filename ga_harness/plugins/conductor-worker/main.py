@@ -408,17 +408,23 @@ def apply(ctx, config):
         return  # not in a worker run
     state = {"role": None, "checked": False, "limits": None}
 
-    def call(op, args):
-        StepOutcome = importlib.import_module("agent_loop").StepOutcome
+    def rpc(op, args):
         body = {k: v for k, v in (args if isinstance(args, dict) else {}).items() if v is not None}
         body.update(op=op, session_id=host.session_id)
         try:
             result = host.call("conductor", body, RPC_TIMEOUT)
-            msg = json.dumps(result, ensure_ascii=False, indent=1)
+            return result, json.dumps(result, ensure_ascii=False, indent=1)
         except Exception as exc:  # RpcError and transport errors
-            result, msg = None, f"[Error] conductor {op}: {exc}"
-        if (op == "collect" and isinstance(result, dict) and not result.get("finished")
-                and result.get("running") and not result.get("awaiting_review")):
+            return None, f"[Error] conductor {op}: {exc}"
+
+    def idle(op, result):
+        return (op == "collect" and isinstance(result, dict) and not result.get("finished")
+                and result.get("running") and not result.get("awaiting_review"))
+
+    def call(op, args):
+        StepOutcome = importlib.import_module("agent_loop").StepOutcome
+        result, msg = rpc(op, args)
+        if idle(op, result):
             # Nothing to review (new or earlier) yet. The host wakes this session when a
             # child finishes, so the model must not poll. Models often reach this right
             # after conductor_dispatch without having written anything; ending the run here
@@ -493,22 +499,7 @@ def apply(ctx, config):
             setup()
         text = nxt(text)
         if state["role"] == "parent":
-            out = text + "\n" + _parent_prompt(state["limits"], state.get("reflect_prompt", False))
-            progress = state.get("progress")
-            if isinstance(progress, dict):
-                out += ("\n### Saved conductor checkpoint\n"
-                        "Use this handoff instead of reconstructing the whole conversation. "
-                        "The latest user request takes precedence.\n"
-                        + json.dumps(progress, ensure_ascii=False) + "\n")
-            policy = state.get("policy")
-            if isinstance(policy, str) and policy.strip():
-                out += ("\n### Model selection policy\n"
-                        "Set earlier in this session (via conductor_set_policy). Follow it when "
-                        "choosing model/effort for tasks; the user's explicit request overrides it.\n"
-                        + policy.strip() + "\n")
-            if state.get("active"):
-                out += ACTIVE_PROMPT
-            return out
+            return text + "\n" + parent_text()
         if state["role"] == "worker":
             return text + "\n" + WORKER_PROMPT
         if state["role"] == "none" and state.get("active"):
@@ -529,5 +520,63 @@ def apply(ctx, config):
             return text + "\n" + DIRECT_REFLECT_PROMPT
         return text
 
+    def parent_text(full=True):
+            out = _parent_prompt(state["limits"], state.get("reflect_prompt", False)) if full else ""
+            progress = state.get("progress")
+            if isinstance(progress, dict):
+                out += ("\n### Saved conductor checkpoint\n"
+                        "Use this handoff instead of reconstructing the whole conversation. "
+                        "The latest user request takes precedence.\n"
+                        + json.dumps(progress, ensure_ascii=False) + "\n")
+            policy = state.get("policy")
+            if isinstance(policy, str) and policy.strip():
+                out += ("\n### Model selection policy\n"
+                        "Set earlier in this session (via conductor_set_policy). Follow it when "
+                        "choosing model/effort for tasks; the user's explicit request overrides it.\n"
+                        + policy.strip() + "\n")
+            if state.get("active"):
+                out += ACTIVE_PROMPT
+            return out
+
+    class Bridge:
+        """``conductor.bridge``: the conductor role for runs that bypass GA's agent loop.
+
+        A direct turn (e.g. an ACP agent bound to the session) has no GA tool loop, so
+        it exposes these tools itself (acp-agents serves them over MCP) and prepends
+        ``prompt()`` to what it sends the agent."""
+
+        def role(self):
+            if not state["checked"]:
+                setup()
+            return state["role"]
+
+        def tools(self):
+            if self.role() != "parent":
+                return []
+            out = [schema for name, (schema, _) in TOOLS.items()
+                   if name != "conductor_reflect" or state.get("reflect")]
+            return out + [SAY_TOOL]
+
+        def prompt(self, full=True):
+            """Conductor instructions; ``full=False`` gives only the per-turn state
+            (checkpoint, policy, active work) for an agent that already has the rest."""
+            return parent_text(full) if self.role() == "parent" else ""
+
+        def call(self, name, args):
+            """Run one conductor tool; returns ``(ok, text)`` for the agent."""
+            if self.role() != "parent":
+                return False, "Error: this session is not in conductor mode."
+            if name == "conductor_say":
+                text = str((args or {}).get("text") or "").strip()
+                return (True, "Shown to the user. Keep working.") if text else (False, "Error: text is empty.")
+            entry = TOOLS.get(name)
+            if entry is None or (name == "conductor_reflect" and not state.get("reflect")):
+                return False, f"Error: unknown conductor tool {name!r}."
+            result, msg = rpc(entry[1], args)
+            if idle(entry[1], result):
+                msg += "\n" + IDLE_NOTE
+            return result is not None, msg
+
+    ctx.provide("conductor.bridge", Bridge())
     ctx.on("ga.agent_before", before)
     ctx.on("ga.system_prompt", prompt)
