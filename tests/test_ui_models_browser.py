@@ -401,6 +401,87 @@ def test_revealed_api_key_can_be_cleared_and_replaced(browser, models_app):
         page.close()
 
 
+def test_cleared_api_key_edit_state_does_not_leak(browser, models_app):
+    # Issue #17 follow-up: the "edited" flag must reset whenever the editor starts over,
+    # so Show reveals the stored key again after reset, switching, reopening or saving.
+    store, base = models_app
+    page = browser.new_page(locale="zh-CN", viewport={"width": 1280, "height": 1000})
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    try:
+        dialog = open_models(page, base)
+        shell = page.locator("#gah-settings")
+        form = model_form(dialog)
+        key = form.get_by_label("API Key", exact=True)
+        items = dialog.locator(".model-list-item")
+
+        def open_provider(label, pid):
+            show_providers(dialog)
+            items.filter(has_text=label).first.click()
+            pw.expect(form.get_by_label("\u670d\u52a1\u5546\u6807\u8bc6")).to_have_value(pid)
+
+        def reveal_then_clear(expected):
+            pw.expect(key).to_have_value("")
+            button(form, "\u663e\u793a").click()
+            pw.expect(key).to_have_value(expected)
+            clear()
+
+        def clear():
+            key.click()
+            key.press("Control+a")
+            key.press("Backspace")
+            pw.expect(key).to_have_value("")
+
+        def shows_stored(expected):
+            pw.expect(key).to_have_value("")
+            pw.expect(key).to_have_attribute("type", "password")
+            button(form, "\u663e\u793a").click()
+            pw.expect(key).to_have_value(expected)
+
+        # Reset changes remounts the editor.
+        open_provider("Acme", "acme")
+        reveal_then_clear("synthetic-acme")
+        key.type("draft")
+        button(form, "\u64a4\u9500\u66f4\u6539").click()
+        button(page.locator(".gah-ask[open]"), "\u653e\u5f03\u66f4\u6539").click()
+        shows_stored("synthetic-acme")
+        # Switching to another provider and back.
+        clear()
+        open_provider("Beta", "beta")
+        shows_stored("synthetic-beta")
+        open_provider("Acme", "acme")
+        shows_stored("synthetic-acme")
+        # Closing and reopening settings.
+        clear()
+        button(shell, "\u5173\u95ed").click()
+        pw.expect(dialog.locator(".model-layout")).to_have_count(0)
+        open_settings(page)
+        pw.expect(dialog.locator(".model-layout")).to_be_visible()
+        open_provider("Acme", "acme")
+        shows_stored("synthetic-acme")
+        # After a successful save the stored key is revealed again.
+        clear()
+        form.get_by_label("\u663e\u793a\u540d\u79f0", exact=True).fill("Acme saved")
+        button(form, "\u4fdd\u5b58\u5e76\u751f\u6548").click()
+        pw.expect(items.filter(has_text="Acme saved")).to_have_count(1)
+        pw.expect(button(form, "\u4fdd\u5b58\u5e76\u751f\u6548")).to_be_disabled()
+        shows_stored("synthetic-acme")
+        assert store.secret({"provider": "acme"})["apikey"] == "synthetic-acme"
+        # Model editor: choosing a provider hides own credentials; going back starts clean.
+        show_models(dialog)
+        items.filter(has_text="oai-legacy").first.click()
+        reveal_then_clear("synthetic-oai")
+        picker = form.get_by_role("combobox", name="\u670d\u52a1\u5546", exact=True)
+        picker.select_option("acme")
+        pw.expect(key).to_have_count(0)
+        picker.select_option("")
+        shows_stored("synthetic-oai")
+        assert store.secret({"key": "native_oai_config_legacy"})["apikey"] == "synthetic-oai"
+        assert not errors
+    finally:
+        page.close()
+
+
 @pytest.mark.parametrize("width", [1280, 390])
 def test_reopened_settings_ignores_queued_close(browser, models_app, width):
     _, base = models_app
