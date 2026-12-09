@@ -541,11 +541,19 @@ class Turn:
 
     def start(self):
         self.emit('turn.start')
-        self.emit('assistant.text', summary=self.label, reply='')
+        self.emit('assistant.text', summary='', reply='')
+
+    @staticmethod
+    def summary(thinking):
+        # ACP agents write no <summary>; synthesise it like GA core (first thinking line, clipped
+        # to 60 chars + '...') so the host uses it as the step title only. Without thinking the
+        # host falls back to the reply's first line or the tool names. The model is in the header.
+        line = thinking.strip().split('\n', 1)[0].strip()
+        return line[:60] + '...' if len(line) > 60 else line
 
     def close_turn(self):
-        reply = ''.join(self.text)
-        self.emit('assistant.text', summary=self.label, reply=reply, text=reply, thinking=''.join(self.thinking))
+        reply, thinking = ''.join(self.text), ''.join(self.thinking)
+        self.emit('assistant.text', summary=self.summary(thinking), reply=reply, text=reply, thinking=thinking)
         self.emit('turn.end')
 
     def next_turn(self):
