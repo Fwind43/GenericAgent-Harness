@@ -210,7 +210,7 @@ function Channel({ api, agent, open, toggle, bound, locked, q, pick, setEffortNo
         <AgentIcon agent={agent} />
         <span className="acp-channel-name">{agent.name}</span>
         <small className="acp-channel-status">{status}</small>
-        {agent.available ? <span className="acp-caret" aria-hidden="true">{open ? '▾' : '▸'}</span> : null}
+        {agent.available ? <span className="acp-caret" aria-hidden="true"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /></svg></span> : null}
       </button>
       {open ? (
         <div className="acp-channel-body">
@@ -238,7 +238,7 @@ function Channel({ api, agent, open, toggle, bound, locked, q, pick, setEffortNo
                 <button type="button" role="option" aria-selected={currentModel === ''}
                   className={`gah-picker-option acp-model${currentModel === '' ? ' active' : ''}`} disabled={locked}
                   onClick={() => pick(agent.id, '', effort)}>
-                  <span>{T('默认模型', 'Default model')}</span>
+                  <span>{T('跟随 Agent 默认', 'Agent default')}</span>
                   {defaultName ? <small>{defaultName}</small> : null}
                 </button>
               ) : null}
@@ -291,7 +291,8 @@ function AgentMenu({ api, close, query }: { api: PluginAPI; close?: () => void; 
   const q = typeof query === 'string' ? query.trim().toLowerCase() : '';
   const shown = agents.filter(a => matchText(q, a.id, a.name)
     || (optionData.get(a.id)?.model?.options || []).some(m => matchText(q, m.value, m.name)));
-  if (!sid || (!shown.length && q)) return null;
+  if (!sid) return null;
+  if (!shown.length && q) return <p className="acp-menu-empty">{T('没有匹配的 Agent 或模型', 'No matching agents or models')}</p>;
   const locked = busy || !!state.running;
   async function save(changes: Partial<Binding>, done?: boolean) {
     if (!sid || locked) return;
@@ -305,7 +306,7 @@ function AgentMenu({ api, close, query }: { api: PluginAPI; close?: () => void; 
   return (
     <div className="acp-menu">
       <div className="acp-menu-title">
-        <span>{T('ACP 渠道', 'ACP channels')}</span>
+        <span>{T('选中 Agent 后，本对话由它接管', 'Picking an agent hands this chat to it')}</span>
         <button type="button" className="acp-refresh" title={T('重新检测已安装的 Agent', 'Detect installed agents again')}
           onClick={() => setRetry(n => n + 1)}>↻</button>
       </div>

@@ -218,3 +218,8 @@
 .gah-model-dialog .model-list-item.is-drop-target{border-color:var(--accent);box-shadow:inset 0 2px var(--accent)}
 .gah-model-dialog .model-owned-tools{display:inline-flex;gap:8px;align-items:center}
 .gah-model-dialog .danger-text{color:var(--danger,#d64545)}
+/* Model / plugin-section tabs (shown only when a plugin fills web-models/picker-menu). */
+.gah-picker-tabs{display:flex;gap:2px;padding:2px;border-radius:8px;background:var(--surface-muted)}
+.gah-picker-tabs button{flex:1;padding:5px 8px;border:0;border-radius:6px;background:transparent;color:var(--muted);font:inherit;font-size:12px;cursor:pointer}
+.gah-picker-tabs button[aria-selected="true"]{background:var(--surface);color:var(--text);font-weight:600;box-shadow:0 1px 2px #0002}
+.gah-picker-more{min-height:min(260px,40dvh)}

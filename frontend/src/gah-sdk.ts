@@ -16,8 +16,8 @@ export type { AskOptions } from './plugin-kit';
 export type * from './types';
 export type { PluginAPI, SlotName, Cleanup, Interceptor, ClaimContext, InterceptOptions, PluginSetup, ReactPlugin, DomChild } from './sdk';
 export { ProcessLog } from './components/ChatMessage';
-export { Slot } from './slots';
-export type { SlotMap, SlotKind, SlotProps, SlotComponent, SlotsAPI } from './slots';
+export { Slot, useSlotEntries } from './slots';
+export type { SlotMap, SlotKind, SlotProps, SlotComponent, SlotsAPI, SlotEntry } from './slots';
 export const define = (name: string, setup: PluginSetup) => plugins.sdk.define(name, setup);
 export const defineReact = (name: string, component: ReactPlugin) => plugins.sdk.defineReact(name, component);
 

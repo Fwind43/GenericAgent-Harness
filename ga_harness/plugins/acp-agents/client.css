@@ -10,8 +10,9 @@
 .acp-controls .acp-agent.active { border-color: var(--accent, #2f81f7); color: var(--accent, #2f81f7); }
 .acp-controls .acp-refresh { min-width: 26px; padding: 0 4px; }
 .acp-controls .acp-error { color: var(--danger, #cf222e); font-size: 12px; white-space: nowrap; }
-.acp-menu { flex: 0 1 auto; min-height: 0; max-height: 46%; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; margin-top: 4px; padding: 4px 6px 0; border-top: 1px solid var(--border); }
-.acp-menu-title { display: flex; align-items: center; justify-content: space-between; padding: 2px 8px; font-size: 12px; opacity: .7; }
+/* Lives in the picker's own "ACP Agent" tab: the tab's list is the only scroller. */
+.acp-menu { display: flex; flex-direction: column; gap: 2px; }
+.acp-menu-title { display: flex; align-items: center; justify-content: space-between; padding: 4px 10px 2px; font-size: 12px; color: var(--muted); }
 .acp-menu-title .acp-refresh { border: 0; background: none; color: inherit; cursor: pointer; }
 .acp-channel { border-radius: 8px; }
 .acp-channel.open { background: color-mix(in srgb, var(--bg) 60%, transparent); }
@@ -20,7 +21,6 @@
 .acp-channel-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .acp-channel-status { margin-left: auto; opacity: .6; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 55%; }
 .acp-channel.bound .acp-channel-status { opacity: .9; color: var(--accent, #2f81f7); }
-.acp-caret { flex: none; width: 10px; opacity: .55; font-size: 10px; }
 .acp-icon { flex: none; display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 5px; font-size: 11px; font-weight: 600; color: #fff; background: #6e7781; }
 .acp-icon-claude { background: #d97757; }
 .acp-icon-codex { background: #10a37f; }
@@ -28,7 +28,7 @@
 .acp-icon-opencode { background: #24292f; }
 .acp-icon-gemini { background: #8e75f2; }
 .acp-icon-kiro { background: #7b3fe4; }
-.acp-channel-body { padding: 2px 4px 6px 30px; }
+.acp-channel-body { padding: 2px 4px 10px 30px; }
 .acp-channel-note { padding: 4px 8px; font-size: 12px; opacity: .7; }
 .acp-channel-note.acp-error { opacity: 1; color: var(--danger, #cf222e); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .acp-efforts { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 4px 8px; }
@@ -36,7 +36,7 @@
 .acp-chip { padding: 1px 8px; border: 1px solid var(--border); border-radius: 999px; background: transparent; color: inherit; font: inherit; font-size: 12px; cursor: pointer; }
 .acp-chip.active { border-color: var(--accent, #2f81f7); color: var(--accent, #2f81f7); }
 .acp-chip:disabled { opacity: .5; cursor: default; }
-.acp-models { display: flex; flex-direction: column; max-height: 240px; overflow-y: auto; }
+.acp-models { display: flex; flex-direction: column; }
 .acp-model { display: flex; align-items: baseline; gap: 8px; width: 100%; min-width: 0; text-align: left; }
 .acp-model span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .acp-model small { margin-left: auto; opacity: .55; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 50%; }
@@ -50,3 +50,9 @@
 .acp-mention-item { display: flex; gap: 10px; align-items: baseline; padding: 7px 10px; border-radius: 8px; cursor: pointer; font-size: 13px; min-width: 0; }
 .acp-mention-item.active { background: var(--bg); }
 .acp-mention-item small { opacity: .65; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.acp-caret { flex: none; display: inline-grid; place-items: center; width: 24px; height: 24px; border-radius: 6px; color: var(--muted); background: var(--surface-muted); transition: transform .15s, color .15s; }
+.acp-caret svg { display: block; }
+.acp-channel-row:hover .acp-caret, .acp-channel.open .acp-caret { color: var(--text); }
+.acp-channel.open .acp-caret { transform: rotate(90deg); }
+.acp-menu-empty { padding: 16px; color: var(--muted); font-size: 13px; }

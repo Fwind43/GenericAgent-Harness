@@ -150,6 +150,11 @@ class Boundary extends Component<{ entry: SlotEntry; fallback?: ReactNode; child
 const render = (entry: SlotEntry, props: Record<string, unknown>, children: ReactNode) =>
   <Boundary key={entry.id} entry={entry} fallback={children}>{createElement(entry.component, props, children)}</Boundary>;
 
+/** Live entries of a slot, e.g. to show a tab or section only when some plugin fills it. */
+export function useSlotEntries(name: string): readonly SlotEntry[] {
+  return useSyncExternalStore(slots.subscribe, () => slots.read(name));
+}
+
 /** Outlet for a slot. `children` is the default content; with no entries it renders unchanged. */
 export function Slot<N extends string>({ name, props, children }: { name: N; props?: SlotProps<N>; children?: ReactNode }) {
   const entries = useSyncExternalStore(slots.subscribe, () => slots.read(name));

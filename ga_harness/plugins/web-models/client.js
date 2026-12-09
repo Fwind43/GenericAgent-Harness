@@ -8,6 +8,8 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
   function NativeModelPicker({ api }) {
     const { state } = sdk.useHost(), { busy, run } = sdk.useOperation(api, true);
     const [open, setOpen] = react.useState(false), [query, setQuery] = react.useState(""), [provider, setProvider] = react.useState("");
+    const extra = sdk.useSlotEntries("web-models/picker-menu").length > 0;
+    const [tab, setTab] = react.useState("models"), more = extra && tab === "more";
     const trigger = react.useRef(null), popup = react.useRef(null), search = react.useRef(null);
     const [pending, setPending] = react.useState(null);
     const catalog = state.models, effort = state.effort, queued = state.queued;
@@ -67,11 +69,13 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
       void run(async () => api.setState(await api.host.post(path, body))).finally(() => setPending(null));
     };
     if (!catalog) return null;
+    const searchLabel = more ? sdk.T("搜索 Agent 或模型", "Search agents or models") : sdk.T("搜索模型或服务商", "Search models or providers");
     return /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
       /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-models", children: /* @__PURE__ */ jsxRuntime.jsxs("button", { ref: trigger, type: "button", className: "gah-model-trigger", disabled: busy && !pending, "aria-busy": !!pending || void 0, "aria-haspopup": "dialog", "aria-controls": "gah-model-picker", "aria-expanded": open, onClick: () => {
         if (pending) return;
         setQuery("");
         setProvider("");
+        setTab("models");
         setOpen((value) => !value);
       }, children: [
         /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-model-name", children: (current == null ? void 0 : current.name) || (current == null ? void 0 : current.model) || sdk.T("选择模型", "Choose model") }),
@@ -85,8 +89,20 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
         if (event.key === "Escape") close(true);
       }, children: [
         /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-picker-toolbar", children: [
-          /* @__PURE__ */ jsxRuntime.jsx("input", { ref: search, type: "search", className: "gah-picker-search", value: query, placeholder: sdk.T("搜索模型或服务商", "Search models or providers"), "aria-label": sdk.T("搜索模型或服务商", "Search models or providers"), onChange: (event) => setQuery(event.target.value) }),
-          /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-picker-filters", children: [
+          extra && /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-picker-tabs", role: "tablist", children: [
+            /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", role: "tab", "aria-selected": !more, onClick: () => {
+              var _a;
+              setTab("models");
+              (_a = search.current) == null ? void 0 : _a.focus();
+            }, children: sdk.T("模型", "Models") }),
+            /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", role: "tab", "aria-selected": more, onClick: () => {
+              var _a;
+              setTab("more");
+              (_a = search.current) == null ? void 0 : _a.focus();
+            }, children: sdk.T("ACP Agent", "ACP agents") })
+          ] }),
+          /* @__PURE__ */ jsxRuntime.jsx("input", { ref: search, type: "search", className: "gah-picker-search", value: query, placeholder: searchLabel, "aria-label": searchLabel, onChange: (event) => setQuery(event.target.value) }),
+          !more && /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-picker-filters", children: [
             /* @__PURE__ */ jsxRuntime.jsxs("select", { className: "gah-picker-filter", value: filter, "aria-label": sdk.T("筛选服务商", "Filter providers"), onChange: (event) => setProvider(event.target.value), children: [
               /* @__PURE__ */ jsxRuntime.jsx("option", { value: "", children: sdk.T("全部服务商", "All providers") }),
               [...groups].map(([id, group]) => /* @__PURE__ */ jsxRuntime.jsxs("option", { value: id, children: [
@@ -104,7 +120,7 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
           ] })
         ] }),
         state.running && /* @__PURE__ */ jsxRuntime.jsx("p", { className: "gah-picker-note", children: sdk.T("运行中的更改将从下一条消息起生效", "Changes made while running apply from the next message") }),
-        /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-picker-models", children: [
+        more ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-picker-models gah-picker-more", children: /* @__PURE__ */ jsxRuntime.jsx(api.slots.Slot, { name: "web-models/picker-menu", props: { close: () => close(true), query } }) }) : /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-picker-models", children: [
           items.map((item) => /* @__PURE__ */ jsxRuntime.jsxs("button", { type: "button", className: "gah-picker-option", "data-model-id": item.id, "aria-pressed": item.id === shown, disabled: busy, onClick: () => select("/api/models/select", { id: item.id }, { model: item.id }), children: [
             /* @__PURE__ */ jsxRuntime.jsxs("span", { className: "gah-picker-option-copy", children: [
               /* @__PURE__ */ jsxRuntime.jsx("span", { children: item.name || item.model }),
@@ -114,8 +130,7 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
           ] }, item.id)),
           !items.length && /* @__PURE__ */ jsxRuntime.jsx("p", { className: "gah-picker-empty", children: sdk.T("没有匹配的模型", "No matching models") })
         ] }),
-        /* @__PURE__ */ jsxRuntime.jsx(api.slots.Slot, { name: "web-models/picker-menu", props: { close: () => close(true), query } }),
-        effort && /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-picker-effort", children: [
+        effort && !more && /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-picker-effort", children: [
           /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-picker-label", children: [
             sdk.T("推理强度", "Reasoning effort"),
             /* @__PURE__ */ jsxRuntime.jsx("small", { children: sdk.T("仅当前对话", "This chat only") })

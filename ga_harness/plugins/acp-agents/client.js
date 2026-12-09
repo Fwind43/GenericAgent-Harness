@@ -242,7 +242,7 @@
             /* @__PURE__ */ jsxRuntime.jsx(AgentIcon, { agent }),
             /* @__PURE__ */ jsxRuntime.jsx("span", { className: "acp-channel-name", children: agent.name }),
             /* @__PURE__ */ jsxRuntime.jsx("small", { className: "acp-channel-status", children: status }),
-            agent.available ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "acp-caret", "aria-hidden": "true", children: open ? "▾" : "▸" }) : null
+            agent.available ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "acp-caret", "aria-hidden": "true", children: /* @__PURE__ */ jsxRuntime.jsx("svg", { viewBox: "0 0 16 16", width: "14", height: "14", children: /* @__PURE__ */ jsxRuntime.jsx("path", { d: "M6 3.5 10.5 8 6 12.5", fill: "none", stroke: "currentColor", strokeWidth: "1.8", strokeLinecap: "round", strokeLinejoin: "round" }) }) }) : null
           ]
         }
       ),
@@ -283,7 +283,7 @@
               disabled: locked,
               onClick: () => pick(agent.id, "", effort),
               children: [
-                /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("默认模型", "Default model") }),
+                /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("跟随 Agent 默认", "Agent default") }),
                 defaultName ? /* @__PURE__ */ jsxRuntime.jsx("small", { children: defaultName }) : null
               ]
             }
@@ -357,7 +357,8 @@
       var _a, _b;
       return matchText(q, a.id, a.name) || (((_b = (_a = optionData.get(a.id)) == null ? void 0 : _a.model) == null ? void 0 : _b.options) || []).some((m) => matchText(q, m.value, m.name));
     });
-    if (!sid || !shown.length && q) return null;
+    if (!sid) return null;
+    if (!shown.length && q) return /* @__PURE__ */ jsxRuntime.jsx("p", { className: "acp-menu-empty", children: sdk.T("没有匹配的 Agent 或模型", "No matching agents or models") });
     const locked = busy || !!state.running;
     async function save(changes, done) {
       if (!sid || locked) return;
@@ -374,7 +375,7 @@
     const autoOpen = q && shown.length === 1 ? shown[0].id : null;
     return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "acp-menu", children: [
       /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "acp-menu-title", children: [
-        /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("ACP 渠道", "ACP channels") }),
+        /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("选中 Agent 后，本对话由它接管", "Picking an agent hands this chat to it") }),
         /* @__PURE__ */ jsxRuntime.jsx(
           "button",
           {
