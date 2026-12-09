@@ -1,0 +1,201 @@
+"""run-queue keeps a message's files while it waits for the running task (issue #15)."""
+import importlib.util
+import io
+import threading
+from pathlib import Path
+
+import pytest
+
+from ga_harness import uploads
+
+MAIN = Path(__file__).resolve().parents[1] / "ga_harness" / "plugins" / "run-queue" / "main.py"
+
+
+def _load():
+    spec = importlib.util.spec_from_file_location("gah_run_queue_main_test", MAIN)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class _Scope:
+    def add(self, _item):
+        pass
+
+
+class _Frontend:
+    def __init__(self):
+        self.submits = []
+
+    def submit(self, task, **kw):
+        self.submits.append((task, kw))
+        return 200, {"ok": True}
+
+    def broadcast(self, *_a):
+        pass
+
+    def snapshot(self):
+        return {}
+
+
+class _Host:
+    def __init__(self):
+        self.frontend = _Frontend()
+        self.routes = {}
+
+    def register(self, _name, **kw):
+        self.routes = kw["routes"]
+        return object()
+
+
+class _Runs:
+    def __init__(self):
+        self.active = {}
+        self.pushed = []
+
+    def active_for(self, sid):
+        return self.active.get(sid)
+
+    def register_worker_plugin(self, _name):
+        return object()
+
+    def push(self, run_id, kind, payload):
+        self.pushed.append((run_id, kind, payload))
+        return True
+
+
+class _Sessions:
+    def __init__(self, path):
+        self.path = path
+
+
+class _Ctx:
+    def __init__(self, tmp):
+        self.host, self.runs = _Host(), _Runs()
+        self.values = {"web.host": self.host, "runs": self.runs, "sessions": _Sessions(tmp / "sessions.db")}
+        self.hooks = {}
+        self.scope = _Scope()
+
+    def get(self, key):
+        return self.values.get(key)
+
+    def provide(self, key, value):
+        self.values[key] = value
+
+    def on(self, name, fn):
+        self.hooks[name] = fn
+
+    def call(self, route, body):
+        return self.host.routes[("POST", route)]({"body": body})
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    monkeypatch.setattr(uploads, "ROOT", tmp_path / "uploads")
+    mod = _load()
+    ctx = _Ctx(tmp_path)
+    mod.apply(ctx, {})
+    return mod, ctx, tmp_path
+
+
+def _upload(name, data=b"\x89PNG\r\n\x1a\nxx", mime="image/png"):
+    return uploads.save(io.BytesIO(data), len(data), name, mime)
+
+
+def _drain(ctx, sid):
+    ctx.runs.active.pop(sid, None)
+    ctx.hooks["run.finished"]({"session_id": sid, "run": {"status": "done"}})
+    for t in threading.enumerate():
+        if t.name == "run-queue-drain":
+            t.join(5)
+
+
+def test_queued_message_keeps_files_and_sends_them_after_run(env):
+    _mod, ctx, _tmp = env
+    sid = "s1"
+    ctx.runs.active[sid] = {"id": "r1"}
+    shot = _upload("shot.png")
+    code, reply = ctx.call("add", {"session_id": sid, "text": "看图", "attachments": [shot]})
+    assert code == 200 and "item" in reply and not reply.get("steered")
+    snap = ctx.hooks["web.snapshot"]({"session_id": sid})
+    assert snap["queue"][0]["attachments"] == [{"name": "shot.png", "image": True}]
+    assert ctx.host.frontend.submits == []
+
+    _drain(ctx, sid)
+    (task, kw), = ctx.host.frontend.submits
+    assert task == "看图"
+    sent = uploads.resolve(kw["attachments"])  # what the run will resolve again
+    assert [a["name"] for a in sent] == ["shot.png"] and Path(sent[0]["path"]).is_file()
+    assert ctx.hooks["web.snapshot"]({"session_id": sid})["queue"] == []
+
+
+def test_files_only_message_can_queue(env):
+    _mod, ctx, _tmp = env
+    ctx.runs.active["s1"] = {"id": "r1"}
+    doc = _upload("a.txt", b"hello", "text/plain")
+    code, _ = ctx.call("add", {"session_id": "s1", "text": "", "attachments": [doc]})
+    assert code == 200
+    item = ctx.hooks["web.snapshot"]({"session_id": "s1"})["queue"][0]
+    assert item["text"] == "" and item["attachments"] == [{"name": "a.txt", "image": False}]
+    # Text-only messages still need text.
+    code, _ = ctx.call("add", {"session_id": "s1", "text": ""})
+    assert code == 400
+
+
+def test_unknown_attachment_is_rejected(env):
+    _mod, ctx, _tmp = env
+    ctx.runs.active["s1"] = {"id": "r1"}
+    code, reply = ctx.call("add", {"session_id": "s1", "text": "x",
+                                   "attachments": [{"url": "/api/upload/20260101/" + "0" * 32 + "_x.png"}]})
+    assert code == 400 and "attachment" in reply["error"]
+
+
+def test_message_with_files_is_not_steered(env):
+    _mod, ctx, _tmp = env
+    ctx.runs.active["s1"] = {"id": "r1"}
+    code, reply = ctx.call("add", {"session_id": "s1", "text": "x", "attachments": [_upload("p.png")]})
+    item_id = reply["item"]["id"]
+    code, reply = ctx.call("steer", {"session_id": "s1", "id": item_id})
+    assert code == 409 and ctx.runs.pushed == []
+    # Auto-steer (conductor/manager chats) leaves it queued too.
+    ctx.values["global_manager.is_manager"] = lambda sid: True
+    code, reply = ctx.call("add", {"session_id": "s1", "text": "y", "attachments": [_upload("q.png")]})
+    assert code == 200 and not reply.get("steered") and ctx.runs.pushed == []
+    code, reply = ctx.call("add", {"session_id": "s1", "text": "plain"})
+    assert reply.get("steered") and len(ctx.runs.pushed) == 1
+
+
+def test_files_survive_restart_and_old_db_migrates(env):
+    mod, ctx, tmp = env
+    ctx.runs.active["s1"] = {"id": "r1"}
+    ctx.call("add", {"session_id": "s1", "text": "later", "attachments": [_upload("r.png")]})
+    again = _Ctx(tmp)
+    mod.apply(again, {})
+    item = again.hooks["web.snapshot"]({"session_id": "s1"})["queue"][0]
+    assert item["text"] == "later" and item["attachments"][0]["name"] == "r.png"
+
+    import sqlite3
+    old = tmp / "old" / "run-queue.db"
+    old.parent.mkdir()
+    with sqlite3.connect(old) as db:
+        db.execute("CREATE TABLE queue(id TEXT PRIMARY KEY, session_id TEXT NOT NULL, "
+                   "pos INTEGER NOT NULL, text TEXT NOT NULL, created REAL NOT NULL)")
+        db.execute("INSERT INTO queue VALUES('a', 's', 0, 'hi', 1.0)")
+    store = mod.Store(old)
+    assert store.load() == {"s": [{"id": "a", "text": "hi", "state": "queued", "created": 1.0}]}
+
+
+def test_send_after_stop_carries_files(env):
+    _mod, ctx, _tmp = env
+    ctx.runs.active["s1"] = {"id": "r1"}
+    _code, reply = ctx.call("add", {"session_id": "s1", "text": "go", "attachments": [_upload("s.png")]})
+    ctx.runs.active.pop("s1")
+    ctx.hooks["run.finished"]({"session_id": "s1", "run": {"status": "aborted"}})
+    for t in threading.enumerate():
+        if t.name == "run-queue-drain":
+            t.join(5)
+    assert ctx.host.frontend.submits == []
+    code, _ = ctx.call("send", {"session_id": "s1", "id": reply["item"]["id"]})
+    assert code == 200
+    (task, kw), = ctx.host.frontend.submits
+    assert task == "go" and kw["attachments"][0]["name"] == "s.png"

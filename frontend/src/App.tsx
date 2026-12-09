@@ -251,8 +251,8 @@ export function App() {
     if ((!task && !attachments.length) || host.getSnapshot().switchingSession || uploading || changing || sending || submitting.current) return;
     submitting.current = true; setSending(true); setSendFailed(null); host.notice();
     try {
-      // Plugins only carry text, so a message with attachments always goes to /api/run.
-      if (attachments.length || !(await plugins.claim(task))) {
+      // A message with attachments is only offered to plugins that keep its files (e.g. run-queue).
+      if (!(await plugins.claim(task, attachments))) {
         if (state.running) { host.notice(T('任务运行中，请稍候', 'A task is running; please wait')); return; }
         await request('/api/run', { task, session_id: state.session_id, attachments });
         if (!host.getSnapshot().connected) void host.refresh().catch(() => {});

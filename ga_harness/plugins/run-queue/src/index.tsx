@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { useHost, T, defineReact, promptDialog, type PluginAPI } from '@gah/sdk';
 
-type Item = { id: string; text: string; state: 'queued' | 'steering' };
+type QueuedFile = { name: string; image?: boolean };
+type Item = { id: string; text: string; state: 'queued' | 'steering'; attachments?: QueuedFile[] };
 
 function QueueList({ api }: { api: PluginAPI }) {
   const { state } = useHost();
@@ -33,13 +34,21 @@ function QueueList({ api }: { api: PluginAPI }) {
       {items.map(item => {
         const steering = item.state === 'steering';
         const busy = pending === item.id;
+        const files = item.attachments || [];
+        // Steering only injects text into the running turn, so items with files wait for their own run.
+        const steerable = !files.length;
         return (
           <div key={item.id} className={'gah-queue-item' + (steering ? ' steering' : '')}>
-            <div className="gah-queue-text" title={item.text}>{item.text}</div>
+            <div className="gah-queue-body">
+              {item.text && <div className="gah-queue-text" title={item.text}>{item.text}</div>}
+              {!!files.length && <div className="gah-queue-files" title={files.map(file => file.name).join('\n')}>
+                {files.map((file, index) => <span key={index} className="gah-queue-file">{(file.image ? '\u{1F5BC} ' : '\u{1F4CE} ') + file.name}</span>)}
+              </div>}
+            </div>
             <div className="gah-queue-actions">
               {steering ? <span className="gah-queue-tag">{T('\u5f15\u5bfc\u4e2d\u2026', 'Steering\u2026')}</span> : <>
                 {state.running
-                  ? <button type="button" disabled={busy} title={T('\u5728\u5f53\u524d\u4efb\u52a1\u7684\u4e0b\u4e00\u8f6e\u6ce8\u5165\uff0c\u4e0d\u6253\u65ad\u8fd0\u884c', 'Inject at the next turn without interrupting')} onClick={() => act('steer', { id: item.id })}>{T('\u5f15\u5bfc', 'Steer')}</button>
+                  ? steerable && <button type="button" disabled={busy} title={T('\u5728\u5f53\u524d\u4efb\u52a1\u7684\u4e0b\u4e00\u8f6e\u6ce8\u5165\uff0c\u4e0d\u6253\u65ad\u8fd0\u884c', 'Inject at the next turn without interrupting')} onClick={() => act('steer', { id: item.id })}>{T('\u5f15\u5bfc', 'Steer')}</button>
                   : <button type="button" disabled={busy} onClick={() => act('send', { id: item.id })}>{T('\u53d1\u9001', 'Send')}</button>}
                 <button type="button" disabled={busy} onClick={() => edit(item)}>{T('\u7f16\u8f91', 'Edit')}</button>
               </>}
@@ -53,12 +62,13 @@ function QueueList({ api }: { api: PluginAPI }) {
 }
 
 function RunQueue({ api }: { api: PluginAPI }) {
-  useEffect(() => api.intercept(async text => {
+  // Files ride along with the queued text and are submitted with it when the item runs.
+  useEffect(() => api.intercept(async (text, { attachments }) => {
     const state = api.state();
     if (!state.running || !state.session_id) return false;
-    await api.post('add', { session_id: state.session_id, text });
+    await api.post('add', { session_id: state.session_id, text, attachments: attachments.length ? attachments : undefined });
     return true;
-  }), [api]);
+  }, { attachments: true }), [api]);
   useEffect(() => api.mount('composer-top', <QueueList api={api} />), [api]);
   return null;
 }

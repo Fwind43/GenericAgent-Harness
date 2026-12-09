@@ -4,7 +4,7 @@ import { request } from './api';
 import { host, useHost } from './store';
 import { T, errorText } from './i18n';
 import { el, h, type BrowserSDK, type Cleanup, type Interceptor, type PluginAPI, type PluginSetup, type ReactPlugin, type SlotName } from './sdk';
-import type { WebManifest } from './types';
+import type { Attachment, WebManifest } from './types';
 import { Slot, bindSlots, slots } from './slots';
 
 const mountReact = (component: ReactPlugin): PluginSetup => api => {
@@ -24,7 +24,7 @@ export class PluginRuntime {
   private instances = new Map<string, Instance>();
   private definitions = new Map<string, PluginSetup>();
   private native = new Map<string, ReactPlugin>();
-  private interceptors = new Set<Interceptor>();
+  private interceptors = new Map<Interceptor, boolean>();
   private syncing = false;
   private pending: WebManifest[] | null = null;
   readonly sdk: BrowserSDK = {
@@ -86,7 +86,7 @@ export class PluginRuntime {
         if (event.plugin === m.name && event.kind === kind) guard(fn)(event.data);
       }))),
       onHost: (kind, fn) => own(host.on(kind, guard(fn))),
-      intercept: fn => { this.interceptors.add(fn); return own(() => { this.interceptors.delete(fn); }); },
+      intercept: (fn, options) => { this.interceptors.set(fn, !!options?.attachments); return own(() => { this.interceptors.delete(fn); }); },
       state: () => host.getSnapshot().state,
       setState: (state, reset) => { if (!controller.signal.aborted) { host.setState(state); if (reset) host.emit('reset', null); } },
       beginSessionSwitch: target => {
@@ -187,9 +187,11 @@ export class PluginRuntime {
       }
     } finally { this.syncing = false; }
   }
-  async claim(text: string) {
-    for (const fn of [...this.interceptors]) {
-      if (await fn(text)) return true;
+  /** Offer a composer send to plugins; a message with files only goes to interceptors that keep them. */
+  async claim(text: string, attachments: readonly Attachment[] = []) {
+    for (const [fn, files] of [...this.interceptors]) {
+      if (attachments.length && !files) continue;
+      if (await fn(text, { attachments })) return true;
     }
     return false;
   }

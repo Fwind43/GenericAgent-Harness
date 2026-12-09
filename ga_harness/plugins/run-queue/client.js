@@ -34,11 +34,16 @@
       items.map((item) => {
         const steering = item.state === "steering";
         const busy = pending === item.id;
+        const files = item.attachments || [];
+        const steerable = !files.length;
         return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-queue-item" + (steering ? " steering" : ""), children: [
-          /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-queue-text", title: item.text, children: item.text }),
+          /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-queue-body", children: [
+            item.text && /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-queue-text", title: item.text, children: item.text }),
+            !!files.length && /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-queue-files", title: files.map((file) => file.name).join("\n"), children: files.map((file, index) => /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-queue-file", children: (file.image ? "🖼 " : "📎 ") + file.name }, index)) })
+          ] }),
           /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-queue-actions", children: [
             steering ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-queue-tag", children: sdk.T("引导中…", "Steering…") }) : /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
-              state.running ? /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", disabled: busy, title: sdk.T("在当前任务的下一轮注入，不打断运行", "Inject at the next turn without interrupting"), onClick: () => act("steer", { id: item.id }), children: sdk.T("引导", "Steer") }) : /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", disabled: busy, onClick: () => act("send", { id: item.id }), children: sdk.T("发送", "Send") }),
+              state.running ? steerable && /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", disabled: busy, title: sdk.T("在当前任务的下一轮注入，不打断运行", "Inject at the next turn without interrupting"), onClick: () => act("steer", { id: item.id }), children: sdk.T("引导", "Steer") }) : /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", disabled: busy, onClick: () => act("send", { id: item.id }), children: sdk.T("发送", "Send") }),
               /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", disabled: busy, onClick: () => edit(item), children: sdk.T("编辑", "Edit") })
             ] }),
             /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "danger", disabled: busy || steering, onClick: () => act("remove", { id: item.id }), children: sdk.T("取消", "Cancel") })
@@ -48,12 +53,12 @@
     ] });
   }
   function RunQueue({ api }) {
-    react.useEffect(() => api.intercept(async (text) => {
+    react.useEffect(() => api.intercept(async (text, { attachments }) => {
       const state = api.state();
       if (!state.running || !state.session_id) return false;
-      await api.post("add", { session_id: state.session_id, text });
+      await api.post("add", { session_id: state.session_id, text, attachments: attachments.length ? attachments : void 0 });
       return true;
-    }), [api]);
+    }, { attachments: true }), [api]);
     react.useEffect(() => api.mount("composer-top", /* @__PURE__ */ jsxRuntime.jsx(QueueList, { api })), [api]);
     return null;
   }

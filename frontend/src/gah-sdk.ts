@@ -14,7 +14,7 @@ export { T, save, saved, errorText } from './i18n';
 export { Icon, Modal, PluginSlot, SettingsPanel, ViewPanel, PagePanel, PageNav, useOperation, matches, QrCode, copyText, alertDialog, confirmDialog, promptDialog } from './plugin-kit';
 export type { AskOptions } from './plugin-kit';
 export type * from './types';
-export type { PluginAPI, SlotName, Cleanup, Interceptor, PluginSetup, ReactPlugin, DomChild } from './sdk';
+export type { PluginAPI, SlotName, Cleanup, Interceptor, ClaimContext, InterceptOptions, PluginSetup, ReactPlugin, DomChild } from './sdk';
 export { ProcessLog } from './components/ChatMessage';
 export { Slot } from './slots';
 export type { SlotMap, SlotKind, SlotProps, SlotComponent, SlotsAPI } from './slots';

@@ -9,12 +9,15 @@ The queue lives on the server and is written through to ``run-queue.db`` beside
 the session database, so it survives page reloads and server restarts. Items that
 were being steered when the server stopped come back as plain queued items.
 """
+import json
 import logging
 import sqlite3
 import threading
 import time
 import uuid
 from pathlib import Path
+
+from ga_harness import uploads
 
 HERE = Path(__file__).resolve().parent
 log = logging.getLogger(__name__)
@@ -29,7 +32,9 @@ class Store:
         self.lock = threading.RLock()
         with self._db() as db:
             db.execute("CREATE TABLE IF NOT EXISTS queue(id TEXT PRIMARY KEY, session_id TEXT NOT NULL, "
-                       "pos INTEGER NOT NULL, text TEXT NOT NULL, created REAL NOT NULL)")
+                       "pos INTEGER NOT NULL, text TEXT NOT NULL, created REAL NOT NULL, attachments TEXT)")
+            if "attachments" not in {row[1] for row in db.execute("PRAGMA table_info(queue)")}:
+                db.execute("ALTER TABLE queue ADD COLUMN attachments TEXT")  # queues saved before files could wait
 
     def _db(self):
         return sqlite3.connect(self.path, timeout=10)
@@ -37,18 +42,26 @@ class Store:
     def load(self):
         queues = {}
         with self.lock, self._db() as db:
-            for item_id, sid, text, created in db.execute(
-                    "SELECT id, session_id, text, created FROM queue ORDER BY session_id, pos"):
-                queues.setdefault(sid, []).append(
-                    {"id": item_id, "text": text, "state": "queued", "created": created})
+            for item_id, sid, text, created, files in db.execute(
+                    "SELECT id, session_id, text, created, attachments FROM queue ORDER BY session_id, pos"):
+                item = {"id": item_id, "text": text, "state": "queued", "created": created}
+                try:
+                    files = json.loads(files) if files else []
+                except ValueError:
+                    files = []
+                if isinstance(files, list) and files:
+                    item["attachments"] = files
+                queues.setdefault(sid, []).append(item)
         return queues
 
     def save(self, queues):
-        rows = [(i["id"], sid, pos, i["text"], i.get("created") or time.time())
+        rows = [(i["id"], sid, pos, i["text"], i.get("created") or time.time(),
+                 json.dumps(i["attachments"]) if i.get("attachments") else None)
                 for sid, items in queues.items() for pos, i in enumerate(items)]
         with self.lock, self._db() as db:  # one transaction: replace the whole (small) table
             db.execute("DELETE FROM queue")
-            db.executemany("INSERT INTO queue(id, session_id, pos, text, created) VALUES(?,?,?,?,?)", rows)
+            db.executemany("INSERT INTO queue(id, session_id, pos, text, created, attachments) VALUES(?,?,?,?,?,?)",
+                           rows)
 
 
 def _store_path(sessions):
@@ -61,7 +74,7 @@ def apply(ctx, config):
     frontend = host.frontend
     lock = threading.RLock()
     store = Store(_store_path(sessions))
-    # session_id -> [{"id", "text", "created", "state": "queued" | "steering", "run_id"?}]
+    # session_id -> [{"id", "text", "created", "state": "queued" | "steering", "run_id"?, "attachments"?}]
     queues = store.load()
     held = set()  # sessions whose queue stopped after an aborted run
 
@@ -84,7 +97,10 @@ def apply(ctx, config):
 
     def _public(sid):
         with lock:
-            return [{"id": i["id"], "text": i["text"], "state": i["state"]} for i in queues.get(sid, [])]
+            return [{"id": i["id"], "text": i["text"], "state": i["state"],
+                     **({"attachments": [{"name": a.get("name"), "image": bool(a.get("image"))}
+                                         for a in i["attachments"]]} if i.get("attachments") else {})}
+                    for i in queues.get(sid, [])]
 
     def _persist():
         with lock:
@@ -103,8 +119,10 @@ def apply(ctx, config):
         except Exception:
             pass
 
-    def _text(body):
+    def _text(body, files=False):
         text = body.get("text")
+        if files and (text is None or text == ""):
+            return ""  # a message may be only files
         if not isinstance(text, str) or not text.strip():
             raise ValueError("text is required")
         if len(text) > MAX_TEXT:
@@ -139,18 +157,28 @@ def apply(ctx, config):
             return 200, {"ok": True, **(result or {})}
         return route
 
+    def _attachments(body):
+        # Validated now so a bad descriptor fails the send instead of the later run;
+        # only the client-facing fields are kept, the run resolves paths again.
+        files = uploads.resolve(body.get("attachments"))
+        return [{k: a[k] for k in ("name", "mime", "size", "image", "url")} for a in files]
+
     def add(body):
-        sid, text = _sid(body), _text(body)
+        sid, files = _sid(body), _attachments(body)
+        text = _text(body, bool(files))
         if runs is None or not runs.active_for(sid):
             # Nothing is running: send right away instead of queueing.
-            code, reply = frontend.submit(text, session_id=sid, source="user")
+            code, reply = frontend.submit(text, session_id=sid, source="user", attachments=files or None)
             if code >= 400:
                 raise RuntimeError(reply.get("error") or "run could not be started")
             return {"sent": True}
         item = {"id": uuid.uuid4().hex[:12], "text": text, "state": "queued", "created": time.time()}
+        if files:
+            item["attachments"] = files
         with lock:
             _items(sid).append(item)
-        if _auto_steer(sid):
+        # Steering injects text only, so a message with files waits for its own run.
+        if not files and _auto_steer(sid):
             # Conductor runs last until their tasks settle, so waiting for the run
             # to end would hold the message for a long time: hand it to the
             # running conductor at its next turn boundary instead.
@@ -175,9 +203,10 @@ def apply(ctx, config):
             return False
 
     def edit(body):
-        sid, text = _sid(body), _text(body)
+        sid = _sid(body)
         with lock:
             item = _find(sid, body.get("id"))
+            text = _text(body, bool(item.get("attachments")))
             if item["state"] != "queued":
                 raise RuntimeError("item is already being steered")
             item["text"] = text
@@ -197,6 +226,8 @@ def apply(ctx, config):
             item = _find(sid, body.get("id"))
             if item["state"] != "queued":
                 return
+            if item.get("attachments"):
+                raise RuntimeError("messages with files are sent after the current task, not steered")
             if not run:
                 raise RuntimeError("no running task to steer")
             item["state"], item["run_id"] = "steering", run["id"]
@@ -238,8 +269,8 @@ def apply(ctx, config):
             raise RuntimeError("a task is still running; steer the item instead")
         with lock:
             item = _find(sid, body.get("id"))
-            text = item["text"]
-        code, reply = frontend.submit(text, session_id=sid, source="user")
+            text, files = item["text"], item.get("attachments")
+        code, reply = frontend.submit(text, session_id=sid, source="user", attachments=files)
         if code >= 400:
             raise RuntimeError(reply.get("error") or "run could not be started")
         with lock:
@@ -271,7 +302,7 @@ def apply(ctx, config):
         if stopped:
             _publish()
             return
-        code, _reply = frontend.submit(item["text"], session_id=sid, source="user")
+        code, _reply = frontend.submit(item["text"], session_id=sid, source="user", attachments=item.get("attachments"))
         if code < 400:
             with lock:
                 held.discard(sid)

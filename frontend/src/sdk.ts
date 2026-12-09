@@ -1,10 +1,14 @@
 import type { ComponentType, ReactNode } from 'react';
-import type { HostState, Session } from './types';
+import type { Attachment, HostState, Session } from './types';
 import type { Slot, SlotsAPI } from './slots';
 
 export type SlotName = 'sidebar' | 'sidebar-foot' | 'header' | 'toolbar' | 'composer-top' | 'composer' | 'composer-menu' | 'overlay' | 'right' | 'settings' | 'view' | 'page';
 export type Cleanup = () => void;
-export type Interceptor = (text: string) => boolean | Promise<boolean>;
+/** What a composer send carries besides its text: already-uploaded attachments ([] for plain text). */
+export interface ClaimContext { readonly attachments: readonly Attachment[] }
+export type Interceptor = (text: string, context: ClaimContext) => boolean | Promise<boolean>;
+/** ``attachments: true`` also offers messages with files; the interceptor must then keep them with the text. */
+export interface InterceptOptions { attachments?: boolean }
 export type DomChild = Node | string | number | boolean | null | undefined | DomChild[];
 export interface FileRef { readonly path: string; readonly name: string; readonly ext: string; readonly kind: 'image' | 'code' | 'doc' | 'file'; readonly url: string }
 /** Return true (or a promise of true) to claim the click; otherwise the next opener / default new tab runs. */
@@ -18,7 +22,7 @@ export interface PluginAPI {
   post<T = unknown>(path?: string, body?: unknown): Promise<T>;
   on<T = unknown>(kind: string, fn: (data: T) => void): Cleanup;
   onHost<T = unknown>(kind: string, fn: (data: T) => void): Cleanup;
-  intercept(fn: Interceptor): Cleanup;
+  intercept(fn: Interceptor, options?: InterceptOptions): Cleanup;
   state(): HostState;
   setState(state: HostState, reset?: boolean): void;
   /** Show chat-navigation feedback until the returned cleanup runs; newest target wins. */
