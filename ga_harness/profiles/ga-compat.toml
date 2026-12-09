@@ -152,3 +152,8 @@ name = "swarm"
 # vision_ask tool: send local images to the current model or a mykey.py model
 [[plugins]]
 name = "vlm-tool"
+
+# ACP direct chat: bind a session to an Agent Client Protocol agent (Claude Code, Codex,
+# Antigravity, OpenCode, ...) from the model picker; Conductor can dispatch [acp:<agent>] children
+[[plugins]]
+name = "acp-agents"

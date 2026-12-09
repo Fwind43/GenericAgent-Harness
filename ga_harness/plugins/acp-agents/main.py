@@ -1,0 +1,697 @@
+"""Chat with any Agent Client Protocol (ACP) agent inside GAH sessions.
+
+A session bound to an agent sends each user message to that agent over ACP stdio
+(JSON-RPC 2.0, one message per line). The agent's ACP session id is stored per GAH
+session and resumed on the next message, so the conversation lives in the agent.
+"""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+
+DIRECT_RPC = 'acp-agents.direct'
+SLUG = r'[A-Za-z0-9][A-Za-z0-9._:/\[\]@+-]{0,255}'
+AGENTS = {
+    'claude': {'name': 'Claude Code', 'command': ['npx', '-y', '@agentclientprotocol/claude-agent-acp']},
+    'codex': {'name': 'Codex', 'command': ['npx', '-y', '@agentclientprotocol/codex-acp']},
+    'agy': {'name': 'Antigravity', 'command': ['agy', 'acp']},
+    'opencode': {'name': 'OpenCode', 'command': ['opencode', 'acp']},
+    'gemini': {'name': 'Gemini CLI', 'command': ['gemini', '--acp']},
+    'kiro': {'name': 'Kiro', 'command': ['kiro-cli', 'acp']},
+}
+CATEGORIES = {'model': 'model', 'effort': 'thought_level'}
+CATALOG_TTL = 3600
+
+
+# ---------------------------------------------------------------- agents
+
+def agents(config):
+    table = {key: dict(value) for key, value in AGENTS.items()}
+    raw = (config.get('custom_agents') or '').strip()
+    if raw:
+        try:
+            custom = json.loads(raw)
+        except ValueError as exc:
+            raise ValueError('custom_agents must be a JSON object: ' + str(exc))
+        if not isinstance(custom, dict):
+            raise ValueError('custom_agents must be a JSON object')
+        for key, value in custom.items():
+            if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,31}', key):
+                raise ValueError(f'custom agent id {key!r}: use lowercase letters, digits, - or _')
+            if value is None:
+                table.pop(key, None)
+                continue
+            if isinstance(value, list):
+                value = {'command': value}
+            command = value.get('command') if isinstance(value, dict) else None
+            if not (isinstance(command, list) and command and all(isinstance(p, str) and p for p in command)):
+                raise ValueError(f'custom agent {key!r}: "command" must be a non-empty list of strings')
+            env = value.get('env') or {}
+            if not isinstance(env, dict):
+                raise ValueError(f'custom agent {key!r}: "env" must be an object')
+            table[key] = {'name': str(value.get('name') or key), 'command': command,
+                          'env': {str(k): str(v) for k, v in env.items()}}
+    return table
+
+
+def resolve(spec):
+    """Return argv with the executable resolved, or None when it is not installed."""
+    head = os.path.expanduser(spec['command'][0])
+    path = head if os.path.isabs(head) and os.path.isfile(head) else shutil.which(head)
+    if not path and head == 'agy' and os.name == 'nt' and os.getenv('LOCALAPPDATA'):
+        candidate = Path(os.environ['LOCALAPPDATA']) / 'agy/bin/agy.exe'
+        path = str(candidate) if candidate.is_file() else None
+    return [path, *spec['command'][1:]] if path else None
+
+
+def agent_list(config):
+    return [{'id': key, 'name': spec['name'], 'available': resolve(spec) is not None,
+             'command': ' '.join(spec['command'])} for key, spec in agents(config).items()]
+
+
+# ---------------------------------------------------------------- ACP client
+
+def stop_tree(proc):
+    if proc.poll() is not None:
+        return
+    if os.name == 'nt':
+        try:
+            taskkill = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32/taskkill.exe'
+            subprocess.run([str(taskkill), '/PID', str(proc.pid), '/T', '/F'], capture_output=True,
+                           timeout=4, creationflags=subprocess.CREATE_NO_WINDOW)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    if proc.poll() is None:
+        proc.kill()
+
+
+class AcpError(RuntimeError):
+    pass
+
+
+class Acp:
+    """Minimal ACP client: one agent process, synchronous requests, callbacks for updates."""
+
+    def __init__(self, spec, cwd, timeout=600, stopped=lambda: False, on_update=None, permission='allow'):
+        argv = resolve(spec)
+        if not argv:
+            raise AcpError(f'找不到 {spec["command"][0]}：请安装 {spec["name"]} 并登录，'
+                           '或在 ACP 插件设置 custom_agents 中指定命令绝对路径。')
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith('GAH_')}
+        env.update(spec.get('env') or {})
+        self.timeout = timeout
+        self.stopped = stopped
+        self.on_update = on_update
+        self.permission = permission
+        self.session = None
+        self.mute = False
+        self.serial = 0
+        self.stderr = []
+        self.caps = {}
+        self.proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, start_new_session=os.name != 'nt',
+                                     creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+        from queue import Queue
+        self.inbox = Queue()
+        threading.Thread(target=self._read, daemon=True, name='acp-read').start()
+        threading.Thread(target=self._drain, daemon=True, name='acp-stderr').start()
+
+    def _read(self):
+        try:
+            for line in self.proc.stdout:
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue  # some agents log to stdout
+                if isinstance(msg, dict):
+                    self.inbox.put(msg)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self.inbox.put(None)
+
+    def _drain(self):
+        try:
+            for line in self.proc.stderr:
+                self.stderr.append(line.decode('utf-8', 'replace').rstrip())
+                del self.stderr[:-20]
+        except (OSError, ValueError):
+            pass
+
+    def send(self, **fields):
+        try:
+            self.proc.stdin.write((json.dumps({'jsonrpc': '2.0', **fields}) + '\n').encode())
+            self.proc.stdin.flush()
+        except (OSError, ValueError) as exc:
+            raise AcpError('agent stdin closed: ' + str(exc) + self.tail())
+
+    def tail(self):
+        lines = [line for line in self.stderr if line.strip()][-3:]
+        return ('\n' + '\n'.join(lines)) if lines else ''
+
+    def request(self, method, params, timeout=None):
+        from queue import Empty
+        self.serial += 1
+        serial = self.serial
+        self.send(id=serial, method=method, params=params)
+        limit = timeout or self.timeout
+        deadline = time.monotonic() + limit
+        cancelled = False
+        while True:
+            if self.stopped() and not cancelled:
+                cancelled = True
+                if self.session and method == 'session/prompt':
+                    self.send(method='session/cancel', params={'sessionId': self.session})
+                    deadline = time.monotonic() + 10
+                else:
+                    raise AcpError('canceled')
+            if time.monotonic() >= deadline:
+                if cancelled:
+                    raise AcpError('canceled')
+                raise AcpError(f'{method} timed out after {limit}s without progress' + self.tail())
+            try:
+                msg = self.inbox.get(timeout=.15)
+            except Empty:
+                continue
+            if msg is None:
+                self.inbox.put(None)
+                raise AcpError(f'agent exited during {method} (code {self.proc.poll()})' + self.tail())
+            op = msg.get('method')
+            if not op:
+                if msg.get('id') == serial:
+                    if 'error' in msg:
+                        err = msg['error'] or {}
+                        detail = str(err.get('message') or err)
+                        data = err.get('data')
+                        if data:
+                            detail += ' ' + (data if isinstance(data, str) else json.dumps(data, ensure_ascii=False))
+                        raise AcpError(f'{method}: {detail}')
+                    return msg.get('result') or {}
+                continue
+            body = msg.get('params') or {}
+            if not cancelled:
+                deadline = time.monotonic() + limit
+            if op == 'session/update':
+                if not self.mute and self.on_update and body.get('sessionId') == self.session:
+                    self.on_update(body.get('update') or {})
+            elif op == 'session/request_permission' and 'id' in msg:
+                self.send(id=msg['id'], result={'outcome': self.decide(body)})
+            elif 'id' in msg:
+                self.send(id=msg['id'], error={'code': -32601, 'message': 'Method not supported: ' + op})
+
+    def decide(self, body):
+        options = body.get('options') or []
+        if self.stopped():
+            return {'outcome': 'cancelled'}
+        kinds = ('allow_once', 'allow_always') if self.permission == 'allow' else ('reject_once', 'reject_always')
+        for kind in kinds:
+            choice = next((o for o in options if o.get('kind') == kind), None)
+            if choice:
+                return {'outcome': 'selected', 'optionId': choice['optionId']}
+        return {'outcome': 'cancelled'}
+
+    def initialize(self):
+        result = self.request('initialize', {
+            'protocolVersion': 1,
+            'clientCapabilities': {'fs': {'readTextFile': False, 'writeTextFile': False}, 'terminal': False},
+            'clientInfo': {'name': 'ga-harness', 'title': 'GA Harness', 'version': '0'},
+        }, timeout=min(self.timeout, 180))
+        self.caps = result.get('agentCapabilities') or {}
+        return result
+
+    def open(self, cwd, session_id=None):
+        """Resume/load session_id when supported, else create a new session. Returns (result, resumed)."""
+        params = {'cwd': cwd, 'mcpServers': []}
+        if session_id:
+            try:
+                if 'resume' in (self.caps.get('sessionCapabilities') or {}):
+                    self.session = session_id
+                    return self.request('session/resume', {'sessionId': session_id, **params}), True
+                if self.caps.get('loadSession'):
+                    self.session, self.mute = session_id, True  # load replays history; don't echo it
+                    try:
+                        return self.request('session/load', {'sessionId': session_id, **params}), True
+                    finally:
+                        self.mute = False
+            except AcpError as exc:
+                if str(exc) == 'canceled' or self.proc.poll() is not None:
+                    raise
+            self.session = None
+        result = self.request('session/new', params)
+        self.session = result.get('sessionId')
+        if not self.session:
+            raise AcpError('session/new returned no sessionId')
+        return result, False
+
+    def close(self):
+        try:
+            self.proc.stdin.close()
+        except (OSError, ValueError):
+            pass
+        try:
+            self.proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            stop_tree(self.proc)
+
+
+def options_of(result):
+    """Normalize session config to {'model': {...}, 'effort': {...}}."""
+    found = {}
+    for item in result.get('configOptions') or []:
+        if not isinstance(item, dict) or item.get('type', 'select') != 'select':
+            continue
+        for name, category in CATEGORIES.items():
+            if item.get('category') == category and name not in found:
+                values = []
+                for opt in item.get('options') or []:
+                    for entry in (opt.get('options') or [opt]):  # grouped selects
+                        if isinstance(entry, dict) and 'value' in entry:
+                            values.append({'value': str(entry['value']),
+                                           'name': str(entry.get('name') or entry['value'])})
+                found[name] = {'id': item.get('id'), 'current': str(item.get('currentValue') or ''),
+                               'options': values, 'label': item.get('name') or name}
+    models = result.get('models')
+    if 'model' not in found and isinstance(models, dict) and models.get('availableModels'):
+        found['model'] = {'id': None, 'current': str(models.get('currentModelId') or ''), 'label': 'Model',
+                          'options': [{'value': str(m.get('modelId')), 'name': str(m.get('name') or m.get('modelId'))}
+                                      for m in models['availableModels'] if m.get('modelId')]}
+    return found
+
+
+def apply_choice(client, found, name, value):
+    if not value:
+        return
+    entry = found.get(name)
+    if not entry or entry['current'] == value:
+        return  # the agent doesn't expose this option, or it is already set
+    try:
+        if entry['id'] is None:
+            client.request('session/set_model', {'sessionId': client.session, 'modelId': value}, timeout=60)
+        else:
+            client.request('session/set_config_option',
+                           {'sessionId': client.session, 'configId': entry['id'], 'value': value}, timeout=60)
+    except AcpError as exc:
+        if str(exc) == 'canceled':
+            raise
+        raise AcpError(f'无法设置{"模型" if name == "model" else "思考强度"} {value}: {exc}')
+
+
+# ---------------------------------------------------------------- catalog (web host)
+
+def catalog(config):
+    cache = {}
+    lock = threading.Lock()
+    disk = Path(tempfile.gettempdir()) / 'gah-acp-options.json'
+    try:
+        cache.update(json.loads(disk.read_text('utf-8')))
+    except (OSError, ValueError):
+        pass
+
+    def fetch(key):
+        spec = agents(config).get(key)
+        if not spec:
+            raise ValueError('Unknown agent ' + key)
+        cwd = tempfile.mkdtemp(prefix='gah-acp-probe-')
+        client = None
+        try:
+            client = Acp(spec, cwd, timeout=120)
+            client.initialize()
+            result, _ = client.open(cwd)
+            return options_of(result)
+        finally:
+            if client:
+                stop_tree(client.proc)
+            shutil.rmtree(cwd, ignore_errors=True)
+
+    def route(request):
+        key = request['query'].get('agent') or ''
+        refresh = request['query'].get('refresh') in ('1', 'true')
+        with lock:
+            hit = cache.get(key)
+        if hit and not refresh and time.time() - hit['at'] < CATALOG_TTL:
+            return hit['data']
+        try:
+            data = fetch(key)
+        except (OSError, ValueError, AcpError) as exc:
+            if hit:
+                return {**hit['data'], 'stale': str(exc)}
+            return 502, {'error': str(exc)}
+        with lock:
+            cache[key] = {'at': time.time(), 'data': data}
+            try:
+                disk.write_text(json.dumps(cache), 'utf-8')
+            except OSError:
+                pass
+        return data
+
+    return route
+
+
+# ---------------------------------------------------------------- binding store (web host)
+
+def direct_store(runs, sessions, config):
+    import sqlite3
+    from contextlib import closing
+
+    path = sessions.path.with_name(sessions.path.name + '.acp.sqlite3')
+
+    def connect():
+        return sqlite3.connect(path, timeout=5)
+
+    with runs.lock, closing(connect()) as db, db:
+        db.execute('CREATE TABLE IF NOT EXISTS direct (sid TEXT PRIMARY KEY, agent TEXT, '
+                   'acp_agent TEXT, acp_session TEXT, model TEXT, effort TEXT)')
+
+    def read(sid):
+        with closing(connect()) as db:
+            row = db.execute('SELECT agent, acp_agent, acp_session, model, effort FROM direct WHERE sid=?',
+                             (sid,)).fetchone()
+        agent, acp_agent, acp_session, model, effort = row or (None,) * 5
+        return {'agent': agent or '', 'enabled': bool(agent),
+                'acp_session': acp_session if acp_agent and acp_agent == agent else None,
+                'model': model or '', 'effort': effort or '',
+                'default_agent': config.get('default_agent') or 'claude'}
+
+    def rpc(body, call):
+        if body.get('auto'):
+            # Conductor children opt in by title: "[acp:claude] ..." or "[acp:codex:gpt-5.5] ...".
+            try:
+                title = (sessions.get(call.session_id, light=True) or {}).get('title') or ''
+            except ValueError:
+                title = ''
+            tag = re.match(r'\s*\[acp:([a-z0-9][a-z0-9_-]{0,31})(?::(' + SLUG + r'))?\]', title, re.I)
+            if tag and tag.group(1).lower() in agents(config):
+                with closing(connect()) as db, db:
+                    db.execute('INSERT OR IGNORE INTO direct(sid,agent,model) VALUES(?,?,?)',
+                               (call.session_id, tag.group(1).lower(), tag.group(2)))
+        if 'acp_session' in body:
+            value = body['acp_session']
+            if not isinstance(value, str) or not value or len(value) > 512:
+                raise ValueError('Invalid ACP session ID')
+            with closing(connect()) as db, db:
+                db.execute('UPDATE direct SET acp_session=?, acp_agent=agent WHERE sid=? AND agent IS NOT NULL',
+                           (value, call.session_id))
+        return read(call.session_id)
+
+    def route(request):
+        body = request['body'] if request['method'] == 'POST' else request['query']
+        sid = body.get('session_id')
+        if not isinstance(sid, str) or not sid:
+            return 400, {'error': 'session_id required'}
+        try:
+            sessions.get(sid, light=True)
+        except ValueError:
+            return 404, {'error': 'Unknown session'}
+        if request['method'] == 'POST':
+            changes = {k: body[k] for k in ('agent', 'model', 'effort') if k in body}
+            if not changes:
+                return 400, {'error': 'agent, model or effort required'}
+            for key, value in changes.items():
+                if not isinstance(value, str) or (value and not re.fullmatch(SLUG, value)):
+                    return 400, {'error': f'{key} must be an identifier, or empty'}
+            try:
+                known = agents(config)
+            except ValueError as exc:
+                return 400, {'error': str(exc)}
+            if changes.get('agent') and changes['agent'] not in known:
+                return 400, {'error': 'Unknown agent ' + changes['agent']}
+            with runs.lock:
+                if runs.active_for(sid):
+                    return 409, {'error': 'Wait for the current run to finish.'}
+                with closing(connect()) as db, db:
+                    db.execute('INSERT OR IGNORE INTO direct(sid) VALUES(?)', (sid,))
+                    if 'agent' in changes:
+                        old = db.execute('SELECT agent FROM direct WHERE sid=?', (sid,)).fetchone()[0]
+                        if changes['agent'] and old != changes['agent']:
+                            # Model/effort values are agent-specific. The ACP session is keyed to
+                            # acp_agent, so switching agents starts a fresh agent session.
+                            db.execute('UPDATE direct SET model=NULL, effort=NULL WHERE sid=?', (sid,))
+                        db.execute('UPDATE direct SET agent=? WHERE sid=?', (changes['agent'] or None, sid))
+                    for key in ('model', 'effort'):
+                        if key in changes:
+                            db.execute(f'UPDATE direct SET {key}=? WHERE sid=?', (changes[key] or None, sid))
+        return read(sid)
+
+    return rpc, route
+
+
+def mount_web(ctx, config):
+    runs, sessions = ctx.get('runs'), ctx.get('sessions')
+    direct_rpc, route = direct_store(runs, sessions, config)
+    ctx.scope.add(runs.register_rpc(DIRECT_RPC, direct_rpc))
+    here = Path(__file__).resolve().parent
+
+    def listing(request):
+        try:
+            return {'items': agent_list(config), 'default': config.get('default_agent') or 'claude'}
+        except ValueError as exc:
+            return 400, {'error': str(exc)}
+
+    ctx.scope.add(ctx.get('web.host').register(
+        'acp-agents', script=here / 'client.js', style=here / 'client.css',
+        routes={('GET', 'direct'): route, ('POST', 'direct'): route,
+                ('GET', 'agents'): listing, ('GET', 'options'): catalog(config)}))
+
+
+# ---------------------------------------------------------------- run (worker)
+
+def content_text(content):
+    """Flatten ACP content (block, list of tool content, diff...) to display text."""
+    if content is None:
+        return ''
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return '\n'.join(filter(None, (content_text(c) for c in content)))
+    if not isinstance(content, dict):
+        return str(content)
+    kind = content.get('type')
+    if kind == 'content':
+        return content_text(content.get('content'))
+    if kind == 'text':
+        return content.get('text') or ''
+    if kind == 'diff':
+        return (f"diff {content.get('path', '')}\n--- old\n{content.get('oldText') or ''}\n"
+                f"+++ new\n{content.get('newText') or ''}")
+    if kind in ('resource_link', 'resource'):
+        res = content.get('resource') or content
+        return res.get('text') or res.get('uri') or ''
+    if kind == 'terminal':
+        return '[terminal ' + str(content.get('terminalId', '')) + ']'
+    return json.dumps(content, ensure_ascii=False)[:4000]
+
+
+class Turn:
+    """Translate ACP session updates into GAH turn/tool/delta events."""
+
+    DONE = ('completed', 'failed')
+
+    def __init__(self, ctx, label):
+        self.ctx = ctx
+        self.label = label
+        self.turn = 1
+        self.text = []
+        self.thinking = []
+        self.tools = {}
+        self.order = []
+        self.open_tools = set()
+        self.turn_has_tools = False
+        self.started = time.monotonic()
+        self.first = None
+
+    def emit(self, event, /, **data):
+        self.ctx.emit(event, {'turn': self.turn, **data})
+
+    def start(self):
+        self.emit('turn.start')
+        self.emit('assistant.text', summary=self.label, reply='')
+
+    def close_turn(self):
+        reply = ''.join(self.text)
+        self.emit('assistant.text', summary=self.label, reply=reply, text=reply, thinking=''.join(self.thinking))
+        self.emit('turn.end')
+
+    def next_turn(self):
+        self.close_turn()
+        self.turn += 1
+        self.text, self.thinking, self.turn_has_tools = [], [], False
+        self.emit('turn.start')
+
+    def mark(self):
+        if self.first is None:
+            self.first = time.monotonic() - self.started
+
+    def update(self, update):
+        kind = update.get('sessionUpdate')
+        if kind in ('agent_message_chunk', 'agent_thought_chunk'):
+            text = content_text(update.get('content'))
+            if not text:
+                return
+            self.mark()
+            if self.turn_has_tools:
+                # GA turns are "model output, then tool calls"; output after tools starts a new turn.
+                self.finish_open()
+                self.next_turn()
+            part = 'reply' if kind == 'agent_message_chunk' else 'thinking'
+            (self.text if part == 'reply' else self.thinking).append(text)
+            self.emit('assistant.delta', part=part, text=text)
+        elif kind in ('tool_call', 'tool_call_update'):
+            self.mark()
+            self.tool(update)
+
+    def tool(self, update):
+        tid = str(update.get('toolCallId') or len(self.order))
+        tool = self.tools.get(tid)
+        if tool is None:
+            tool = self.tools[tid] = {'started': time.monotonic()}
+            self.order.append(tid)
+        for key in ('title', 'kind', 'status', 'rawInput', 'rawOutput', 'locations'):
+            if update.get(key) is not None:
+                tool[key] = update[key]
+        if update.get('content') is not None:
+            tool['content'] = content_text(update['content'])
+        if 'emitted' not in tool:
+            tool['emitted'] = True
+            self.turn_has_tools = True
+            self.open_tools.add(tid)
+            self.emit('tool.call', id='acp:' + tid, name=self.tool_name(tool), args=tool.get('rawInput') or {})
+        if tid in self.open_tools and tool.get('status') in self.DONE:
+            self.finish_tool(tid, tool['status'] == 'completed')
+
+    @staticmethod
+    def tool_name(tool):
+        return str(tool.get('title') or tool.get('kind') or 'tool')[:200]
+
+    def finish_tool(self, tid, ok):
+        tool = self.tools[tid]
+        self.open_tools.discard(tid)
+        output = tool.get('content') or ''
+        if not output and tool.get('rawOutput') is not None:
+            raw = tool['rawOutput']
+            output = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False, indent=1)
+        data = {'kind': tool.get('kind'), 'status': tool.get('status'), 'input': tool.get('rawInput'),
+                'output': output[:200000]}
+        if tool.get('locations'):
+            data['locations'] = tool['locations']
+        self.emit('tool.result', id='acp:' + tid, name=self.tool_name(tool), ok=ok,
+                  seconds=round(time.monotonic() - tool['started'], 3), data=data)
+
+    def finish_open(self):
+        for tid in list(self.open_tools):
+            self.finish_tool(tid, True)  # still running when the model moved on: report what we have
+
+    def finish(self, stop_reason, usage, error=None):
+        for tid in list(self.open_tools):
+            self.finish_tool(tid, False)
+        note = None
+        if error:
+            note = error
+        elif stop_reason and stop_reason != 'end_turn':
+            note = {'max_tokens': '已达到输出上限', 'max_turn_requests': '已达到单轮请求上限',
+                    'refusal': '模型拒绝继续', 'cancelled': '已取消'}.get(stop_reason, stop_reason)
+        if self.turn_has_tools:
+            # Conductor treats a turn with tool calls as unfinished; end with a tool-free turn.
+            self.next_turn()
+        if note:
+            note = ('\n\n' if self.text else '') + f'[{self.label}] {note}'
+            self.text.append(note)
+            self.emit('assistant.delta', part='reply', text=note)
+        usage = usage or {}
+        if usage:
+            host = {'input': usage.get('inputTokens') or 0, 'output': usage.get('outputTokens') or 0,
+                    'cache_read': usage.get('cachedReadTokens') or 0,
+                    'cache_write': usage.get('cachedWriteTokens') or 0}
+            self.emit('usage', **host)
+        self.emit('llm.timed', seconds=round(time.monotonic() - self.started, 3),
+                  ttft=None if self.first is None else round(self.first, 3))
+        self.close_turn()
+        return ''.join(self.text)
+
+
+def direct_request(ctx, config, request, nxt):
+    if request.get('source', 'user') not in ('user', 'conductor'):
+        return nxt(request)
+    bridge = ctx.get('run.host')
+    binding = bridge.call(DIRECT_RPC, {'auto': True} if request.get('source') == 'conductor' else {}, timeout=10)
+    if not binding.get('enabled'):
+        return nxt(request)
+    key = binding['agent']
+    spec = agents(config).get(key)
+    if spec is None:
+        raise RuntimeError(f'ACP agent {key!r} is not configured')
+    cwd = ctx.get('run.context').get('workspace') or os.getcwd()
+    model, effort = binding.get('model') or '', binding.get('effort') or ''
+    label = spec['name'] + (' · ' + model if model else '')
+    turn = Turn(ctx, label)
+    ctx.emit('assistant.metadata', {'model': f'acp:{key}' + (f':{model}' if model else '')})
+    turn.start()
+    timeout = max(1, min(int(config.get('timeout') or 600), 3600))
+    error, stop_reason, usage = None, None, None
+    client = None
+    try:
+        client = Acp(spec, cwd, timeout=timeout, stopped=bridge.cancelled.is_set,
+                     on_update=turn.update, permission=config.get('permission') or 'allow')
+        client.initialize()
+        result, resumed = client.open(cwd, binding.get('acp_session'))
+        if client.session != binding.get('acp_session'):
+            bridge.call(DIRECT_RPC, {'acp_session': client.session}, timeout=10)
+        found = options_of(result)
+        apply_choice(client, found, 'model', model)
+        apply_choice(client, found, 'effort', effort)
+        text = request['query']
+        if binding.get('acp_session') and not resumed:
+            text = ('[Note: the previous agent session could not be resumed; this is a fresh session '
+                    'without earlier context.]\n\n' + text)
+        response = client.request('session/prompt', {'sessionId': client.session,
+                                                      'prompt': [{'type': 'text', 'text': text}]})
+        stop_reason = response.get('stopReason')
+        usage = response.get('usage') or (response.get('_meta') or {}).get('usage')
+    except (OSError, ValueError, AcpError) as exc:
+        error = str(exc)
+    finally:
+        if client:
+            client.close()
+    reply = turn.finish(stop_reason, usage, error)
+    if error:
+        raise RuntimeError(f'{spec["name"]}: {error}')
+    return reply
+
+
+def apply(ctx, config):
+    # Declaring web.host in the manifest would keep the plugin out of run workers.
+    if ctx.has('plugin.catalog'):
+        from ga_harness.kernel.plugin import Plugin
+        view = Plugin('acp-agents.ui', mount_web, inject=['web.host', 'runs', 'sessions'])
+        ctx.scope.add(ctx.runtime.add(view, dict(config)))
+
+    if ctx.has('run.host') and ctx.has('run.context'):
+        ctx.on('agent.request', lambda request, nxt: direct_request(ctx, config, request, nxt))
+
+    def prompt(text, nxt):
+        text = nxt(text)
+        if ctx.has('ga.tools') and 'conductor_dispatch' in ctx.get('ga.tools').names():
+            try:
+                names = ', '.join(f'{k} ({v["name"]})' for k, v in agents(config).items())
+            except ValueError:
+                names = ', '.join(AGENTS)
+            text += ('\nACP agent children: when the user asks for an external coding agent (Claude Code, Codex, '
+                     'Antigravity, OpenCode, ...), dispatch with conductor_dispatch and start the child title with '
+                     '[acp:<agent>] (or [acp:<agent>:<model>] to pick its model). That child session talks to the '
+                     'agent over ACP: its objective goes verbatim to the agent in the child workspace and the '
+                     'agent\'s reply becomes the child result. Leave the dispatch model unset. Write each objective '
+                     'self-contained; use conductor_send to continue the same agent conversation. '
+                     'Agents: ' + names + '.\n')
+        return text
+
+    ctx.on('ga.system_prompt', prompt)

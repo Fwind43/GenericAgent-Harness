@@ -1,0 +1,12 @@
+.acp-controls { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
+.acp-controls select,
+.acp-controls button {
+  height: 26px; max-width: 180px; padding: 0 6px; border: 1px solid var(--border, #d0d7de);
+  border-radius: 6px; background: transparent; color: inherit; font: inherit; font-size: 12px;
+  text-overflow: ellipsis; cursor: pointer;
+}
+.acp-controls select:disabled,
+.acp-controls button:disabled { opacity: .55; cursor: default; }
+.acp-controls .acp-agent.active { border-color: var(--accent, #2f81f7); color: var(--accent, #2f81f7); }
+.acp-controls .acp-refresh { min-width: 26px; padding: 0 4px; }
+.acp-controls .acp-error { color: var(--danger, #cf222e); font-size: 12px; white-space: nowrap; }

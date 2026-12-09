@@ -1,0 +1,31 @@
+name = "acp-agents"
+version = "0.1.0"
+category = "extension"
+entry = "main:apply"
+inject = ["ga.tools?", "run.context?", "run.host?"]
+description = "Chat with ACP coding agents (Claude Code, Codex, Antigravity, OpenCode, Gemini CLI, Kiro, custom) inside GAH sessions; Conductor can dispatch [acp:<agent>] child sessions."
+description_zh = "在 GAH 会话中通过 ACP 直接与外部编码 Agent（Claude Code、Codex、Antigravity、OpenCode、Gemini CLI、Kiro 或自定义）对话；指挥家可派发 [acp:<agent>] 子会话。"
+
+[settings.default_agent]
+type = "string"
+default = "claude"
+label = "Default agent id"
+label_zh = "默认 Agent ID（claude / codex / agy / opencode / gemini / kiro 或自定义 ID）"
+
+[settings.custom_agents]
+type = "string"
+default = ""
+label = "Custom agents (JSON: {\"id\": {\"name\": \"...\", \"command\": [\"exe\", \"arg\"], \"env\": {}}}; null removes a built-in)"
+label_zh = "自定义 Agent（JSON：{\"id\": {\"name\": \"...\", \"command\": [\"可执行文件\", \"参数\"], \"env\": {}}}；值为 null 时移除内置项）"
+
+[settings.permission]
+type = "string"
+default = "allow"
+label = "Answer to agent permission requests (allow / reject)"
+label_zh = "Agent 请求权限时的自动答复（allow 放行 / reject 拒绝）"
+
+[settings.timeout]
+type = "integer"
+default = 600
+label = "ACP inactivity timeout in seconds (1–3600)"
+label_zh = "ACP 无进展超时秒数（1–3600）"
