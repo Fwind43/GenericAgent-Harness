@@ -1175,3 +1175,15 @@ def test_acp_model_named_as_agent_suggests_its_agent(harness):
     assert "did you mean" not in str(error.value) and "acp:<agent>[:<model>]" in str(error.value)
     harness.call("set_default", model="acp:agy:gemini-4-neon")
     assert harness.store.data["defaults"]["parent"]["model"] == "acp:agy:gemini-4-neon"
+
+
+def test_acp_did_you_mean_keeps_colons_in_model_ids(harness):
+    """A model id with ":" ("provider/model:tag") is still found for the hint and still dispatchable."""
+    bound = _acp_service(harness)
+    harness.services["acp.agents"]["list"] = lambda: [
+        {"id": "opencode", "name": "OpenCode", "available": True, "command": "opencode",
+         "models": ["ollama/qwen3:8b"]}]
+    with pytest.raises(ValueError, match=r"did you mean acp:opencode:ollama/qwen3:8b\?"):
+        harness.call("set_default", model="acp:ollama/qwen3:8b")
+    harness.call("set_default", model="acp:opencode:ollama/qwen3:8b")
+    assert harness.store.data["defaults"]["parent"]["model"] == "acp:opencode:ollama/qwen3:8b"

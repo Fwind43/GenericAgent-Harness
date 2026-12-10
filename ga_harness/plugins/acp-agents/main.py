@@ -73,6 +73,9 @@ def resolve(spec):
     return [path, *spec['command'][1:]] if path else None
 
 
+PROMPT_MODELS = 24  # per-agent cap in the conductor prompt; conductor_models lists them all
+
+
 def options_file():
     """The model/effort options cache shared by the picker and the conductor."""
     return Path(tempfile.gettempdir()) / 'gah-acp-options.json'
@@ -941,7 +944,9 @@ def apply(ctx, config):
             rows = []
             for key, spec in found.items():
                 models = cached_models(key)
-                rows.append(f'{key} ({spec["name"]}' + (f'; models: {", ".join(models)}' if models else '') + ')')
+                shown = ', '.join(models[:PROMPT_MODELS]) + (
+                    f', ... +{len(models) - PROMPT_MODELS} more in conductor_models' if len(models) > PROMPT_MODELS else '')
+                rows.append(f'{key} ({spec["name"]}' + (f'; models: {shown}' if models else '') + ')')
             names = '; '.join(rows)
             text += ('\nExternal coding agents (ACP): to hand a task to Claude Code, Codex, Antigravity, OpenCode '
                      '... call conductor_dispatch with model "acp:<agent>" or "acp:<agent>:<model>" - the agent id '

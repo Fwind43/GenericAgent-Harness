@@ -542,11 +542,13 @@ def apply(ctx, config):
         known = {row["id"]: row for row in service["list"]()}
         if agent not in known:
             # A bare model ("acp:gemini-4-neon") is the usual slip: point at its agent.
+            # Model ids may contain ":" ("provider/model:tag"), so also try the whole remainder.
+            wanted = {agent, value.strip()[4:].strip().lower()}
             owners = [key for key, row in known.items()
-                      if agent in (str(m).lower() for m in row.get("models") or ())]
+                      if wanted & {str(m).lower() for m in row.get("models") or ()}]
             owners.sort(key=lambda key: not known[key].get("available"))
             hint = "; did you mean " + " or ".join(
-                f"acp:{key}:{next(m for m in known[key]['models'] if str(m).lower() == agent)}"
+                f"acp:{key}:{next(m for m in known[key]['models'] if str(m).lower() in wanted)}"
                 for key in owners) + "?" if owners else ""
             raise ValueError(f"unknown ACP agent {agent!r}; agents: {', '.join(known) or 'none'}{hint} "
                              f"(format: acp:<agent>[:<model>])")
