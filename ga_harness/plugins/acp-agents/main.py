@@ -4,6 +4,7 @@ A session bound to an agent sends each user message to that agent over ACP stdio
 (JSON-RPC 2.0, one message per line). The agent's ACP session id is stored per GAH
 session and resumed on the next message, so the conversation lives in the agent.
 """
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -30,6 +31,221 @@ AGENTS = {
 }
 CATEGORIES = {'model': 'model', 'effort': 'thought_level'}
 CATALOG_TTL = 3600
+
+# Context handoff limits when switching between ACP agents and GAH native models (#21).
+HANDOFF_MAX_TURNS = 10
+HANDOFF_MAX_CHARS = 8000
+HANDOFF_USER_CHARS = 1200
+HANDOFF_REPLY_CHARS = 2000
+HANDOFF_TOOL_OUTPUT_CHARS = 180
+HANDOFF_MAX_TOOLS = 6
+
+
+# ---------------------------------------------------------------- context handoff
+
+def is_acp_model(model):
+    return isinstance(model, str) and model.startswith('acp:')
+
+
+def model_matches_agent(model, agent):
+    return isinstance(model, str) and (model == f'acp:{agent}' or model.startswith(f'acp:{agent}:'))
+
+
+def _is_completed_assistant(msg):
+    return msg.get('role') == 'assistant' and msg.get('status', 'done') == 'done'
+
+
+def _clip_text(text, limit):
+    text = (text or '').strip()
+    if not limit or len(text) <= limit:
+        return text
+    return text[:limit].rstrip() + ' ... [truncated]'
+
+
+def _message_digest(msg):
+    raw = json.dumps(msg, ensure_ascii=False, sort_keys=True, default=str).encode('utf-8', 'surrogatepass')
+    return hashlib.blake2b(raw, digest_size=8).hexdigest()
+
+
+def _tool_output_summary(tool):
+    name = str(tool.get('name') or 'tool').strip()[:120]
+    if tool.get('ok') is False:
+        status = 'failed'
+    elif tool.get('status') == 'done':
+        status = 'ok'
+    else:
+        status = str(tool.get('status') or '')
+    data = tool.get('data')
+    out = ''
+    if isinstance(data, dict):
+        for key in ('output', 'text', 'result', 'error'):
+            val = data.get(key)
+            if val is not None and val != '':
+                out = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False, default=str)
+                break
+        if not out:
+            extra = {k: v for k, v in data.items() if k not in ('kind', 'status', 'input', 'locations') and v not in (None, '')}
+            if extra:
+                out = json.dumps(extra, ensure_ascii=False, default=str)
+    elif isinstance(data, str):
+        out = data
+    elif data is not None:
+        out = json.dumps(data, ensure_ascii=False, default=str)
+    preview = ' '.join(out.split())
+    if len(preview) > HANDOFF_TOOL_OUTPUT_CHARS:
+        preview = preview[:HANDOFF_TOOL_OUTPUT_CHARS].rstrip() + '...'
+    tag = f'{name} ({status})' if status else name
+    return f'  - [tool] {tag}: {preview}' if preview else f'  - [tool] {tag}'
+
+
+def _assistant_parts(msg):
+    turns = msg.get('turns')
+    if isinstance(turns, list) and turns:
+        replies, tools = [], []
+        for turn in turns:
+            if not isinstance(turn, dict):
+                continue
+            reply = (turn.get('reply') or '').strip()
+            if reply:
+                replies.append(reply)
+            for tool in turn.get('tools') or ():
+                if isinstance(tool, dict):
+                    tools.append(_tool_output_summary(tool))
+        joined = '\n\n'.join(replies)
+        if not joined and not tools:
+            joined = (msg.get('text') or '').strip()
+        return joined, tools
+    return (msg.get('text') or '').strip(), []
+
+
+def _user_text(msg):
+    src = msg.get('source')
+    label = f'User ({src})' if isinstance(src, str) and src and src != 'user' else 'User'
+    text = (msg.get('text') or '').strip()
+    atts = [str(a.get('name') or 'file') for a in (msg.get('attachments') or ()) if isinstance(a, dict)]
+    if atts:
+        note = '[attachments: ' + ', '.join(atts[:8]) + (f', +{len(atts) - 8}' if len(atts) > 8 else '') + ']'
+        text = f'{text}\n{note}' if text else note
+    return label, _clip_text(text, HANDOFF_USER_CHARS)
+
+
+def format_handoff(messages, *, acp_only=False, header='Prior conversation',
+                   max_turns=HANDOFF_MAX_TURNS, max_chars=HANDOFF_MAX_CHARS):
+    """Render prior session messages into a compact handoff block bounded by turns and chars."""
+    pairs = []
+    pending_user = None
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get('role')
+        if role == 'user':
+            pending_user = msg
+        elif role == 'assistant':
+            pairs.append((pending_user, msg))
+            pending_user = None
+
+    entries = []
+    for user_msg, asst_msg in pairs:
+        if acp_only and not is_acp_model(asst_msg.get('model')):
+            continue
+        reply, tools = _assistant_parts(asst_msg)
+        if not reply and not tools:
+            continue
+        lines = []
+        if user_msg is not None:
+            ulabel, utext = _user_text(user_msg)
+            if utext:
+                lines.append(f'{ulabel}: {utext}')
+        model = (asst_msg.get('model') or '').strip()
+        alabel = f'Assistant ({model})' if model else 'Assistant'
+        status = asst_msg.get('status')
+        suffix = f' [{status}]' if status in ('error', 'aborted', 'interrupted') else ''
+        clipped_reply = _clip_text(reply, HANDOFF_REPLY_CHARS)
+        lines.append(f'{alabel}{suffix}: {clipped_reply}' if clipped_reply else f'{alabel}{suffix}:')
+        if tools:
+            shown = tools[:HANDOFF_MAX_TOOLS]
+            if len(tools) > HANDOFF_MAX_TOOLS:
+                shown = [*shown, f'  - ... (+{len(tools) - HANDOFF_MAX_TOOLS} more tool calls)']
+            lines.extend(shown)
+        entries.append('\n'.join(lines))
+
+    if not entries:
+        return ''
+
+    total = len(entries)
+    recent = entries[-max_turns:] if max_turns and total > max_turns else entries
+    kept = []
+    used = 0
+    for entry in reversed(recent):
+        cost = len(entry) + (2 if kept else 0)
+        if kept and max_chars and used + cost > max_chars:
+            break
+        if not kept and max_chars and len(entry) > max_chars:
+            entry = entry[:max_chars].rstrip() + ' ... [truncated]'
+            cost = len(entry)
+        kept.append(entry)
+        used += cost
+    kept.reverse()
+
+    omitted = total - len(kept)
+    body = '\n\n'.join(kept)
+    if omitted > 0:
+        body = f'(... {omitted} earlier turn(s) omitted)\n\n' + body
+    return f'[{header}]\n{body}\n[/Prior conversation]\n\n'
+
+
+def _transcript_messages(sessions, sid):
+    try:
+        if hasattr(sessions, 'transcript'):
+            record = sessions.transcript(sid)
+        elif hasattr(sessions, 'get'):
+            record = sessions.get(sid)
+        else:
+            return []
+    except (ValueError, KeyError, LookupError):
+        return []
+    msgs = (record or {}).get('messages') or []
+    return [m for m in msgs if isinstance(m, dict)]
+
+
+def _split_prior(all_messages, current_run_id):
+    if current_run_id:
+        for i, msg in enumerate(all_messages):
+            if msg.get('run_id') == current_run_id:
+                return all_messages[:i], True
+    if all_messages and all_messages[-1].get('role') == 'assistant' and all_messages[-1].get('status') == 'running':
+        cut = len(all_messages) - 1
+        if cut > 0 and all_messages[cut - 1].get('role') == 'user':
+            # Same in-progress pair if run_id matches or neither has run_id.
+            if all_messages[cut - 1].get('run_id') == all_messages[cut].get('run_id'):
+                cut -= 1
+        return all_messages[:cut], False
+    return list(all_messages), False
+
+
+def _watermark_start(prior, mark):
+    if not mark:
+        return 0
+    last_count, last_run_id, last_digest = mark
+    if last_run_id:
+        for i in range(len(prior) - 1, -1, -1):
+            if prior[i].get('run_id') == last_run_id:
+                return i + 1
+        return 0
+    if last_count and 0 < last_count <= len(prior):
+        if not last_digest or _message_digest(prior[last_count - 1]) == last_digest:
+            return last_count
+    return 0
+
+
+def _cursor_for(prior, current_run_id, has_current):
+    if has_current and current_run_id:
+        return {'run_id': str(current_run_id), 'count': 0, 'digest': ''}
+    if prior:
+        last = prior[-1]
+        rid = last.get('run_id') if isinstance(last.get('run_id'), str) else ''
+        return {'run_id': rid, 'count': len(prior), 'digest': '' if rid else _message_digest(last)}
+    return {'run_id': '', 'count': 0, 'digest': ''}
 
 
 # ---------------------------------------------------------------- agents
@@ -406,6 +622,77 @@ def direct_store(runs, sessions, config):
         # One-off "@agent" messages keep their own agent conversation per (session, agent).
         db.execute('CREATE TABLE IF NOT EXISTS mention (sid TEXT, agent TEXT, acp_session TEXT, '
                    'PRIMARY KEY (sid, agent))')
+        # Per-target context handoff watermark so each missed slice is injected at most once
+        # across restarts (#21). Targets: "ga" or "acp:<agent>:<acp_session>".
+        db.execute('CREATE TABLE IF NOT EXISTS handoff (sid TEXT NOT NULL, target TEXT NOT NULL, '
+                   'last_count INTEGER NOT NULL DEFAULT 0, last_run_id TEXT NOT NULL DEFAULT "", '
+                   'last_digest TEXT NOT NULL DEFAULT "", PRIMARY KEY (sid, target))')
+
+    def read_mark(sid, target):
+        with closing(connect()) as db:
+            return db.execute(
+                'SELECT last_count, last_run_id, last_digest FROM handoff WHERE sid=? AND target=?',
+                (sid, target),
+            ).fetchone()
+
+    def write_mark(sid, target, cursor):
+        if not isinstance(target, str) or not target or len(target) > 600 or not isinstance(cursor, dict):
+            raise ValueError('Invalid handoff ack')
+        count = int(cursor.get('count') or 0)
+        run_id = str(cursor.get('run_id') or '')[:128]
+        digest = str(cursor.get('digest') or '')[:64]
+        with closing(connect()) as db, db:
+            db.execute(
+                'INSERT OR REPLACE INTO handoff(sid,target,last_count,last_run_id,last_digest) '
+                'VALUES(?,?,?,?,?)',
+                (sid, target, count, run_id, digest),
+            )
+
+    def ga_handoff(sid, current_run_id):
+        all_msgs = _transcript_messages(sessions, sid)
+        prior, has_current = _split_prior(all_msgs, current_run_id)
+        if not prior:
+            return None
+        last_ga = 0
+        for i in range(len(prior) - 1, -1, -1):
+            if _is_completed_assistant(prior[i]) and not is_acp_model(prior[i].get('model')):
+                last_ga = i + 1
+                break
+        mark_start = _watermark_start(prior, read_mark(sid, 'ga'))
+        tail = prior[max(last_ga, mark_start):]
+        text = format_handoff(
+            tail, acp_only=True,
+            header='Prior conversation from ACP agent(s) in this session — continue seamlessly from here',
+        )
+        if not text:
+            return None
+        return {'target': 'ga', 'text': text, 'cursor': _cursor_for(prior, current_run_id, has_current)}
+
+    def acp_handoff(sid, current_run_id, agent, acp_session, *, resumed, resume_failed):
+        target = f'acp:{agent}:{acp_session}'
+        all_msgs = _transcript_messages(sessions, sid)
+        prior, has_current = _split_prior(all_msgs, current_run_id)
+        cursor = _cursor_for(prior, current_run_id, has_current)
+        if not prior:
+            return {'target': target, 'text': '', 'cursor': cursor}
+        if not resumed:
+            start = 0
+            if resume_failed:
+                header = ('Note: the previous agent session could not be resumed; this is a fresh session. '
+                          'Below is a summary of recent conversation in this GAH session')
+            else:
+                header = 'Prior conversation in this GAH session before switching to this agent — continue seamlessly from here'
+        else:
+            last_agent = 0
+            for i in range(len(prior) - 1, -1, -1):
+                if _is_completed_assistant(prior[i]) and model_matches_agent(prior[i].get('model'), agent):
+                    last_agent = i + 1
+                    break
+            mark_start = _watermark_start(prior, read_mark(sid, target))
+            start = max(last_agent, mark_start)
+            header = 'Conversation in this GAH session since your last reply — continue seamlessly from here'
+        text = format_handoff(prior[start:], acp_only=False, header=header)
+        return {'target': target, 'text': text, 'cursor': cursor}
 
     def read(sid):
         with closing(connect()) as db:
@@ -418,7 +705,13 @@ def direct_store(runs, sessions, config):
                 'default_agent': config.get('default_agent') or 'claude'}
 
     def rpc(body, call):
+        body = body if isinstance(body, dict) else {}
         sid = call.session_id
+        run_id = getattr(call, 'run_id', '') or ''
+        if 'handoff_ack' in body:
+            ack = body['handoff_ack'] or {}
+            write_mark(sid, ack.get('target'), ack.get('cursor'))
+            return {'ok': True}
         mention = body.get('mention')
         bound = read(sid)
         if mention and mention != bound['agent']:
@@ -433,8 +726,16 @@ def direct_store(runs, sessions, config):
                                (sid, mention, value))
                 row = db.execute('SELECT acp_session FROM mention WHERE sid=? AND agent=?',
                                  (sid, mention)).fetchone()
-            return {'agent': mention, 'enabled': True, 'mention': True,
-                    'acp_session': row[0] if row else None, 'model': '', 'effort': ''}
+            out = {'agent': mention, 'enabled': True, 'mention': True,
+                   'acp_session': row[0] if row else None, 'model': '', 'effort': ''}
+            req_handoff = body.get('handoff')
+            if isinstance(req_handoff, dict) and req_handoff.get('acp_session'):
+                out['handoff'] = acp_handoff(
+                    sid, run_id, mention, str(req_handoff['acp_session']),
+                    resumed=bool(req_handoff.get('resumed')),
+                    resume_failed=bool(req_handoff.get('resume_failed')),
+                )
+            return out
         if 'acp_session' in body:
             value = body['acp_session']
             if not isinstance(value, str) or not value or len(value) > 512:
@@ -443,6 +744,17 @@ def direct_store(runs, sessions, config):
                 db.execute('UPDATE direct SET acp_session=?, acp_agent=agent WHERE sid=? AND agent IS NOT NULL',
                            (value, sid))
             bound = read(sid)
+        req_handoff = body.get('handoff')
+        if isinstance(req_handoff, dict) and req_handoff.get('acp_session'):
+            agent_id = str(req_handoff.get('agent') or bound.get('agent') or '')
+            if agent_id:
+                bound['handoff'] = acp_handoff(
+                    sid, run_id, agent_id, str(req_handoff['acp_session']),
+                    resumed=bool(req_handoff.get('resumed')),
+                    resume_failed=bool(req_handoff.get('resume_failed')),
+                )
+        elif not bound['enabled']:
+            bound['handoff'] = ga_handoff(sid, run_id)
         return bound
 
     def route(request):
@@ -870,6 +1182,15 @@ def direct_request(ctx, config, request, nxt):
     ask = {'mention': mention.group(1).lower()} if mention else {}
     binding = bridge.call(DIRECT_RPC, ask, timeout=10)
     if not binding.get('enabled'):
+        handoff = binding.get('handoff')
+        if isinstance(handoff, dict) and handoff.get('text'):
+            reply = nxt({**request, 'query': handoff['text'] + query})
+            try:
+                bridge.call(DIRECT_RPC, {'handoff_ack': {
+                    'target': handoff['target'], 'cursor': handoff['cursor']}}, timeout=10)
+            except Exception:
+                pass
+            return reply
         return nxt(request)
     key = binding['agent']
     spec = agents(config).get(key)
@@ -902,8 +1223,13 @@ def direct_request(ctx, config, request, nxt):
         ga_on = bool(config.get('ga_tools', True) and root is not None and (root / 'ga.py').is_file())
         tools = ga_tools_server(root if ga_on else None, cwd, server)
         result, resumed = client.open(cwd, binding.get('acp_session'), [tools] if tools else [])
+        resume_failed = bool(binding.get('acp_session') and not resumed)
+        after_ask = {**ask, 'handoff': {'agent': key, 'acp_session': client.session,
+                                        'resumed': resumed, 'resume_failed': resume_failed}}
         if client.session != binding.get('acp_session'):
-            bridge.call(DIRECT_RPC, {**ask, 'acp_session': client.session}, timeout=10)
+            after_ask['acp_session'] = client.session
+        after = bridge.call(DIRECT_RPC, after_ask, timeout=10)
+        handoff = after.get('handoff') if isinstance(after, dict) else None
         found = options_of(result)
         apply_choice(client, found, 'model', model)
         apply_choice(client, found, 'effort', effort)
@@ -911,7 +1237,9 @@ def direct_request(ctx, config, request, nxt):
         if shown and shown != effort:
             ctx.emit('assistant.metadata', {**display, 'reasoning_effort': shown})
         text = query
-        if binding.get('acp_session') and not resumed:
+        if isinstance(handoff, dict) and handoff.get('text'):
+            text = handoff['text'] + text
+        elif resume_failed:
             text = ('[Note: the previous agent session could not be resumed; this is a fresh session '
                     'without earlier context.]\n\n' + text)
         if not resumed and config.get('ga_memory', True):
@@ -925,6 +1253,12 @@ def direct_request(ctx, config, request, nxt):
                                                       'prompt': [{'type': 'text', 'text': text}]})
         stop_reason = response.get('stopReason')
         usage = response.get('usage') or (response.get('_meta') or {}).get('usage')
+        if isinstance(handoff, dict) and handoff.get('target') and stop_reason != 'cancelled':
+            try:
+                bridge.call(DIRECT_RPC, {'handoff_ack': {
+                    'target': handoff['target'], 'cursor': handoff['cursor']}}, timeout=10)
+            except Exception:
+                pass
     except (OSError, ValueError, AcpError) as exc:
         error = str(exc)
     finally:
