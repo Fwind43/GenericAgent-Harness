@@ -90,3 +90,45 @@ def test_tool_data_field_args_and_both():
     status, body = main.WebFrontend.tool_data(host, dict(q, field=["both"]))
     assert status == 200 and body["args"] == args and body["data"] == "ok"
     assert main.WebFrontend.tool_data(host, dict(q, field=["nope"]))[0] == 400
+
+
+def test_session_select_broadcasts_lightweight_event_not_full_snapshot(tmp_path):
+    """Goal 4: POST /api/sessions action=select returns full snapshot over HTTP and sends only metadata over SSE."""
+    from ga_harness.sessions import Sessions
+    from tests.test_sessions import agent
+    from tests.test_ui_web import _open_sse, _read_event, _req, _start, _wait_idle
+
+    rt, fe, off, base = _start(tmp_path)
+    fe.sessions = Sessions(agent(), tmp_path / "sessions.sqlite3")
+    first = fe.sessions.current()["id"]
+    try:
+        assert _req(base + "api/run", {"task": "hello"})[0] == 202
+        _wait_idle(base)
+        code, second = _req(base + "api/sessions", {"action": "new"})
+        assert code == 200 and second["session_id"] != first
+
+        sse, first_ev = _open_sse(base)
+        assert first_ev == b"event: snapshot"
+        sse.readline(); sse.readline()
+        try:
+            code, selected = _req(base + "api/sessions", {"action": "select", "id": first})
+            assert code == 200
+            assert selected["session_id"] == first
+            assert len(selected["messages"]) == 2
+            kind, payload = _read_event(sse)
+            assert kind == b"event: session.selected"
+            assert payload["session_id"] == first
+            assert payload["_snapshot_id"] == selected["_snapshot_id"]
+            assert isinstance(payload["sessions"], list) and len(payload["sessions"]) == 2
+            assert "messages" not in payload
+
+            # Non-select actions still broadcast a full snapshot.
+            assert _req(base + "api/sessions", {"action": "rename", "id": first, "title": "renamed"})[0] == 200
+            kind2, payload2 = _read_event(sse)
+            assert kind2 == b"event: snapshot"
+            assert payload2["session_id"] == first and "messages" in payload2
+        finally:
+            sse.close()
+    finally:
+        off()
+        rt.dispose()

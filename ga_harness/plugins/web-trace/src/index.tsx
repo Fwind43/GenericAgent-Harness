@@ -89,7 +89,7 @@ export function buildTrace(messages: Message[]): TraceRun[] {
       pushNotes(turn.turn);
     }
     if (message.error) push({ key: index + ':err', lane: 'model', kind: 'error', text: line(message.error), failed: true, detail: message.error });
-    else if (message.text && message.text.trim() !== lastReply.trim()) push({
+    else if (message.text && (message.text_lazy || message.text.trim() !== lastReply.trim())) push({
       key: index + ':out', lane: 'model', kind: 'output', text: line(message.text),
       detail: message.text + (message.text_lazy ? '…' : ''),
       ...(message.text_lazy ? { lazyOutput: { index, chars: message.text_chars } } : {}),

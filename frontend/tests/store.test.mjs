@@ -238,3 +238,37 @@ test('visibility wake refreshes state immediately while a run is active', async 
   assert.equal(store.getSnapshot().state.running, false);
   off();
 });
+
+test('session.selected updates sessions without switching another parallel tab or refetching', () => {
+  const { store, source, off } = connect();
+  store.setState(state('a', { parallel_runs: true, sessions: [{ id: 'a', title: 'A' }, { id: 'b', title: 'B', unread: true }] }));
+  source.emit('session.selected', {
+    session_id: 'b',
+    sessions: [{ id: 'a', title: 'A' }, { id: 'b', title: 'B', unread: false }],
+    _snapshot_id: 'snap-b',
+  });
+  tick(250);
+  assert.equal(requests.length, 0);
+  assert.equal(store.getSnapshot().state.session_id, 'a');
+  assert.equal(store.getSnapshot().state.sessions[1].unread, false);
+  off();
+});
+
+test('session.selected refreshes in non-parallel mode unless already switching to that chat', async () => {
+  const { store, source, off } = connect();
+  store.setState(state('a', { parallel_runs: false, sessions: [{ id: 'a', title: 'A' }, { id: 'b', title: 'B' }] }));
+  // Already switching to b: do not queue a duplicate refresh.
+  const finish = store.beginSessionSwitch({ id: 'b', title: 'B' });
+  source.emit('session.selected', { session_id: 'b', sessions: [{ id: 'a', title: 'A' }, { id: 'b', title: 'B' }], _snapshot_id: 'snap-1' });
+  tick(250);
+  assert.equal(requests.length, 0);
+  finish();
+  // Another client selects c: non-parallel tab queues a refresh.
+  source.emit('session.selected', { session_id: 'c', sessions: [{ id: 'a', title: 'A' }, { id: 'c', title: 'C' }], _snapshot_id: 'snap-2' });
+  tick(250);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, '/api/state');
+  await answer(0, state('c', { parallel_runs: false }));
+  assert.equal(store.getSnapshot().state.session_id, 'c');
+  off();
+});

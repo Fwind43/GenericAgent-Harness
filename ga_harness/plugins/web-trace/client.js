@@ -97,7 +97,7 @@ var GAHPlugin_web_trace = (function(exports, jsxRuntime, react, sdk) {
         pushNotes(turn.turn);
       }
       if (message.error) push({ key: index + ":err", lane: "model", kind: "error", text: line(message.error), failed: true, detail: message.error });
-      else if (message.text && message.text.trim() !== lastReply.trim()) push({
+      else if (message.text && (message.text_lazy || message.text.trim() !== lastReply.trim())) push({
         key: index + ":out",
         lane: "model",
         kind: "output",
