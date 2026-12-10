@@ -1142,3 +1142,36 @@ def test_reflect_runner_outer_guard_writes_traceback(tmp_path):
                           timeout=30)
     assert proc.returncode == 1
     assert "reflect runner crashed" in proc.stderr and "Traceback" in proc.stderr
+
+
+def _acp_service(harness):
+    bound = []
+    harness.services["acp.agents"] = {
+        "list": lambda: [
+            {"id": "agy", "name": "Antigravity", "available": True, "command": "agy",
+             "models": ["gemini-4-neon", "claude-sonnet-5-5-low"]},
+            {"id": "gemini", "name": "Gemini CLI", "available": False, "command": "gemini", "models": []},
+        ],
+        "bind": lambda sid, **changes: bound.append((sid, changes)),
+        "binding": lambda sid: {},
+    }
+    return bound
+
+
+def test_models_lists_each_acp_agents_models(harness):
+    """Issue #18: conductor_models shows acp:<agent>:<model> names, not just agents."""
+    _acp_service(harness)
+    agents = {a["model"]: a for a in harness.call("models")["acp_agents"]}
+    assert agents["acp:agy"]["models"] == ["acp:agy:gemini-4-neon", "acp:agy:claude-sonnet-5-5-low"]
+    assert agents["acp:gemini"]["models"] == []
+
+
+def test_acp_model_named_as_agent_suggests_its_agent(harness):
+    _acp_service(harness)
+    with pytest.raises(ValueError, match=r"did you mean acp:agy:gemini-4-neon\?"):
+        harness.call("set_default", model="acp:gemini-4-neon")
+    with pytest.raises(ValueError) as error:
+        harness.call("set_default", model="acp:nope")
+    assert "did you mean" not in str(error.value) and "acp:<agent>[:<model>]" in str(error.value)
+    harness.call("set_default", model="acp:agy:gemini-4-neon")
+    assert harness.store.data["defaults"]["parent"]["model"] == "acp:agy:gemini-4-neon"

@@ -541,7 +541,15 @@ def apply(ctx, config):
             raise ValueError("ACP agents are unavailable: enable the acp-agents plugin")
         known = {row["id"]: row for row in service["list"]()}
         if agent not in known:
-            raise ValueError(f"unknown ACP agent {agent!r}; agents: {', '.join(known) or 'none'}")
+            # A bare model ("acp:gemini-4-neon") is the usual slip: point at its agent.
+            owners = [key for key, row in known.items()
+                      if agent in (str(m).lower() for m in row.get("models") or ())]
+            owners.sort(key=lambda key: not known[key].get("available"))
+            hint = "; did you mean " + " or ".join(
+                f"acp:{key}:{next(m for m in known[key]['models'] if str(m).lower() == agent)}"
+                for key in owners) + "?" if owners else ""
+            raise ValueError(f"unknown ACP agent {agent!r}; agents: {', '.join(known) or 'none'}{hint} "
+                             f"(format: acp:<agent>[:<model>])")
         if not known[agent].get("available"):
             raise ValueError(f"ACP agent {agent!r} is not installed on this machine "
                              f"({known[agent].get('command')})")
@@ -1170,7 +1178,9 @@ def apply(ctx, config):
         return {"models": [{"key": r.get("key"), "name": r["name"], "model": r.get("model"),
                             "provider": r.get("provider")} for r in rows] if rows is not None else None,
                 "efforts": list(EFFORTS),
-                "acp_agents": [{"model": "acp:" + a["id"], "name": a["name"], "available": a.get("available")}
+                "acp_agents": [{"model": "acp:" + a["id"], "name": a["name"], "available": a.get("available"),
+                                # "acp:<agent>:<model>" names; empty until the agent's models were probed
+                                "models": [f"acp:{a['id']}:{m}" for m in a.get("models") or ()]}
                                for a in (_acp() or {"list": list})["list"]()],
                 "conductor": view(own_model, own_effort),
                 "default": view(_stored(default), default.get("effort")),

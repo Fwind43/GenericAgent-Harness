@@ -73,9 +73,26 @@ def resolve(spec):
     return [path, *spec['command'][1:]] if path else None
 
 
+def options_file():
+    """The model/effort options cache shared by the picker and the conductor."""
+    return Path(tempfile.gettempdir()) / 'gah-acp-options.json'
+
+
+def cached_models(key):
+    """Model ids an agent offered when last probed (picker options cache), or [].
+    Never probes: a stale list is still the best hint for naming acp:<agent>:<model>."""
+    try:
+        hit = json.loads(options_file().read_text('utf-8')).get(key) or {}
+        options = ((hit.get('data') or {}).get('model') or {}).get('options') or []
+        return [str(opt['value']) for opt in options if isinstance(opt, dict) and opt.get('value')]
+    except (OSError, ValueError, AttributeError, TypeError):
+        return []
+
+
 def agent_list(config):
     return [{'id': key, 'name': spec['name'], 'available': resolve(spec) is not None,
-             'command': ' '.join(spec['command'])} for key, spec in agents(config).items()]
+             'command': ' '.join(spec['command']), 'models': cached_models(key)}
+            for key, spec in agents(config).items()]
 
 
 # ---------------------------------------------------------------- ACP client
@@ -315,7 +332,7 @@ def apply_choice(client, found, name, value):
 def catalog(config):
     cache = {}
     lock = threading.Lock()
-    disk = Path(tempfile.gettempdir()) / 'gah-acp-options.json'
+    disk = options_file()
     try:
         cache.update(json.loads(disk.read_text('utf-8')))
     except (OSError, ValueError):
@@ -918,12 +935,20 @@ def apply(ctx, config):
         text = nxt(text)
         if ctx.has('ga.tools') and 'conductor_dispatch' in ctx.get('ga.tools').names():
             try:
-                names = ', '.join(f'{k} ({v["name"]})' for k, v in agents(config).items())
+                found = agents(config)
             except ValueError:
-                names = ', '.join(AGENTS)
+                found = AGENTS
+            rows = []
+            for key, spec in found.items():
+                models = cached_models(key)
+                rows.append(f'{key} ({spec["name"]}' + (f'; models: {", ".join(models)}' if models else '') + ')')
+            names = '; '.join(rows)
             text += ('\nExternal coding agents (ACP): to hand a task to Claude Code, Codex, Antigravity, OpenCode '
-                     '... call conductor_dispatch with model "acp:<agent>" (or "acp:<agent>:<agent model>"); '
-                     'conductor_models lists them under acp_agents. That child talks to the agent: its objective '
+                     '... call conductor_dispatch with model "acp:<agent>" or "acp:<agent>:<model>" - the agent id '
+                     'always comes first, then one of that agent\'s own models (e.g. "acp:agy:gemini-4-neon" runs '
+                     'gemini-4-neon in Antigravity; "acp:gemini-4-neon" is wrong, it names no agent). '
+                     'conductor_models lists them under acp_agents with each agent\'s models. '
+                     'That child talks to the agent: its objective '
                      'goes verbatim to the agent in the child workspace and the agent\'s reply becomes the child '
                      'result, so write each objective self-contained; conductor_send continues the same agent '
                      'conversation. Agents: ' + names + '.\n')

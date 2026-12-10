@@ -91,3 +91,17 @@ def test_bridge_rejects_bad_token(acp):
 ])
 def test_tool_titles_normalise_to_conductor_names(acp, title, name):
     assert acp.Turn.tool_name({"title": title}) == name
+
+
+def test_agent_list_carries_cached_models(acp, tmp_path, monkeypatch):
+    """Issue #18: the conductor names acp:<agent>:<model> from the picker's options cache."""
+    cache = tmp_path / "options.json"
+    monkeypatch.setattr(acp, "options_file", lambda: cache)
+    assert all(row["models"] == [] for row in acp.agent_list({}))  # no cache yet: no probing
+    cache.write_text(json.dumps({"agy": {"at": 0, "data": {"model": {"options": [
+        {"value": "gemini-4-neon", "name": "Gemini"}, {"value": "claude-sonnet-5-5-low"}]}}}}), "utf-8")
+    rows = {row["id"]: row for row in acp.agent_list({})}
+    assert rows["agy"]["models"] == ["gemini-4-neon", "claude-sonnet-5-5-low"]
+    assert rows["claude"]["models"] == []
+    cache.write_text("not json", "utf-8")
+    assert acp.cached_models("agy") == []
