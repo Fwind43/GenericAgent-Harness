@@ -1,8 +1,11 @@
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export type Status = 'running' | 'done' | 'error' | 'aborted' | 'interrupted';
 export interface Usage { calls?: number; input?: number; output?: number; cache_read?: number; cache_write?: number }
-/** A long result arrives as a preview string: ``data_lazy`` is set, ``data_chars`` is the full length and /api/tool-data serves the rest. */
-export interface ToolCall { id?: string; name: string; args?: Json; data?: Json; data_lazy?: boolean; data_chars?: number; status: string; ok?: boolean; seconds?: number }
+/** Long results/arguments arrive as previews: ``data_lazy``/``args_lazy`` are set, ``*_chars`` is the full length and /api/tool-data serves the rest. */
+export interface ToolCall {
+  id?: string; name: string; args?: Json; args_lazy?: boolean; args_chars?: number;
+  data?: Json; data_lazy?: boolean; data_chars?: number; status: string; ok?: boolean; seconds?: number;
+}
 export interface Turn {
   turn: number; summary?: string; thinking?: string; reply?: string;
   status?: Status; tools: ToolCall[]; usage?: Usage; llm?: LlmTiming;
@@ -14,6 +17,9 @@ export interface Message {
   turns?: Turn[]; usage?: Usage; model?: string; reasoning_effort?: string; run_id?: string;
   /** Outline-only stub for an older message; fetch `/api/messages` for full turns. */
   partial?: boolean;
+  /** Raw assistant text duplicates structured turns and arrived as a preview; fetch `/api/messages?...&full_text=1` for full text. */
+  text_lazy?: boolean;
+  text_chars?: number;
   /** Unix seconds at message creation; absent for historical messages. */
   created_at?: number;
   /** Plugin-provided transcript notes, e.g. steered user messages, placed after ``turn``. */
@@ -65,7 +71,8 @@ export interface HostState {
   queued?: { model?: RuntimeModel['id']; effort?: string | null };
   local?: { url: string; host: string; port: number }; [key: string]: unknown;
 }
-export interface HostSnapshot { state: HostState; connected: boolean; changing: boolean; notice: string; switchingSession?: Pick<Session, 'id' | 'title'> }
+export interface NoticeAction { label: string; onClick: () => void }
+export interface HostSnapshot { state: HostState; connected: boolean; changing: boolean; notice: string; noticeAction?: NoticeAction; switchingSession?: Pick<Session, 'id' | 'title'> }
 export interface ModelValues { name?: string; model?: string; protocol?: string; apibase?: string; apikey?: string; context_win?: number }
 export interface ModelEntry { key: string; protocol: string; provider?: string; values: ModelValues; has_key?: boolean; url_hidden?: boolean;
   options?: Record<string, string | number | boolean>; options_hidden?: string[] }

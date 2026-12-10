@@ -1,0 +1,92 @@
+"""Issue #20/#22: page payloads trim long assistant text and tool args, keep a bounded full tail."""
+import importlib
+import json
+from types import SimpleNamespace
+
+main = importlib.import_module("ga_harness.plugins.ui-web.main")
+
+
+def _assistant(text, reply=None, tools=None, **extra):
+    turn = {"turn": 1, "reply": reply if reply is not None else text, "tools": tools or []}
+    return dict({"role": "assistant", "text": text, "turns": [turn]}, **extra)
+
+
+def test_long_text_duplicating_last_reply_is_dropped():
+    long = "a" * (main.MESSAGE_TEXT_INLINE + 50)
+    out = main._slim_message(_assistant(long))
+    assert out["text"] == "" and "text_lazy" not in out
+    assert out["turns"][0]["reply"] == long
+
+
+def test_long_text_not_in_turns_becomes_lazy_preview():
+    long = "b" * (main.MESSAGE_TEXT_INLINE + 50)
+    out = main._slim_message(_assistant(long, reply="short reply"))
+    assert out["text_lazy"] is True and out["text_chars"] == len(long)
+    assert out["text"] == long[:main.MESSAGE_TEXT_PREVIEW]
+    kept = main._slim_message(_assistant(long, reply="short reply"), keep_text=True)
+    assert kept["text"] == long and "text_lazy" not in kept
+
+
+def test_text_kept_when_turns_have_no_content_or_running():
+    long = "c" * (main.MESSAGE_TEXT_INLINE + 50)
+    bare = {"role": "assistant", "text": long, "turns": [{"turn": 1}]}
+    assert main._slim_message(bare)["text"] == long
+    part = _assistant(long, reply="x", partial=True)
+    assert main._slim_message(part)["text"] == long
+    short = _assistant("hi", reply="other")
+    assert main._slim_message(short) is short
+
+
+def test_long_tool_args_become_lazy_preview_but_receipt_tools_stay_whole():
+    big = {"path": "a.py", "content": "x" * 5000}
+    out = main._slim_tool({"name": "file_write", "args": big})
+    assert out["args_lazy"] is True and out["args_chars"] == len(json.dumps(big, ensure_ascii=False))
+    assert out["args"]["path"] == "a.py" if "path" in main.TOOL_ARGS_SUMMARY_KEYS else True
+    assert len(json.dumps(out["args"])) < 1500
+    ask = {"name": "ask_user", "args": {"question": "q" * 5000}}
+    assert main._slim_tool(ask) is ask
+    small = {"name": "file_read", "args": {"path": "a"}}
+    assert main._slim_tool(small) is small
+
+
+def test_outline_keeps_tail_within_byte_budget():
+    msgs = [{"role": "user", "text": f"u{i}"} for i in range(60)]
+    out = main._outline_messages(msgs)
+    assert len(out) == 60
+    assert all(m.get("partial") for m in out[:60 - main.MESSAGES_FULL_TAIL])
+    assert not any(m.get("partial") for m in out[60 - main.MESSAGES_FULL_TAIL:])
+    # Byte budget: oversize assistant replies degrade to outlines, newest first kept.
+    huge = "z" * 60_000
+    msgs = [_assistant(huge, reply="r") for _ in range(6)]
+    out = main._outline_messages(msgs, max_bytes=150_000)
+    full = [not m.get("partial") for m in out]
+    assert full[-2:] == [True, True] and not any(full[:-2])
+    one = main._outline_messages([_assistant("y" * 200_000, reply="r")])
+    assert one[0]["partial"] and len(one[0]["text"]) < 1000
+    running = _assistant("y" * 200_000, reply="r", status="running")
+    assert main._outline_messages([running])[0] is running
+
+
+def _host(messages):
+    return SimpleNamespace(sessions=None, runs=None, _transcript=lambda sid: (200, messages))
+
+
+def test_message_page_full_text_flag_and_cap():
+    long = "d" * 1000
+    msgs = [_assistant(long, reply="r") for _ in range(30)]
+    status, body = main.WebFrontend.message_page(_host(msgs), {"start": ["0"], "end": ["30"]})
+    assert status == 200 and len(body["messages"]) == 30 and body["messages"][0]["text_lazy"]
+    status, body = main.WebFrontend.message_page(_host(msgs), {"start": ["0"], "end": ["30"], "full_text": ["1"]})
+    assert status == 200 and len(body["messages"]) == main.MESSAGES_FULL_TEXT_MAX
+    assert body["messages"][0]["text"] == long and body["total"] == 30
+
+
+def test_tool_data_field_args_and_both():
+    args = {"content": "x" * 5000}
+    msg = {"role": "assistant", "text": "", "turns": [{"turn": 1, "tools": [{"name": "file_write", "args": args, "data": "ok"}]}]}
+    q = {"index": ["0"], "turn": ["1"], "tool": ["0"]}
+    host = _host([msg])
+    assert main.WebFrontend.tool_data(host, dict(q, field=["args"])) == (200, {"args": args})
+    status, body = main.WebFrontend.tool_data(host, dict(q, field=["both"]))
+    assert status == 200 and body["args"] == args and body["data"] == "ok"
+    assert main.WebFrontend.tool_data(host, dict(q, field=["nope"]))[0] == 400

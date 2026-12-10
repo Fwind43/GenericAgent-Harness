@@ -1,12 +1,12 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import { sessionDrafts } from './session-drafts';
-import { request } from './api';
+import { HttpError, request } from './api';
 import { PendingStrip } from './components/Attachments';
 import { attachmentDrafts } from './attachment-drafts';
-import { save, saved, T } from './i18n';
+import { errorText, save, saved, T } from './i18n';
 import { host, useHost } from './store';
 import { plugins } from './plugin-runtime';
-import type { WebManifest } from './types';
+import type { RunEvent, WebManifest } from './types';
 import { Settings } from './components/Settings';
 import { GeneralSettings } from './components/GeneralSettings';
 import { UpdateSettings } from './components/UpdateSettings';
@@ -71,7 +71,7 @@ function ComposerMenu({ onAttach }: { onAttach: () => void }) {
 }
 
 export function App() {
-  const { state, connected, changing, notice, switchingSession } = useHost();
+  const { state, connected, changing, notice, noticeAction, switchingSession } = useHost();
   const switching = !!switchingSession;
   const draft = useSyncExternalStore(sessionDrafts.subscribe, () => sessionDrafts.get(state.session_id));
   // Event subscriptions are long-lived: resolve the session at the time of input.
@@ -89,6 +89,7 @@ export function App() {
   const [sideWidth, setSideWidth] = useState(savedSide), [resizing, setResizing] = useState(false);
   const input = useRef<HTMLTextAreaElement>(null), scroll = useRef<HTMLElement>(null);
   const stick = useRef(true), submitting = useRef(false);
+  const inFlight = useRef<{ sid: string | undefined; task: string; raw: string; keys: string[]; confirmed: boolean } | null>(null);
   const attachmentSnapshot = useSyncExternalStore(attachmentDrafts.subscribe, () => attachmentDrafts.get(state.session_id));
   const files = attachmentSnapshot.items;
   const [dragging, setDragging] = useState(false);
@@ -120,13 +121,44 @@ export function App() {
   const toggleRun = useCallback((key: string) => setOpenRuns(open => open.includes(key) ? open.filter(k => k !== key) : [...open, key]), []);
   const currentSession = switchingSession ?? state.sessions?.find((session) => session.id === state.session_id);
   const sessionTitle = !currentSession ? '' : !currentSession.title || currentSession.title === NEW_TITLE ? T(NEW_TITLE, 'New chat') : currentSession.title;
-  // Older messages arrive as outline stubs; fetch full bodies only for the ones inside the render window.
+  // Older or budget-degraded messages arrive as outline stubs; fetch full bodies newest-first
+  // in bounded batches so oversized turns inside the visible window hydrate without blocking switch.
   useEffect(() => {
     const messages = state.messages ?? [];
     let from = -1, to = -1;
-    for (let i = first; i < messages.length; i++) if (messages[i]?.partial) { if (from < 0) from = i; to = i + 1; }
-    if (from >= 0) host.loadMessages(from, Math.min(to, from + 200));
+    for (let i = messages.length - 1; i >= first; i--) {
+      if (messages[i]?.partial) { if (to < 0) to = i + 1; from = i; }
+      else if (to >= 0) break;
+    }
+    if (from >= 0) host.loadMessages(Math.max(from, to - 20), to);
   }, [state.messages, first]);
+  // Confirm optimistic draft clearing as soon as the matching run.started / start event arrives.
+  useEffect(() => {
+    const confirmStart = (sid: string | undefined, text: string | undefined) => {
+      const target = (text ?? '').trim();
+      const flight = inFlight.current;
+      if (flight && flight.sid === sid && (!flight.task || target === flight.task)) {
+        flight.confirmed = true;
+        if (flight.keys.length) attachmentDrafts.remove(sid, flight.keys);
+        sessionDrafts.sent(sid, flight.raw);
+        return;
+      }
+      if (target && sessionDrafts.get(sid).trim() === target) {
+        sessionDrafts.set(sid, '');
+      }
+    };
+    const offRun = host.on('run.started', raw => {
+      const event = raw as RunEvent;
+      if (event.run?.source && event.run.source !== 'user') return;
+      const user = [...(event.messages ?? [])].reverse().find(m => m?.role === 'user');
+      confirmStart(event.session_id, user?.text);
+    });
+    const offStart = host.on('start', raw => {
+      const data = raw as { task?: string };
+      confirmStart(host.getSnapshot().state.session_id, data?.task);
+    });
+    return () => { offRun(); offStart(); };
+  }, []);
   useEffect(() => host.connect(), []);
   useEffect(() => {
     if (connected) desktopShell?.confirmMigrationReady?.().catch(error => console.warn('[migration] ready receipt:', error));
@@ -246,22 +278,82 @@ export function App() {
   }
   async function send(event: FormEvent) {
     event.preventDefault();
-    const task = draft.trim(), attachments = ready.map(p => p.file!);
+    const snap = host.getSnapshot();
+    const sid = snap.state.session_id;
+    const raw = draft, task = raw.trim(), attachments = ready.map(p => p.file!), keys = ready.map(p => p.key);
     // While a task runs, plugins (e.g. run-queue) may claim the message; otherwise it is refused.
-    if ((!task && !attachments.length) || host.getSnapshot().switchingSession || uploading || changing || sending || submitting.current) return;
+    if ((!task && !attachments.length) || snap.switchingSession || uploading || changing || sending || submitting.current) return;
     submitting.current = true; setSending(true); setSendFailed(null); host.notice();
+    let flight: { sid: string | undefined; task: string; raw: string; keys: string[]; confirmed: boolean } | null = null;
+    let beforeLen = 0;
     try {
       // A message with attachments is only offered to plugins that keep its files (e.g. run-queue).
-      if (!(await plugins.claim(task, attachments))) {
-        if (state.running) { host.notice(T('任务运行中，请稍候', 'A task is running; please wait')); return; }
-        await request('/api/run', { task, session_id: state.session_id, attachments });
-        if (!host.getSnapshot().connected) void host.refresh().catch(() => {});
+      if (await plugins.claim(task, attachments)) {
+        sessionDrafts.sent(sid, raw);
+        attachmentDrafts.remove(sid, keys);
+        stick.current = true;
+        return;
       }
-      sessionDrafts.sent(state.session_id, draft);
-      attachmentDrafts.remove(state.session_id, ready.map(p => p.key));
+      if (host.getSnapshot().state.running) { host.notice(T('任务运行中，请稍候', 'A task is running; please wait')); return; }
+      beforeLen = (host.getSnapshot().state.messages ?? []).length;
+      // Optimistically clear the text draft before /api/run returns so SSE start never leaves
+      // already-sent text sitting in the composer; only restore once we confirm the server missed it.
+      flight = { sid, task, raw, keys, confirmed: false };
+      inFlight.current = flight;
+      sessionDrafts.sent(sid, raw);
+      await request('/api/run', { task, session_id: sid, attachments });
+      if (!host.getSnapshot().connected) void host.refresh().catch(() => {});
+      attachmentDrafts.remove(sid, keys);
       stick.current = true;
-    } catch (error) { host.report(error); setSendFailed(state.session_id ?? ''); }
-    finally { submitting.current = false; setSending(false); input.current?.focus(); }
+    } catch (error) {
+      if (flight?.confirmed) {
+        attachmentDrafts.remove(sid, keys);
+        stick.current = true;
+        return;
+      }
+      const restore = () => {
+        if (raw && !sessionDrafts.get(sid)) sessionDrafts.set(sid, raw);
+      };
+      if (!flight || error instanceof HttpError) {
+        restore();
+        host.report(error);
+        setSendFailed(sid ?? '');
+        return;
+      }
+      // Ambiguous network/timeout failure: probe server state before restoring to avoid double sends.
+      let confirmedMissing = false;
+      let confirmedSent = false;
+      if (host.getSnapshot().state.session_id === sid) {
+        try {
+          await host.refresh();
+          if (host.getSnapshot().state.session_id === sid) {
+            const added = (host.getSnapshot().state.messages ?? []).slice(beforeLen);
+            confirmedSent = added.some(m => m?.role === 'user'
+              && (task ? (m.text ?? '').trim() === task : (m.attachments?.length ?? 0) === attachments.length));
+            confirmedMissing = !confirmedSent;
+          }
+        } catch { /* Still unreachable: offer manual restore instead of risking a duplicate send. */ }
+      }
+      if (confirmedSent) {
+        attachmentDrafts.remove(sid, keys);
+        stick.current = true;
+      } else if (confirmedMissing) {
+        restore();
+        host.report(error);
+        setSendFailed(sid ?? '');
+      } else {
+        host.notice(
+          T('无法确认消息是否已发出：', 'Could not confirm whether the message was sent: ') + errorText(error),
+          raw ? {
+            label: T('恢复草稿', 'Restore draft'),
+            onClick: () => { restore(); host.notice(); input.current?.focus(); },
+          } : undefined,
+        );
+      }
+    } finally {
+      if (flight && inFlight.current === flight) inFlight.current = null;
+      submitting.current = false; setSending(false); input.current?.focus();
+    }
   }
   async function abort() {
     if (host.getSnapshot().switchingSession) return;
@@ -285,7 +377,7 @@ export function App() {
       </header>
       <div className="gah-chat-only" hidden={!!page} inert={switching}><ViewTabs /></div>
       <nav className="toolbar gah-bar" hidden={!!page} inert={switching} aria-label={T('工具栏', 'Toolbar')}><Slot name="toolbar" /></nav>
-      <div id="notice" role="status" hidden={!notice}><span className="notice-text">{notice}</span>{sendFailed !== null && sendFailed === (state.session_id ?? '') && !sending && (draft.trim() || ready.length > 0) ? <button type="button" className="notice-retry" onClick={() => input.current?.form?.requestSubmit()}>{T('重试发送', 'Retry')}</button> : null}</div>
+      <div id="notice" role="status" hidden={!notice}><span className="notice-text">{notice}</span>{noticeAction ? <button type="button" className="notice-retry" onClick={noticeAction.onClick}>{noticeAction.label}</button> : sendFailed !== null && sendFailed === (state.session_id ?? '') && !sending && (draft.trim() || ready.length > 0) ? <button type="button" className="notice-retry" onClick={() => input.current?.form?.requestSubmit()}>{T('重试发送', 'Retry')}</button> : null}</div>
       <div className="gah-session-loading" hidden={!!page || !switching}>
         <div className="gah-session-loading-label" role="status"><span className="gah-session-spinner" aria-hidden="true" />{T('正在打开会话…', 'Opening chat…')}</div>
         <div className="gah-session-skeleton" aria-hidden="true"><i /><i /><i /><i /><i /></div>

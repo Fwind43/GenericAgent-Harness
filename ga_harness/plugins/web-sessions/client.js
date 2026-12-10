@@ -178,10 +178,12 @@ var GAHPlugin_web_sessions = (function(exports, jsxRuntime, react, sdk) {
       });
     }, [current]);
     const [target, setTarget] = react.useState(""), wanted = react.useRef("");
+    const wantedTarget = react.useRef(null);
     const endSwitch = react.useRef(void 0);
     react.useEffect(() => () => {
       var _a;
       wanted.current = "";
+      wantedTarget.current = null;
       (_a = endSwitch.current) == null ? void 0 : _a.call(endSwitch);
       endSwitch.current = void 0;
     }, []);
@@ -193,6 +195,7 @@ var GAHPlugin_web_sessions = (function(exports, jsxRuntime, react, sdk) {
       if (quiet.current) setToggled((old) => old[key] === void 0 ? { ...old, [key]: false } : old);
       const inFlight = !!wanted.current;
       wanted.current = session.id;
+      wantedTarget.current = { session, recent };
       setTarget(session.id);
       const finish = api.beginSessionSwitch(session);
       (_a = endSwitch.current) == null ? void 0 : _a.call(endSwitch);
@@ -202,10 +205,30 @@ var GAHPlugin_web_sessions = (function(exports, jsxRuntime, react, sdk) {
       try {
         for (let id = ""; wanted.current && !api.signal.aborted && id !== wanted.current; ) {
           id = wanted.current;
-          if (!await act("select", { id }) && id === wanted.current) break;
+          const picked = wantedTarget.current;
+          let selectError = "";
+          const ok = await run(async () => {
+            const next = await api.host.post("/api/sessions", { action: "select", id });
+            api.setState(next, true);
+            sdk.pages.home();
+          }, (message) => {
+            selectError = message;
+          });
+          if (!ok && id === wanted.current) {
+            if (!api.signal.aborted && picked) {
+              const title = label(picked.session);
+              const reason = selectError || sdk.T("当前有其他操作正在进行，请重试", "Another operation is in progress; please retry");
+              api.notice(
+                sdk.T(`切换会话“${title}”失败：${reason}`, `Failed to open "${title}": ${reason}`),
+                { label: sdk.T("重试切换", "Retry"), onClick: () => void openChat(picked.session, picked.recent) }
+              );
+            }
+            break;
+          }
         }
       } finally {
         wanted.current = "";
+        wantedTarget.current = null;
         if (!api.signal.aborted) setTarget("");
         (_b = endSwitch.current) == null ? void 0 : _b.call(endSwitch);
         endSwitch.current = void 0;

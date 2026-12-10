@@ -23,6 +23,15 @@ export function setViewing(id: string | null | undefined) {
 export const viewHeaders = (): Record<string, string> => (viewed ? { 'X-GAH-Session': viewed } : {});
 
 export const REQUEST_TIMEOUT_MS = 30000;
+/** Definite HTTP error returned by the server (as opposed to an ambiguous timeout or network drop). */
+export class HttpError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'HttpError';
+    this.status = status;
+  }
+}
 // Package installs and model connectivity checks can legitimately take longer than a chat request.
 const SLOW_PATHS = ['/api/plugins', '/api/models/test', '/api/models/remote'];
 export interface RequestOptions { signal?: AbortSignal; timeoutMs?: number }
@@ -60,7 +69,7 @@ export async function request<T>(path: string, body?: unknown, signalOrOptions?:
   }
   if (!response.ok) {
     const message = data && typeof data === 'object' && 'error' in data ? String(data.error) : `HTTP ${response.status}`;
-    throw new Error(message);
+    throw new HttpError(response.status, message);
   }
   if (data === null) throw new Error('Invalid JSON response');
   // Some APIs wrap the host snapshot alongside their own result (e.g. model settings).

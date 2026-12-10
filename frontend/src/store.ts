@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from 'react';
 import { isServerSnapshot, markServerSnapshot, request, setViewing, viewHeaders, viewing } from './api';
 import { T, errorText } from './i18n';
-import type { HostSnapshot, HostState, Message, Turn, Usage, WebManifest, RunEvent } from './types';
+import type { HostSnapshot, HostState, Message, NoticeAction, Session, Turn, Usage, WebManifest, RunEvent } from './types';
 
 /** Keep messages already loaded in full when a fresh snapshot only carries outline stubs for them. */
 export function keepLoaded(prev: Message[], next: Message[]): Message[] {
@@ -112,7 +112,7 @@ export class HostStore {
       this.update({ switchingSession: undefined });
     };
   };
-  notice = (notice = '') => this.update({ notice });
+  notice = (notice = '', action?: NoticeAction) => this.update({ notice, noticeAction: notice ? action : undefined });
   lock() {
     const token = Symbol(); this.locks.add(token); this.update({ changing: true });
     return () => { if (this.locks.delete(token)) this.update({ changing: this.locks.size > 0 }); };
@@ -268,6 +268,23 @@ export class HostStore {
         this.setState(markServerSnapshot(state));
         this.emit('snapshot', state);
       });
+      // Selecting a chat returns the full snapshot over HTTP to the caller and broadcasts only
+      // lightweight session metadata over SSE so the full transcript is never sent twice.
+      listen<{ session_id?: string; sessions?: Session[]; _snapshot_id?: string }>('session.selected', data => {
+        delay = 1000;
+        if (!this.snapshot.connected) this.update({ connected: true });
+        if (data._snapshot_id && this.acceptedSnapshots.has(data._snapshot_id)) return;
+        const state = this.snapshot.state;
+        if (state.parallel_runs) {
+          if (Array.isArray(data.sessions)) this.update({ state: { ...state, sessions: data.sessions } });
+          return;
+        }
+        if (data.session_id && data.session_id !== state.session_id && this.snapshot.switchingSession?.id !== data.session_id) {
+          this.queueRefresh();
+        } else if (Array.isArray(data.sessions)) {
+          this.update({ state: { ...state, sessions: data.sessions } });
+        }
+      });
       for (const kind of ['run.started', 'run.event', 'run.cancelling', 'run.finished']) listen<RunEvent>(kind, event => this.acceptRun(kind, event));
       listen<WebManifest[]>('web.plugins', list => this.setState({ ...this.snapshot.state, web_plugins: list }));
       listen<unknown>('plugin', data => this.emit('plugin', data));
@@ -277,6 +294,7 @@ export class HostStore {
           { role: 'user', text: data.task, status: 'done', created_at: data.created_at },
           { role: 'assistant', text: '', status: 'running', model: data.model, reasoning_effort: data.reasoning_effort, created_at: data.created_at },
         ] });
+        this.emit('start', data);
       });
       listen<{ text: string }>('chunk', data => this.last(m => ({ ...m, text: (m.text ?? '') + data.text }), true));
       listen<{ index: number; turn: Turn }>('turn', data => this.last(m => {

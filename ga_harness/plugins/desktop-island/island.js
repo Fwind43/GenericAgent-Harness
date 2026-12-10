@@ -124,6 +124,7 @@
   function connect() {
     const es = new EventSource('/api/events');
     es.addEventListener('snapshot', (e) => onSnapshot(parse(e.data)));
+    es.addEventListener('session.selected', (e) => onSnapshot(parse(e.data)));
     for (const kind of ['run.started', 'run.cancelling', 'run.finished']) {
       es.addEventListener(kind, (e) => {
         const env = parse(e.data);

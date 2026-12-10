@@ -97,7 +97,7 @@ export class PluginRuntime {
         endSessionSwitch = release;
         return release;
       },
-      notice: text => { if (!controller.signal.aborted) host.notice(text); },
+      notice: (text, action) => { if (!controller.signal.aborted) host.notice(text, action); },
       lock: on => {
         if (controller.signal.aborted) return;
         if (on && !unlock) unlock = host.lock();

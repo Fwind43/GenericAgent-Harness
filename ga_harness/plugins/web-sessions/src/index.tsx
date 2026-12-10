@@ -159,15 +159,16 @@ export function Sessions({ api }: { api: PluginAPI }) {
   // clickable while the request is in flight. Clicks made meanwhile are not dropped; the
   // newest one is opened as soon as the request in flight returns.
   const [target, setTarget] = useState(''), wanted = useRef('');
+  const wantedTarget = useRef<{ session: Session; recent: boolean } | null>(null);
   const endSwitch = useRef<(() => void) | undefined>(undefined);
-  useEffect(() => () => { wanted.current = ''; endSwitch.current?.(); endSwitch.current = undefined; }, []);
+  useEffect(() => () => { wanted.current = ''; wantedTarget.current = null; endSwitch.current?.(); endSwitch.current = undefined; }, []);
   const openChat = async (session: Session, recent: boolean) => {
     if (api.signal.aborted) return;
     const key = recent && session.project_id ? `p:${session.project_id}` : '';
     quiet.current = key && key !== current ? key : '';
     if (quiet.current) setToggled(old => old[key] === undefined ? { ...old, [key]: false } : old);
     const inFlight = !!wanted.current;
-    wanted.current = session.id; setTarget(session.id);
+    wanted.current = session.id; wantedTarget.current = { session, recent }; setTarget(session.id);
     // Keep one continuous transition across queued clicks, always naming the latest target.
     const finish = api.beginSessionSwitch(session);
     endSwitch.current?.(); endSwitch.current = finish;
@@ -176,11 +177,28 @@ export function Sessions({ api }: { api: PluginAPI }) {
     try {
       for (let id = ''; wanted.current && !api.signal.aborted && id !== wanted.current;) {
         id = wanted.current;
+        const picked = wantedTarget.current;
+        let selectError = '';
+        const ok = await run(async () => {
+          const next = await api.host.post<HostState>('/api/sessions', { action: 'select', id });
+          api.setState(next, true);
+          pages.home();
+        }, message => { selectError = message; });
         // An obsolete request failing must not discard a newer click.
-        if (!await act('select', { id }) && id === wanted.current) break;
+        if (!ok && id === wanted.current) {
+          if (!api.signal.aborted && picked) {
+            const title = label(picked.session);
+            const reason = selectError || T('\u5f53\u524d\u6709\u5176\u4ed6\u64cd\u4f5c\u6b63\u5728\u8fdb\u884c\uff0c\u8bf7\u91cd\u8bd5', 'Another operation is in progress; please retry');
+            api.notice(
+              T(`\u5207\u6362\u4f1a\u8bdd\u201c${title}\u201d\u5931\u8d25\uff1a${reason}`, `Failed to open "${title}": ${reason}`),
+              { label: T('\u91cd\u8bd5\u5207\u6362', 'Retry'), onClick: () => void openChat(picked.session, picked.recent) },
+            );
+          }
+          break;
+        }
       }
     } finally {
-      wanted.current = ''; if (!api.signal.aborted) setTarget('');
+      wanted.current = ''; wantedTarget.current = null; if (!api.signal.aborted) setTarget('');
       endSwitch.current?.(); endSwitch.current = undefined;
     }
   };

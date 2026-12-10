@@ -65,27 +65,51 @@ const MessageIndex = createContext<number | null>(null);
 function Tool(props: ToolProps) {
   return <Slot name="tool" props={props}><ToolView {...props} /></Slot>;
 }
-/** The result of a finished call. A long one arrives as a preview and is fetched here, i.e. when the row is first opened. */
-function ToolResult({ tool, turn, position }: Omit<ToolProps, 'awaiting'>) {
+/** Arguments and result of a call. Long payloads arrive as previews and are fetched here when the row is first opened. */
+function ToolRaw({ tool, turn, position }: Omit<ToolProps, 'awaiting'>) {
   const index = useContext(MessageIndex);
-  const lazy = !!tool.data_lazy && index != null && turn != null && position != null;
-  const [full, setFull] = useState<{ data: Json } | null>(null);
+  const canFetch = index != null && turn != null && position != null;
+  const needArgs = !!tool.args_lazy;
+  const needData = tool.status === 'done' && !!tool.data_lazy;
+  const lazy = canFetch && (needArgs || needData);
+  const [full, setFull] = useState<{ args?: Json; data?: Json; hasArgs?: boolean; hasData?: boolean } | null>(null);
   const [error, setError] = useState('');
   useEffect(() => {
     if (!lazy) return;
     let alive = true;
     setFull(null); setError('');
     const sid = host.getSnapshot().state.session_id || '';
-    request<{ data: Json }>(`/api/tool-data?session_id=${encodeURIComponent(sid)}&index=${index}&turn=${turn}&tool=${position}`)
-      .then(got => { if (alive) setFull({ data: got.data }); },
-        (reason: unknown) => { if (alive) setError(String((reason as Error)?.message || reason)); });
+    const field = needArgs && needData ? 'both' : needArgs ? 'args' : 'data';
+    const qs = field === 'data' ? '' : `&field=${field}`;
+    request<{ args?: Json; data?: Json }>(`/api/tool-data?session_id=${encodeURIComponent(sid)}&index=${index}&turn=${turn}&tool=${position}${qs}`)
+      .then(got => {
+        if (!alive) return;
+        setFull({
+          args: got.args,
+          data: got.data,
+          hasArgs: 'args' in got,
+          hasData: 'data' in got,
+        });
+      }, (reason: unknown) => { if (alive) setError(String((reason as Error)?.message || reason)); });
     return () => { alive = false; };
-  }, [lazy, index, turn, position]);
-  if (!tool.data_lazy || full) return <pre>{format(full ? full.data : tool.data) || T('(空)', '(empty)')}</pre>;
-  const note = error ? T('完整结果加载失败：', 'Could not load the full result: ') + error
-    : lazy ? T('加载完整结果…', 'Loading the full result…')
-    : T('已截断，原长 ', 'Truncated, original ') + (tool.data_chars ?? '?') + T(' 字符', ' chars');
-  return <pre>{format(tool.data) + '…\n\n' + note}</pre>;
+  }, [lazy, needArgs, needData, index, turn, position]);
+  const renderArgs = () => {
+    if (tool.args == null) return null;
+    if (!needArgs || full?.hasArgs) return <pre>{format(full?.hasArgs ? full.args : tool.args)}</pre>;
+    const note = error ? T('完整参数加载失败：', 'Could not load the full arguments: ') + error
+      : canFetch ? T('加载完整参数…', 'Loading the full arguments…')
+      : T('已截断，原长 ', 'Truncated, original ') + (tool.args_chars ?? '?') + T(' 字符', ' chars');
+    return <pre>{format(tool.args) + '\n…\n\n' + note}</pre>;
+  };
+  const renderData = () => {
+    if (!needData || full?.hasData) return <pre>{format(full?.hasData ? full.data : tool.data) || T('(空)', '(empty)')}</pre>;
+    const note = error ? T('完整结果加载失败：', 'Could not load the full result: ') + error
+      : canFetch ? T('加载完整结果…', 'Loading the full result…')
+      : T('已截断，原长 ', 'Truncated, original ') + (tool.data_chars ?? '?') + T(' 字符', ' chars');
+    return <pre>{format(tool.data) + '…\n\n' + note}</pre>;
+  };
+  return <>{tool.args != null && <><div className="lbl">{T('参数', 'Arguments')}</div>{renderArgs()}</>}
+    {tool.status === 'done' && <><div className="lbl">{T('结果', 'Result')}</div>{renderData()}</>}</>;
 }
 const ToolView = memo(function ToolView({ tool, awaiting, answered = false, turn, position }: ToolProps) {
   const ask = window.GAHOutput.askUserPayload(tool.name, tool.args, tool.data);
@@ -97,8 +121,7 @@ const ToolView = memo(function ToolView({ tool, awaiting, answered = false, turn
   const status = state === 'wait' ? T('等待回复', 'Awaiting reply') : state === 'run' ? T('执行中', 'Running') : state === 'fail' ? T('失败', 'Failed') : replied ? T('已回答', 'Answered') : ask ? T('已提问', 'Asked') : T('已完成', 'Completed');
   const seconds = tool.seconds == null ? null : Number(tool.seconds);
   const elapsed = state !== 'run' && state !== 'wait' && seconds != null && Number.isFinite(seconds) && seconds >= 0 ? ` · ${seconds.toFixed(1)}s` : '';
-  const raw = <>{tool.args != null && <><div className="lbl">{T('参数', 'Arguments')}</div><pre>{format(tool.args)}</pre></>}
-    {tool.status === 'done' && <><div className="lbl">{T('结果', 'Result')}</div><ToolResult tool={tool} turn={turn} position={position} /></>}</>;
+  const raw = <ToolRaw tool={tool} turn={turn} position={position} />;
   return <Disclosure className={'tool' + (ask ? ' ask-user' : '') + (replied ? ' answered' : '')} chevron="start" initial={!!ask && !replied} state={state}
     label={[receipt.kind, tool.name || receipt.tool, receipt.detail, status + elapsed].filter(Boolean).join(' · ')} title={<>
       <span className="tkind">{receipt.kind}</span><span className="tname" title={tool.name || receipt.tool}>{receipt.tool}</span>

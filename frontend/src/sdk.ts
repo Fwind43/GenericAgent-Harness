@@ -1,5 +1,5 @@
 import type { ComponentType, ReactNode } from 'react';
-import type { Attachment, HostState, Session } from './types';
+import type { Attachment, HostState, NoticeAction, Session } from './types';
 import type { Slot, SlotsAPI } from './slots';
 
 export type SlotName = 'sidebar' | 'sidebar-foot' | 'header' | 'toolbar' | 'composer-top' | 'composer' | 'composer-menu' | 'overlay' | 'right' | 'settings' | 'view' | 'page';
@@ -27,7 +27,7 @@ export interface PluginAPI {
   setState(state: HostState, reset?: boolean): void;
   /** Show chat-navigation feedback until the returned cleanup runs; newest target wins. */
   beginSessionSwitch(target: Pick<Session, 'id' | 'title'>): Cleanup;
-  notice(text?: string): void;
+  notice(text?: string, action?: NoticeAction): void;
   lock(on: boolean): void;
   /** Handle clicks on local file references in rendered Markdown. Newest registration runs first. */
   openFile(fn: FileOpener): Cleanup;

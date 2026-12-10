@@ -69,12 +69,26 @@ PROMPT_KEYS = ("kind", "chars", "injected", "text")
 # keeps it, and web-trace serves it per turn. These return copies: the inputs are shared with
 # storage and with other subscribers.
 #
-# Tool results get the same treatment: a long session carries thousands of them and a page
-# only shows one when its row is opened. A result longer than TOOL_DATA_INLINE is sent as
-# its first TOOL_DATA_PREVIEW characters with ``data_lazy`` and ``data_chars`` (full length);
-# ``/api/tool-data`` serves the rest. ask_user results stay whole, the page parses them.
+# Tool results and arguments get the same treatment: a long session carries thousands of
+# them and a page only shows one when its row is opened. A result longer than
+# TOOL_DATA_INLINE is sent as its first TOOL_DATA_PREVIEW characters with ``data_lazy`` and
+# ``data_chars`` (full length); arguments longer than TOOL_ARGS_INLINE are sent as a compact
+# preview (preserving receipt summary keys when a dict) with ``args_lazy`` and ``args_chars``.
+# ``/api/tool-data`` serves the rest. ask_user payloads and conductor_say speech stay whole.
 TOOL_DATA_INLINE = 400
 TOOL_DATA_PREVIEW = 300
+TOOL_ARGS_INLINE = 400
+TOOL_ARGS_PREVIEW = 300
+TOOL_ARGS_KEY_PREVIEW = 160
+TOOL_ARGS_FULL_NAMES = frozenset({"ask_user", "conductor_say"})
+TOOL_ARGS_SUMMARY_KEYS = ("path", "file", "type", "cwd", "start", "count", "tabs_only", "url", "command", "query", "pattern")
+
+# When an assistant message already carries structured ``turns``, its raw ``text`` duplicates
+# the turns/tool transcript. Exact duplicates of the last turn's reply are dropped; other long
+# raw transcripts are sent as a preview with ``text_lazy`` / ``text_chars`` and can be fetched
+# on demand via ``GET /api/messages?...&full_text=1``.
+MESSAGE_TEXT_INLINE = 400
+MESSAGE_TEXT_PREVIEW = 300
 
 
 def _tool_text(data):
@@ -86,15 +100,52 @@ def _tool_text(data):
         return str(data)
 
 
+def _clip_arg_value(value, limit):
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return value[:limit] if len(value) > limit else value
+    text = _tool_text(value)
+    return text[:limit] if len(text) > limit else value
+
+
+def _preview_args(args):
+    """Compact preview of oversized tool arguments; keeps receipt keys intact for dict args."""
+    if not isinstance(args, dict):
+        return _tool_text(args)[:TOOL_ARGS_PREVIEW]
+    preview = {}
+    budget = TOOL_ARGS_PREVIEW
+    ordered = [k for k in TOOL_ARGS_SUMMARY_KEYS if k in args] + [k for k in args if k not in TOOL_ARGS_SUMMARY_KEYS]
+    for key in ordered:
+        val = args[key]
+        if key in TOOL_ARGS_SUMMARY_KEYS:
+            clipped = _clip_arg_value(val, TOOL_ARGS_KEY_PREVIEW)
+            preview[key] = clipped
+            budget = max(0, budget - len(_tool_text(clipped)))
+        elif budget > 0 and len(preview) < 12:
+            limit = min(TOOL_ARGS_KEY_PREVIEW, budget)
+            clipped = _clip_arg_value(val, limit)
+            preview[key] = clipped
+            budget = max(0, budget - len(_tool_text(clipped)))
+        else:
+            break
+    return preview
+
+
 def _slim_tool(tool):
-    if not isinstance(tool, dict) or tool.get("data") is None or tool.get("data_lazy"):
+    if not isinstance(tool, dict):
         return tool
-    if str(tool.get("name") or "").split(".")[-1] == "ask_user":
-        return tool
-    text = _tool_text(tool["data"])
-    if len(text) <= TOOL_DATA_INLINE:
-        return tool
-    return dict(tool, data=text[:TOOL_DATA_PREVIEW], data_lazy=True, data_chars=len(text))
+    short_name = str(tool.get("name") or "").split(".")[-1]
+    out = tool
+    if out.get("data") is not None and not out.get("data_lazy") and short_name != "ask_user":
+        text = _tool_text(out["data"])
+        if len(text) > TOOL_DATA_INLINE:
+            out = dict(out, data=text[:TOOL_DATA_PREVIEW], data_lazy=True, data_chars=len(text))
+    if out.get("args") is not None and not out.get("args_lazy") and short_name not in TOOL_ARGS_FULL_NAMES:
+        raw_args = _tool_text(out["args"])
+        if len(raw_args) > TOOL_ARGS_INLINE:
+            out = dict(out, args=_preview_args(out["args"]), args_lazy=True, args_chars=len(raw_args))
+    return out
 
 
 def _slim_turn(turn):
@@ -115,29 +166,62 @@ def _slim_turn(turn):
     return out
 
 
-def _slim_message(message):
-    turns = message.get("turns") if isinstance(message, dict) else None
+def _turns_have_content(turns):
+    for turn in turns:
+        if not isinstance(turn, dict):
+            continue
+        if turn.get("reply") or turn.get("tools") or turn.get("thinking") or turn.get("summary"):
+            return True
+    return False
+
+
+def _slim_message(message, *, keep_text=False):
+    if not isinstance(message, dict):
+        return message
+    turns = message.get("turns")
     if not isinstance(turns, list):
         return message
     slim = [_slim_turn(t) for t in turns]
-    return message if all(a is b for a, b in zip(slim, turns)) else dict(message, turns=slim)
+    out = message if all(a is b for a, b in zip(slim, turns)) else dict(message, turns=slim)
+    if (not keep_text and out.get("role") == "assistant" and not out.get("partial")
+            and not out.get("text_lazy") and _turns_have_content(turns)):
+        text = out.get("text")
+        if isinstance(text, str) and len(text) > MESSAGE_TEXT_INLINE:
+            last_reply = next(
+                (t.get("reply") for t in reversed(turns) if isinstance(t, dict) and isinstance(t.get("reply"), str) and t.get("reply").strip()),
+                "",
+            )
+            if last_reply and text.strip() == last_reply.strip():
+                out = dict(out, text="")
+            else:
+                out = dict(out, text=text[:MESSAGE_TEXT_PREVIEW], text_lazy=True, text_chars=len(text))
+    return out
 
 
-def _slim_messages(messages):
-    return [_slim_message(m) for m in messages] if isinstance(messages, list) else messages
+def _slim_messages(messages, *, keep_text=False):
+    return [_slim_message(m, keep_text=keep_text) for m in messages] if isinstance(messages, list) else messages
 
 
 # Opening a long conversation used to ship every turn of every message. Pages render only
 # the newest messages, so older ones go out as outlines: same position in the list (every
 # index the page sends back stays absolute), enough for counters, navigation and branch
 # signatures, while the bodies come from ``GET /api/messages`` once they are scrolled to.
+# In addition to the item cap (MESSAGES_FULL_TAIL), snapshots enforce a per-message and total
+# byte budget so a burst of huge replies cannot stall remote /api/state or select transfers.
 MESSAGES_FULL_TAIL = 40
+MESSAGES_FULL_BYTES = 256 * 1024
+MESSAGE_FULL_MAX_BYTES = 128 * 1024
 OUTLINE_TEXT = 200
 MESSAGES_PAGE_MAX = 200
+MESSAGES_FULL_TEXT_MAX = 10
 
 
 def _clip_outline(text):
     return text[:OUTLINE_TEXT] if isinstance(text, str) and len(text) > OUTLINE_TEXT else text
+
+
+def _json_bytes(obj):
+    return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
 def _outline_turn(turn):
@@ -149,7 +233,8 @@ def _outline_turn(turn):
             out[key] = _clip_outline(out[key])
     tools = turn.get("tools")
     if isinstance(tools, list):
-        out["tools"] = [{k: v for k, v in t.items() if k not in ("data", "args", "data_lazy", "data_chars")}
+        out["tools"] = [{k: v for k, v in t.items()
+                         if k not in ("data", "args", "data_lazy", "data_chars", "args_lazy", "args_chars")}
                         if isinstance(t, dict) else t for t in tools]
     return out
 
@@ -163,10 +248,13 @@ def _outline_message(message):
         if message.get("role") == "assistant":
             text = message.get("text")
             clipped = _clip_outline(text)
-            if clipped is not text:
-                return dict(message, text=clipped)
+            if clipped is not text or "text_lazy" in message or "text_chars" in message:
+                out = {k: v for k, v in message.items() if k not in ("text_lazy", "text_chars")}
+                out["text"] = clipped
+                return out
         return message
-    out = dict(message, partial=True)
+    out = {k: v for k, v in message.items() if k not in ("text_lazy", "text_chars")}
+    out["partial"] = True
     if isinstance(message.get("turns"), list):
         out["turns"] = [_outline_turn(t) for t in message["turns"]]
     if message.get("role") == "assistant":
@@ -174,12 +262,41 @@ def _outline_message(message):
     return out
 
 
-def _outline_messages(messages, tail=MESSAGES_FULL_TAIL):
-    """Pages' transcript: the newest ``tail`` messages whole, older ones as outlines."""
-    if not isinstance(messages, list) or len(messages) <= tail:
+def _outline_messages(messages, tail=MESSAGES_FULL_TAIL,
+                      max_bytes=MESSAGES_FULL_BYTES,
+                      max_item_bytes=MESSAGE_FULL_MAX_BYTES):
+    """Pages' transcript: the newest ``tail`` messages whole within byte budgets, older/oversized ones as outlines."""
+    if not isinstance(messages, list) or not messages:
         return messages
-    cut = len(messages) - tail
-    return [_outline_message(m) for m in messages[:cut]] + messages[cut:]
+    cut = max(0, len(messages) - max(0, tail))
+    out = [_outline_message(m) for m in messages[:cut]]
+    tail_items = messages[cut:]
+    kept = [None] * len(tail_items)
+    used = 0
+    budget_full = False
+    for i in range(len(tail_items) - 1, -1, -1):
+        m = tail_items[i]
+        if not isinstance(m, dict) or m.get("partial"):
+            kept[i] = _outline_message(m) if isinstance(m, dict) else m
+            continue
+        if m.get("status") == "running":
+            kept[i] = m
+            used += _json_bytes(m)
+            continue
+        if budget_full:
+            kept[i] = _outline_message(m)
+            continue
+        size = _json_bytes(m)
+        if max_item_bytes is not None and size > max_item_bytes and m.get("role") == "assistant":
+            kept[i] = _outline_message(m)
+            continue
+        if max_bytes is not None and used + size > max_bytes:
+            budget_full = True
+            kept[i] = _outline_message(m)
+            continue
+        kept[i] = m
+        used += size
+    return out + kept
 
 
 def _slim_event(data):
@@ -806,7 +923,17 @@ class WebFrontend:
                 return 409, {"error": str(e)}
             except Exception:
                 return 503, {"error": "session storage failed; current conversation was kept"}
-            self._broadcast("snapshot", snap)
+            if body.get("action") == "select":
+                # The caller already receives the full snapshot in the HTTP reply. Broadcast only
+                # lightweight session metadata over SSE so the same multi-hundred-KiB snapshot is
+                # neither sent twice nor pushed into the replay backlog.
+                self._broadcast("session.selected", {
+                    "session_id": snap.get("session_id"),
+                    "sessions": snap.get("sessions"),
+                    "_snapshot_id": snap.get("_snapshot_id"),
+                })
+            else:
+                self._broadcast("snapshot", snap)
             return 200, snap
 
     def plugin_catalog(self):
@@ -1216,29 +1343,32 @@ class WebFrontend:
             return 503, {"error": f"session storage could not be read: {e}"}
 
     def message_page(self, query):
-        """GET /api/messages?session_id=SID&start=I&end=J: whole messages ``[I, J)`` of a transcript.
+        """GET /api/messages?session_id=SID&start=I&end=J[&full_text=1]: whole messages ``[I, J)`` of a transcript.
 
         Snapshots carry older messages as outlines (see ``_outline_messages``); pages fetch
         the bodies of the ones they show from here. At most ``MESSAGES_PAGE_MAX`` per call.
+        ``full_text=1`` retains un-trimmed assistant ``text`` (capped to ``MESSAGES_FULL_TEXT_MAX``).
         """
         try:
             start = max(0, int(query.get("start", ["0"])[0]))
             end = int(query.get("end", [None])[0])
         except (TypeError, ValueError):
             return 400, {"error": "start and end must be integers"}
+        full_text = (query.get("full_text", [""])[0] or "").lower() in ("1", "true")
+        page_max = MESSAGES_FULL_TEXT_MAX if full_text else MESSAGES_PAGE_MAX
         sid = query.get("session_id", [None])[0]
         if sid and self.sessions:
             try:
                 live = self.runs.live_snapshot(sid) if self.runs else None
                 if live:
                     messages = live["messages"]
-                    end = max(start, min(end, len(messages), start + MESSAGES_PAGE_MAX))
+                    end = max(start, min(end, len(messages), start + page_max))
                     return 200, {"session_id": sid, "start": start, "total": len(messages),
-                                 "messages": _slim_messages(messages[start:end])}
-                capped = max(start, min(end, start + MESSAGES_PAGE_MAX))
+                                 "messages": _slim_messages(messages[start:end], keep_text=full_text)}
+                capped = max(start, min(end, start + page_max))
                 total, page = self.sessions.message_range(sid, start, capped)
                 return 200, {"session_id": sid, "start": start, "total": total,
-                             "messages": _slim_messages(page)}
+                             "messages": _slim_messages(page, keep_text=full_text)}
             except ValueError as e:
                 return 404, {"error": str(e)}
             except Exception as e:  # noqa: BLE001
@@ -1248,15 +1378,15 @@ class WebFrontend:
             return status, messages
         if not isinstance(messages, list):
             return 404, {"error": "session has no messages"}
-        end = max(start, min(end, len(messages), start + MESSAGES_PAGE_MAX))
+        end = max(start, min(end, len(messages), start + page_max))
         return 200, {"session_id": sid, "start": start, "total": len(messages),
-                     "messages": _slim_messages(messages[start:end])}
+                     "messages": _slim_messages(messages[start:end], keep_text=full_text)}
 
     def tool_data(self, query):
-        """GET /api/tool-data?session_id=SID&index=I&turn=N&tool=K: one full tool result.
+        """GET /api/tool-data?session_id=SID&index=I&turn=N&tool=K[&field=data|args|both]: one full tool payload.
 
-        Pages get long results as a preview (see ``_slim_tool``) and ask for the whole one
-        when its row is opened. ``index`` is the message's position in the transcript,
+        Pages get long results/arguments as previews (see ``_slim_tool``) and ask for the whole
+        one when its row is opened. ``index`` is the message's position in the transcript,
         ``turn`` the turn number and ``tool`` the call's position in that turn. Without
         ``session_id`` the transcript this host holds is read.
         """
@@ -1264,6 +1394,9 @@ class WebFrontend:
             index, number, position = (int(query.get(k, [None])[0]) for k in ("index", "turn", "tool"))
         except (TypeError, ValueError):
             return 400, {"error": "index, turn and tool must be integers"}
+        field = (query.get("field", ["data"])[0] or "data").strip().lower()
+        if field not in ("data", "args", "both"):
+            return 400, {"error": "field must be data, args, or both"}
         sid = query.get("session_id", [None])[0]
         if sid and self.sessions:
             try:
@@ -1290,7 +1423,12 @@ class WebFrontend:
             if isinstance(turn, dict) and turn.get("turn") == number:
                 tools = turn.get("tools")
                 if isinstance(tools, list) and 0 <= position < len(tools) and isinstance(tools[position], dict):
-                    return 200, {"data": tools[position].get("data")}
+                    tool = tools[position]
+                    if field == "args":
+                        return 200, {"args": tool.get("args")}
+                    if field == "both":
+                        return 200, {"args": tool.get("args"), "data": tool.get("data")}
+                    return 200, {"data": tool.get("data")}
                 break
         return 404, {"error": "tool call not found"}
 

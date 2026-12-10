@@ -76,6 +76,10 @@ var GAHPlugin_web_trace = (function(exports, jsxRuntime, react, sdk) {
           seconds += tool.seconds || 0;
           const failed = tool.ok === false || tool.status === "error";
           const result = compact(tool.data);
+          const argsText = text(tool.args);
+          const dataText = text(tool.data);
+          const argsLazy = !!tool.args_lazy;
+          const dataLazy = !!tool.data_lazy;
           push({
             key: index + ":t" + turn.turn + ":" + n,
             lane: "tool",
@@ -86,14 +90,21 @@ var GAHPlugin_web_trace = (function(exports, jsxRuntime, react, sdk) {
             text: "",
             seconds: tool.seconds,
             failed,
-            detail: join(section(sdk.T("参数：", "Arguments:"), text(tool.args)), section(sdk.T("结果：", "Result:"), text(tool.data) + (tool.data_lazy ? "…" : "")) || (tool.status === "running" ? sdk.T("运行中…", "Running…") : "")),
-            ...tool.data_lazy ? { lazyTool: { index, turn: turn.turn, tool: n, args: text(tool.args) } } : {}
+            detail: join(section(sdk.T("参数：", "Arguments:"), argsText + (argsLazy ? "…" : "")), section(sdk.T("结果：", "Result:"), dataText + (dataLazy ? "…" : "")) || (tool.status === "running" ? sdk.T("运行中…", "Running…") : "")),
+            ...argsLazy || dataLazy ? { lazyTool: { index, turn: turn.turn, tool: n, args: argsText, data: dataText, argsLazy, dataLazy } } : {}
           });
         }
         pushNotes(turn.turn);
       }
       if (message.error) push({ key: index + ":err", lane: "model", kind: "error", text: line(message.error), failed: true, detail: message.error });
-      else if (message.text && message.text.trim() !== lastReply.trim()) push({ key: index + ":out", lane: "model", kind: "output", text: line(message.text), detail: message.text });
+      else if (message.text && message.text.trim() !== lastReply.trim()) push({
+        key: index + ":out",
+        lane: "model",
+        kind: "output",
+        text: line(message.text),
+        detail: message.text + (message.text_lazy ? "…" : ""),
+        ...message.text_lazy ? { lazyOutput: { index, chars: message.text_chars } } : {}
+      });
       runs.push({ run, input, status: message.status, model: message.model, seconds, tools, usage: message.usage, events });
       input = "";
     });
@@ -177,25 +188,54 @@ var GAHPlugin_web_trace = (function(exports, jsxRuntime, react, sdk) {
     return /* @__PURE__ */ jsxRuntime.jsx("pre", { className: "gah-tr-detail", children: (body || sdk.T("（无内容）", "(empty)")) + (cut ? "\n\n" + sdk.T("…（已截断，原长 ", "… (truncated, original ") + lazy.chars + sdk.T(" 字符）", " chars)") : "") });
   }
   function ToolText({ sid, lazy, preview }) {
-    const [body, setBody] = react.useState(null);
+    const [loaded, setLoaded] = react.useState(null);
     const [error, setError] = react.useState("");
     react.useEffect(() => {
       let alive = true;
-      setBody(null);
+      setLoaded(null);
       setError("");
-      fetch("/api/tool-data?session_id=" + encodeURIComponent(sid) + "&index=" + lazy.index + "&turn=" + lazy.turn + "&tool=" + lazy.tool).then(async (response) => {
+      const field = lazy.argsLazy && lazy.dataLazy ? "both" : lazy.argsLazy ? "args" : "data";
+      const qs = field === "data" ? "" : "&field=" + field;
+      fetch("/api/tool-data?session_id=" + encodeURIComponent(sid) + "&index=" + lazy.index + "&turn=" + lazy.turn + "&tool=" + lazy.tool + qs).then(async (response) => {
         const got = await response.json().catch(() => null);
         if (!response.ok || !got) throw new Error((got == null ? void 0 : got.error) || "HTTP " + response.status);
-        if (alive) setBody(text(got.data));
+        if (alive) setLoaded({
+          args: "args" in got ? text(got.args) : lazy.args,
+          data: "data" in got ? text(got.data) : lazy.data
+        });
       }).catch((reason) => {
         if (alive) setError(String((reason == null ? void 0 : reason.message) || reason));
       });
       return () => {
         alive = false;
       };
-    }, [sid, lazy.index, lazy.turn, lazy.tool]);
-    if (body != null) return /* @__PURE__ */ jsxRuntime.jsx("pre", { className: "gah-tr-detail", children: join(section(sdk.T("参数：", "Arguments:"), lazy.args), section(sdk.T("结果：", "Result:"), body)) || sdk.T("（无内容）", "(empty)") });
-    return /* @__PURE__ */ jsxRuntime.jsx("pre", { className: "gah-tr-detail", children: preview + "\n\n" + (error ? sdk.T("完整结果加载失败：", "Could not load the full result: ") + error : sdk.T("加载完整结果…", "Loading the full result…")) });
+    }, [sid, lazy.index, lazy.turn, lazy.tool, lazy.argsLazy, lazy.dataLazy]);
+    if (loaded != null) return /* @__PURE__ */ jsxRuntime.jsx("pre", { className: "gah-tr-detail", children: join(section(sdk.T("参数：", "Arguments:"), loaded.args), section(sdk.T("结果：", "Result:"), loaded.data)) || sdk.T("（无内容）", "(empty)") });
+    return /* @__PURE__ */ jsxRuntime.jsx("pre", { className: "gah-tr-detail", children: preview + "\n\n" + (error ? sdk.T("完整内容加载失败：", "Could not load the full payload: ") + error : sdk.T("加载完整内容…", "Loading the full payload…")) });
+  }
+  function OutputText({ sid, lazy, preview }) {
+    const [body, setBody] = react.useState(null);
+    const [error, setError] = react.useState("");
+    react.useEffect(() => {
+      let alive = true;
+      setBody(null);
+      setError("");
+      const query = new URLSearchParams({ start: String(lazy.index), end: String(lazy.index + 1), full_text: "1" });
+      if (sid) query.set("session_id", sid);
+      fetch("/api/messages?" + query).then(async (response) => {
+        var _a, _b;
+        const got = await response.json().catch(() => null);
+        if (!response.ok || !got) throw new Error((got == null ? void 0 : got.error) || "HTTP " + response.status);
+        if (alive) setBody(((_b = (_a = got.messages) == null ? void 0 : _a[0]) == null ? void 0 : _b.text) ?? "");
+      }).catch((reason) => {
+        if (alive) setError(String((reason == null ? void 0 : reason.message) || reason));
+      });
+      return () => {
+        alive = false;
+      };
+    }, [sid, lazy.index]);
+    if (body != null) return /* @__PURE__ */ jsxRuntime.jsx("pre", { className: "gah-tr-detail", children: body || sdk.T("（无内容）", "(empty)") });
+    return /* @__PURE__ */ jsxRuntime.jsx("pre", { className: "gah-tr-detail", children: preview + "\n\n" + (error ? sdk.T("完整输出加载失败：", "Could not load the full output: ") + error : sdk.T("加载完整输出…", "Loading the full output…")) });
   }
   function Row({ event, open, focus, onToggle, api, sid }) {
     return /* @__PURE__ */ jsxRuntime.jsxs("li", { id: domId(event.key), className: "gah-tr k-" + event.kind + (event.failed ? " failed" : "") + (focus ? " on" : ""), children: [
@@ -212,7 +252,7 @@ var GAHPlugin_web_trace = (function(exports, jsxRuntime, react, sdk) {
         ] }),
         event.seconds != null ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-tr-secs" + (event.seconds >= SLOW ? " slow" : ""), children: secs(event.seconds) }) : null
       ] }),
-      open && event.lazy ? /* @__PURE__ */ jsxRuntime.jsx(PromptText, { api, sid, lazy: event.lazy }) : open && event.lazyTool ? /* @__PURE__ */ jsxRuntime.jsx(ToolText, { sid, lazy: event.lazyTool, preview: event.detail }) : open ? /* @__PURE__ */ jsxRuntime.jsx("pre", { className: "gah-tr-detail", children: event.detail || sdk.T("（无内容）", "(empty)") }) : null
+      open && event.lazy ? /* @__PURE__ */ jsxRuntime.jsx(PromptText, { api, sid, lazy: event.lazy }) : open && event.lazyTool ? /* @__PURE__ */ jsxRuntime.jsx(ToolText, { sid, lazy: event.lazyTool, preview: event.detail }) : open && event.lazyOutput ? /* @__PURE__ */ jsxRuntime.jsx(OutputText, { sid, lazy: event.lazyOutput, preview: event.detail }) : open ? /* @__PURE__ */ jsxRuntime.jsx("pre", { className: "gah-tr-detail", children: event.detail || sdk.T("（无内容）", "(empty)") }) : null
     ] });
   }
   function Trace({ api }) {
