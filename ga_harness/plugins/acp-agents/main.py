@@ -330,6 +330,14 @@ def apply_choice(client, found, name, value):
         raise AcpError(f'无法设置{"模型" if name == "model" else "思考强度"} {value}: {exc}')
 
 
+def effort_label(found, value):
+    """The agent's display name for effort ``value`` (e.g. 'High'), else ``value`` itself."""
+    for opt in (found.get('effort') or {}).get('options') or []:
+        if value and opt['value'] == value:
+            return opt['name']
+    return value or None
+
+
 # ---------------------------------------------------------------- catalog (web host)
 
 def catalog(config):
@@ -875,7 +883,10 @@ def direct_request(ctx, config, request, nxt):
             model = mention.group(2)
     label = spec['name'] + (' · ' + model if model else '')
     turn = Turn(ctx, label)
-    ctx.emit('assistant.metadata', {'model': f'acp:{key}' + (f':{model}' if model else '')})
+    # The worker already sent the host model's metadata, including the native picker's
+    # effort. Replace both: the bound effort, or None (agent default) to clear it (#19).
+    display = {'model': f'acp:{key}' + (f':{model}' if model else ''), 'reasoning_effort': effort or None}
+    ctx.emit('assistant.metadata', display)
     turn.start()
     timeout = max(1, min(int(config.get('timeout') or 600), 3600))
     error, stop_reason, usage = None, None, None
@@ -896,6 +907,9 @@ def direct_request(ctx, config, request, nxt):
         found = options_of(result)
         apply_choice(client, found, 'model', model)
         apply_choice(client, found, 'effort', effort)
+        shown = effort_label(found, effort)
+        if shown and shown != effort:
+            ctx.emit('assistant.metadata', {**display, 'reasoning_effort': shown})
         text = query
         if binding.get('acp_session') and not resumed:
             text = ('[Note: the previous agent session could not be resumed; this is a fresh session '
