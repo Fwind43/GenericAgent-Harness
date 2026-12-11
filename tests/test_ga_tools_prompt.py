@@ -62,9 +62,16 @@ def test_tools_disable_register_and_restore(tmp_path):
     d = tools.register({"type": "function", "function": {"name": "echo"}},
                        lambda self, args, response: "echo:" + args["x"])
     assert tools.names() == ["code_run", "echo"]
+    assert set(tools.registered()) == {"echo"}
+    assert tools.disabled_names() == {"web_scan"}
     assert m.GenericAgentHandler().do_echo({"x": "1"}, "") == "echo:1"
     m.load_tool_schema()  # GA rebuilds on LLM switch -> overlay survives
     assert tools.names() == ["code_run", "echo"]
+    off_echo = tools.disable("echo")
+    assert tools.registered() == {}
+    assert tools.disabled_names() == {"web_scan", "echo"}
+    off_echo()
+    assert set(tools.registered()) == {"echo"}
     d()
     assert tools.names() == ["code_run"] and not hasattr(m.GenericAgentHandler, "do_echo")
 

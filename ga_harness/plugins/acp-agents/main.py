@@ -5,6 +5,7 @@ A session bound to an agent sends each user message to that agent over ACP stdio
 session and resumed on the next message, so the conversation lives in the agent.
 """
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 
 DIRECT_RPC = 'acp-agents.direct'
 SLUG = r'[A-Za-z0-9][A-Za-z0-9._:/\[\]@+-]{0,255}'
@@ -39,6 +41,9 @@ HANDOFF_USER_CHARS = 1200
 HANDOFF_REPLY_CHARS = 2000
 HANDOFF_TOOL_OUTPUT_CHARS = 180
 HANDOFF_MAX_TOOLS = 6
+
+GA_BASE_TOOLS = ('code_run', 'file_read', 'file_patch', 'file_write', 'web_scan', 'web_execute_js')
+CONDUCTOR_READONLY_GA_TOOLS = frozenset(('file_read', 'web_scan'))
 
 
 # ---------------------------------------------------------------- context handoff
@@ -607,6 +612,40 @@ def catalog(config):
 
 # ---------------------------------------------------------------- binding store (web host)
 
+def _session_preset(sessions, sid):
+    """Resolve the active preset for ``sid`` with ``{data_dir}`` expanded."""
+    from ga_harness import presets as preset_mod
+    preset_id = None
+    try:
+        if hasattr(sessions, 'state_of'):
+            state = sessions.state_of(sid) or {}
+        elif hasattr(sessions, 'get'):
+            state = (sessions.get(sid, light=True) or {}).get('state') or {}
+        else:
+            state = {}
+        preset_id = state.get('preset')
+    except (ValueError, KeyError, LookupError):
+        preset_id = None
+    preset = preset_mod.get(preset_id)
+    pid = preset['id'] if preset else (str(preset_id) if preset_id else preset_mod.STANDARD)
+    name = (preset or {}).get('name') or pid
+    prompt = preset_mod.expand_prompt(preset) if preset else ''
+    disable_tools = list((preset or {}).get('disable_tools') or ())
+    digest = hashlib.blake2b(prompt.encode('utf-8', 'surrogatepass'), digest_size=8).hexdigest() if prompt else ''
+    return {
+        'id': pid,
+        'name': name,
+        'prompt': prompt,
+        'disable_tools': disable_tools,
+        'digest': digest,
+    }
+
+
+def _preset_brief(sessions, sid):
+    info = _session_preset(sessions, sid)
+    return {'id': info['id'], 'name': info['name'], 'disable_tools': info['disable_tools']}
+
+
 def direct_store(runs, sessions, config):
     import sqlite3
     from contextlib import closing
@@ -627,6 +666,11 @@ def direct_store(runs, sessions, config):
         db.execute('CREATE TABLE IF NOT EXISTS handoff (sid TEXT NOT NULL, target TEXT NOT NULL, '
                    'last_count INTEGER NOT NULL DEFAULT 0, last_run_id TEXT NOT NULL DEFAULT "", '
                    'last_digest TEXT NOT NULL DEFAULT "", PRIMARY KEY (sid, target))')
+        # Per-target preset state so mode prompts are injected once per ACP session and
+        # re-synced when switching presets mid-session (#24).
+        db.execute('CREATE TABLE IF NOT EXISTS preset_state (sid TEXT NOT NULL, target TEXT NOT NULL, '
+                   'preset_id TEXT NOT NULL DEFAULT "", prompt_digest TEXT NOT NULL DEFAULT "", '
+                   'PRIMARY KEY (sid, target))')
 
     def read_mark(sid, target):
         with closing(connect()) as db:
@@ -647,6 +691,52 @@ def direct_store(runs, sessions, config):
                 'VALUES(?,?,?,?,?)',
                 (sid, target, count, run_id, digest),
             )
+
+    def read_preset_mark(sid, target):
+        with closing(connect()) as db:
+            return db.execute(
+                'SELECT preset_id, prompt_digest FROM preset_state WHERE sid=? AND target=?',
+                (sid, target),
+            ).fetchone()
+
+    def write_preset_mark(sid, target, pack):
+        if not isinstance(target, str) or not target or len(target) > 600 or not isinstance(pack, dict):
+            raise ValueError('Invalid preset ack')
+        pid = str(pack.get('id') or '')[:128]
+        digest = str(pack.get('digest') or '')[:64]
+        with closing(connect()) as db, db:
+            db.execute(
+                'INSERT OR REPLACE INTO preset_state(sid,target,preset_id,prompt_digest) '
+                'VALUES(?,?,?,?)',
+                (sid, target, pid, digest),
+            )
+
+    def acp_preset(sid, agent, acp_session, *, resumed):
+        info = _session_preset(sessions, sid)
+        target = f'acp:{agent}:{acp_session}'
+        prev = read_preset_mark(sid, target) if resumed else None
+        prev_id, prev_digest = prev if prev else ('', '')
+        cur_id, cur_digest = info['id'], info['digest']
+        has_prompt = bool(info['prompt'].strip())
+        if not resumed or prev is None:
+            action = 'apply' if has_prompt else 'none'
+        elif prev_id == cur_id and prev_digest == cur_digest:
+            action = 'none'
+        elif has_prompt:
+            action = 'switch'
+        else:
+            action = 'reset'
+        need_ack = (prev is None) or (prev_id != cur_id) or (prev_digest != cur_digest)
+        return {
+            'id': cur_id,
+            'name': info['name'],
+            'prompt': info['prompt'] if action in ('apply', 'switch') else '',
+            'disable_tools': info['disable_tools'],
+            'action': action,
+            'previous_id': prev_id,
+            'target': target,
+            'ack': {'target': target, 'id': cur_id, 'digest': cur_digest} if need_ack else None,
+        }
 
     def ga_handoff(sid, current_run_id):
         all_msgs = _transcript_messages(sessions, sid)
@@ -708,9 +798,13 @@ def direct_store(runs, sessions, config):
         body = body if isinstance(body, dict) else {}
         sid = call.session_id
         run_id = getattr(call, 'run_id', '') or ''
-        if 'handoff_ack' in body:
-            ack = body['handoff_ack'] or {}
-            write_mark(sid, ack.get('target'), ack.get('cursor'))
+        if 'handoff_ack' in body or 'preset_ack' in body:
+            if 'handoff_ack' in body:
+                ack = body['handoff_ack'] or {}
+                write_mark(sid, ack.get('target'), ack.get('cursor'))
+            if 'preset_ack' in body:
+                pack = body['preset_ack'] or {}
+                write_preset_mark(sid, pack.get('target'), pack)
             return {'ok': True}
         mention = body.get('mention')
         bound = read(sid)
@@ -730,11 +824,16 @@ def direct_store(runs, sessions, config):
                    'acp_session': row[0] if row else None, 'model': '', 'effort': ''}
             req_handoff = body.get('handoff')
             if isinstance(req_handoff, dict) and req_handoff.get('acp_session'):
+                acp_sid = str(req_handoff['acp_session'])
+                resumed = bool(req_handoff.get('resumed'))
                 out['handoff'] = acp_handoff(
-                    sid, run_id, mention, str(req_handoff['acp_session']),
-                    resumed=bool(req_handoff.get('resumed')),
+                    sid, run_id, mention, acp_sid,
+                    resumed=resumed,
                     resume_failed=bool(req_handoff.get('resume_failed')),
                 )
+                out['preset'] = acp_preset(sid, mention, acp_sid, resumed=resumed)
+            else:
+                out['preset'] = _preset_brief(sessions, sid)
             return out
         if 'acp_session' in body:
             value = body['acp_session']
@@ -748,13 +847,18 @@ def direct_store(runs, sessions, config):
         if isinstance(req_handoff, dict) and req_handoff.get('acp_session'):
             agent_id = str(req_handoff.get('agent') or bound.get('agent') or '')
             if agent_id:
+                acp_sid = str(req_handoff['acp_session'])
+                resumed = bool(req_handoff.get('resumed'))
                 bound['handoff'] = acp_handoff(
-                    sid, run_id, agent_id, str(req_handoff['acp_session']),
-                    resumed=bool(req_handoff.get('resumed')),
+                    sid, run_id, agent_id, acp_sid,
+                    resumed=resumed,
                     resume_failed=bool(req_handoff.get('resume_failed')),
                 )
+                bound['preset'] = acp_preset(sid, agent_id, acp_sid, resumed=resumed)
         elif not bound['enabled']:
             bound['handoff'] = ga_handoff(sid, run_id)
+        else:
+            bound['preset'] = _preset_brief(sessions, sid)
         return bound
 
     def route(request):
@@ -960,6 +1064,11 @@ class Turn:
     CONDUCTOR_TITLE = re.compile(r'(?:[A-Za-z]+:?\s+)*(?:mcp_{1,2}[\w-]+?_{1,2}|[\w-]+[./:]\s*)?'
                                  r'((?:conductor|autopilot)_[a-z]+(?:_[a-z]+)*)'
                                  r'(?:\s*\(.*\))?')
+    GA_TOOLS_TITLE = re.compile(
+        r'(?:[A-Za-z]+:?\s+)*'
+        r'(?:(?:mcp_{1,2}ga-tools_{1,2}|ga-tools[./:]\s*)([A-Za-z_][A-Za-z0-9_-]*)(?:\s*\(.*\))?'
+        r'|([A-Za-z_][A-Za-z0-9_-]*)\s*\(ga-tools(?:\s+MCP\s+Server)?\))'
+    )
     _GENERIC_TITLES = frozenset({'tool', 'mcp tool', 'call mcp tool'})
 
     @staticmethod
@@ -1015,7 +1124,12 @@ class Turn:
                 return wrapped_name[:200]
         title = str(tool.get('title') or tool.get('kind') or 'tool').strip()
         match = cls.CONDUCTOR_TITLE.fullmatch(title)
-        return match.group(1) if match else title[:200]
+        if match:
+            return match.group(1)
+        ga_match = cls.GA_TOOLS_TITLE.fullmatch(title)
+        if ga_match:
+            return (ga_match.group(1) or ga_match.group(2))[:200]
+        return title[:200]
 
     @classmethod
     def tool_args(cls, tool):
@@ -1116,7 +1230,7 @@ def read_limited(path, limit):
     return text if len(text) <= limit else text[:limit] + '\n...[truncated; read the file for the rest]'
 
 
-def memory_context(ctx, root=None, tools=False):
+def memory_context(ctx, root=None, tools=False, disabled_tools=(), plugin_tools=()):
     """GA memory for a fresh agent session: L1 indexes inline, L0/L2/L3/L4 as readable paths."""
     root = root or ga_root()
     if root is None or not (root / 'memory').is_dir():
@@ -1130,15 +1244,24 @@ def memory_context(ctx, root=None, tools=False):
              f'- L3 SOPs/utils: {mem}/*.md and *.py',
              f'- L4 raw past sessions: {mem / "L4_raw_sessions"}',
              'Memory files may only be patched, never overwritten. Never read or move key/secret files.']
+    disabled_set = set(disabled_tools or ())
     if tools:
-        parts.append('- GA tools are available through the MCP server "ga-tools" (code_run, file_read, '
-                     'file_patch, file_write, web_scan, web_execute_js). GA SOPs name these tools; use them '
-                     'when an SOP relies on them, e.g. web_scan / web_execute_js for the user\'s real browser.')
+        enabled_base = [t for t in GA_BASE_TOOLS if t not in disabled_set]
+        if enabled_base:
+            browser_tools = [t for t in ('web_scan', 'web_execute_js') if t in enabled_base]
+            browser_note = (f", e.g. {' / '.join(browser_tools)} for the user's real browser"
+                            if browser_tools else '')
+            parts.append(f'- GA tools are available through the MCP server "ga-tools" ({", ".join(enabled_base)}). '
+                         f'GA SOPs name these tools; use them when an SOP relies on them{browser_note}.')
+    extra_names = [str(t) for t in (plugin_tools or ()) if str(t)]
+    if extra_names:
+        parts.append(f'- Additional GAH worker plugin tools are available through the MCP server "ga-tools" '
+                     f'({", ".join(extra_names)}).')
     insight = read_limited(mem / 'global_mem_insight.txt', MEMORY_L1_LIMIT)
     if insight:
         parts.append('\n[Global L1 Insight]\n' + insight)
     try:
-        agent = ctx.get('ga.agent') if ctx.has('ga.agent') else None
+        agent = ctx.get('ga.agent') if (hasattr(ctx, 'has') and ctx.has('ga.agent')) or ctx.get('ga.agent') is not None else None
         project = getattr(agent, '_ga_project_mode_name', None)
     except Exception:
         project = None
@@ -1161,13 +1284,101 @@ def python_executable():
     return shutil.which('python3') or shutil.which('python') or exe
 
 
-class ConductorBridge:
-    """Loopback endpoint through which ga_mcp.py reaches this run's conductor tools.
+def _disabled_tools_of(ga_tools, extra=()):
+    disabled = {str(t).strip() for t in (extra or ()) if str(t).strip()}
+    if ga_tools is not None:
+        if hasattr(ga_tools, 'disabled_names'):
+            disabled.update(str(t).strip() for t in (ga_tools.disabled_names() or ()) if str(t).strip())
+        else:
+            raw = getattr(ga_tools, 'disabled', None)
+            if isinstance(raw, dict):
+                disabled.update(str(k).strip() for k, v in raw.items() if v and str(k).strip())
+            elif isinstance(raw, (set, frozenset, list, tuple)):
+                disabled.update(str(k).strip() for k in raw if str(k).strip())
+    return disabled
 
-    The conductor role lives in the GAH worker (service ``conductor.bridge``), but the
-    ACP agent calls tools in its own MCP subprocess, so each call comes back here as
-    one JSON line ``{op: list|call, name, args, token}`` and is answered on the same
-    connection. Bound to 127.0.0.1 and guarded by a per-run random token."""
+
+def _schema_tool_names(schemas):
+    out = []
+    for item in schemas or ():
+        fn = (item.get('function') or item) if isinstance(item, dict) else {}
+        name = fn.get('name')
+        if isinstance(name, str) and name.strip():
+            out.append(name.strip())
+    return out
+
+
+class WorkerToolsAdapter:
+    """Adapt worker-side ``ga.tools`` plugin tools to the bridge ``{tools(), call(name, args)}`` contract."""
+
+    def __init__(self, ctx, ga_tools, disabled=()):
+        self.ctx = ctx
+        self.ga_tools = ga_tools
+        self.disabled = frozenset(str(t).strip() for t in (disabled or ()) if str(t).strip())
+
+    def _disabled_set(self):
+        return _disabled_tools_of(self.ga_tools, self.disabled)
+
+    def _registered_map(self):
+        disabled = self._disabled_set()
+        if hasattr(self.ga_tools, 'registered'):
+            items = self.ga_tools.registered() or {}
+        else:
+            items = getattr(self.ga_tools, 'added', None) or {}
+        return {name: pair for name, pair in items.items() if name and name not in disabled}
+
+    def tools(self):
+        return [schema for schema, _fn in self._registered_map().values()]
+
+    def call(self, name, args):
+        disabled = self._disabled_set()
+        if name in disabled:
+            return False, f"[Error] Tool '{name}' is disabled in this harness profile."
+        entry = self._registered_map().get(name)
+        if entry is None:
+            return False, f"Error: unknown worker tool {name!r}."
+        _schema, fn = entry
+        agent = self.ctx.get('ga.agent') if self.ctx is not None else None
+        handler = getattr(agent, 'handler', None)
+        response = SimpleNamespace(content='', tool_calls=[])
+        call_args = dict(args) if isinstance(args, dict) else {}
+        outcome, log = None, []
+        try:
+            res = fn(handler, call_args, response)
+            if inspect.isgenerator(res):
+                try:
+                    while True:
+                        chunk = next(res)
+                        if isinstance(chunk, str):
+                            log.append(chunk)
+                except StopIteration as stop:
+                    outcome = stop.value
+            else:
+                outcome = res
+        except Exception as exc:  # noqa: BLE001 - report error to agent, keep bridge alive
+            return False, f"[Error] {name}: {type(exc).__name__}: {exc}"
+        if outcome is not None and hasattr(outcome, 'data') and hasattr(outcome, 'next_prompt'):
+            data = outcome.data if outcome.data is not None else outcome.next_prompt
+        else:
+            data = outcome
+        if data is None:
+            data = ''.join(log).strip()
+        text = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False, default=str)
+        ok = True
+        if isinstance(data, dict) and data.get('status') == 'error':
+            ok = False
+        elif isinstance(text, str) and text.lstrip().startswith('[Error]'):
+            ok = False
+        return ok, text
+
+
+class ConductorBridge:
+    """Loopback endpoint through which ga_mcp.py reaches this run's worker-side bridged tools
+    (either ``conductor.bridge`` in conductor parent mode, or ``WorkerToolsAdapter`` for
+    ``ga.tools`` plugin tools such as ``plugin_control``).
+
+    Each call arrives as one JSON line ``{op: list|call, name, args, token}`` and is
+    answered on the same connection. Bound to 127.0.0.1 and guarded by a per-run token."""
 
     def __init__(self, impl):
         import secrets
@@ -1227,21 +1438,73 @@ class ConductorBridge:
             pass
 
 
-def ga_tools_server(root, cwd, bridge=None):
+def ga_tools_server(root, cwd, bridge=None, disable_tools=None):
     """ACP stdio MCP server entry exposing GA's own tools (see ga_mcp.py) and, with a
-    ConductorBridge, this run's conductor tools. ``root=None`` serves only the bridge."""
+    ConductorBridge, this run's bridged conductor or worker plugin tools. ``root=None`` serves only the bridge."""
     if root is not None and not (root / 'ga.py').is_file():
+        root = None
+    disabled = sorted({str(t).strip() for t in (disable_tools or ()) if str(t).strip()})
+    if root is not None and not (set(GA_BASE_TOOLS) - set(disabled)):
         root = None
     if root is None and bridge is None:
         return None
     args = [str(Path(__file__).resolve().parent / 'ga_mcp.py'), '--cwd', cwd]
     if root is not None:
         args += ['--ga-root', str(root)]
+    for name in disabled:
+        args += ['--disable-tool', name]
     env = [{'name': 'PYTHONUTF8', 'value': '1'}, {'name': 'PYTHONIOENCODING', 'value': 'utf-8'}]
     if bridge is not None:
         args += ['--bridge', str(bridge.port)]
         env.append({'name': 'GAH_BRIDGE_TOKEN', 'value': bridge.token})
     return {'name': 'ga-tools', 'command': python_executable(), 'args': args, 'env': env}
+
+
+ToolBridge = ConductorBridge
+
+
+def format_preset_context(preset_info, *, plugin_tools=()):
+    """Format active preset prompt or mode-switch notice for an ACP session."""
+    if not isinstance(preset_info, dict):
+        return ''
+    action = preset_info.get('action') or 'none'
+    if action == 'none':
+        return ''
+    pid = str(preset_info.get('id') or 'standard')
+    name = str(preset_info.get('name') or pid)
+    prev_id = str(preset_info.get('previous_id') or '')
+    prompt = (preset_info.get('prompt') or '').strip()
+    tools_list = [str(t) for t in (plugin_tools or ()) if str(t)]
+    if action == 'reset':
+        header = f'[GAH MODE SWITCH: {prev_id} -> {name} ({pid})]' if prev_id else f'[GAH MODE: {name} ({pid})]'
+        body = (f'The session has switched from mode "{prev_id}" to "{name}" ({pid}). '
+                'Earlier mode-specific instructions no longer apply; follow normal session behavior.')
+        if tools_list:
+            names = ', '.join(f'`{t}`' for t in tools_list)
+            verb = 'is' if len(tools_list) == 1 else 'are'
+            body += f'\nActive GAH worker plugin tool(s) {names} {verb} available via the `ga-tools` MCP server.'
+        return f'{header}\n{body}\n[/GAH MODE]\n\n'
+    if not prompt:
+        return ''
+    if action == 'switch' and prev_id and prev_id != pid:
+        header = f'[GAH MODE SWITCH: {prev_id} -> {name} ({pid})]'
+        lead = (f'The session has switched to mode "{name}" ({pid}), replacing earlier mode '
+                f'"{prev_id}" instructions. Follow the mode instructions below from now on:\n\n')
+    elif action == 'switch' and prev_id == pid:
+        header = f'[GAH MODE UPDATED: {name} ({pid})]'
+        lead = (f'The instructions for mode "{name}" ({pid}) have been updated. '
+                'Follow the updated instructions below from now on:\n\n')
+    else:
+        header = f'[GAH MODE: {name} ({pid})]'
+        lead = ''
+    tool_note = ''
+    if tools_list:
+        names = ', '.join(f'`{t}`' for t in tools_list)
+        verb = 'is' if len(tools_list) == 1 else 'are'
+        tool_note = (f'\n\n[Mode tools: {names} {verb} provided by the `ga-tools` MCP server '
+                     '(your client may show them with a prefix such as `mcp__ga-tools__<name>`). '
+                     'Call them directly through `ga-tools` when the instructions above require them.]')
+    return f'{header}\n{lead}{prompt}{tool_note}\n[/GAH MODE]\n\n'
 
 
 CONDUCTOR_NOTE = ('\n[Conductor tools for this session come from the `ga-tools` MCP server; your '
@@ -1308,14 +1571,29 @@ def direct_request(ctx, config, request, nxt):
     client = server = None
     try:
         conductor = conductor_of(ctx)
+        ga_tools = ctx.get('ga.tools')
+        preset_brief = binding.get('preset') if isinstance(binding.get('preset'), dict) else {}
+        disabled_tools = _disabled_tools_of(ga_tools, preset_brief.get('disable_tools') or ())
         if conductor is not None:
+            # Conductor parent mode enforces strict tool isolation: expose only conductor
+            # tools on the bridge and restrict base GA tools to read-only spot checks.
+            disabled_tools |= set(GA_BASE_TOOLS) - CONDUCTOR_READONLY_GA_TOOLS
             server = ConductorBridge(conductor)
+            bridged_plugin_names = []
+        else:
+            bridged_plugin_names = []
+            if ga_tools is not None:
+                adapter = WorkerToolsAdapter(ctx, ga_tools, disabled=disabled_tools)
+                bridged_schemas = adapter.tools()
+                if bridged_schemas:
+                    server = ConductorBridge(adapter)
+                    bridged_plugin_names = _schema_tool_names(bridged_schemas)
         client = Acp(spec, cwd, timeout=timeout, stopped=bridge.cancelled.is_set,
                      on_update=turn.update, permission=config.get('permission') or 'allow')
         client.initialize()
         root = ga_root()
         ga_on = bool(config.get('ga_tools', True) and root is not None and (root / 'ga.py').is_file())
-        tools = ga_tools_server(root if ga_on else None, cwd, server)
+        tools = ga_tools_server(root if ga_on else None, cwd, server, disable_tools=disabled_tools)
         result, resumed = client.open(cwd, binding.get('acp_session'), [tools] if tools else [])
         resume_failed = bool(binding.get('acp_session') and not resumed)
         after_ask = {**ask, 'handoff': {'agent': key, 'acp_session': client.session,
@@ -1324,6 +1602,7 @@ def direct_request(ctx, config, request, nxt):
             after_ask['acp_session'] = client.session
         after = bridge.call(DIRECT_RPC, after_ask, timeout=10)
         handoff = after.get('handoff') if isinstance(after, dict) else None
+        preset_ctx = after.get('preset') if isinstance(after, dict) else None
         found = options_of(result)
         apply_choice(client, found, 'model', model)
         apply_choice(client, found, 'effort', effort)
@@ -1336,8 +1615,18 @@ def direct_request(ctx, config, request, nxt):
         elif resume_failed:
             text = ('[Note: the previous agent session could not be resumed; this is a fresh session '
                     'without earlier context.]\n\n' + text)
+        preset_block = format_preset_context(
+            preset_ctx,
+            plugin_tools=() if conductor is not None else bridged_plugin_names,
+        )
+        if preset_block:
+            text = preset_block + text
         if not resumed and config.get('ga_memory', True):
-            text = memory_context(ctx, root, tools=ga_on) + text  # agent keeps it for later turns
+            text = memory_context(
+                ctx, root, tools=ga_on,
+                disabled_tools=disabled_tools,
+                plugin_tools=() if conductor is not None else bridged_plugin_names,
+            ) + text  # agent keeps it for later turns
         if conductor is not None:
             # Full instructions once per agent session; later turns only the live state.
             head = conductor.prompt(full=not resumed)
@@ -1347,10 +1636,14 @@ def direct_request(ctx, config, request, nxt):
                                                       'prompt': [{'type': 'text', 'text': text}]})
         stop_reason = response.get('stopReason')
         usage = response.get('usage') or (response.get('_meta') or {}).get('usage')
-        if isinstance(handoff, dict) and handoff.get('target') and stop_reason != 'cancelled':
+        ack_body = {}
+        if isinstance(handoff, dict) and handoff.get('target'):
+            ack_body['handoff_ack'] = {'target': handoff['target'], 'cursor': handoff['cursor']}
+        if isinstance(preset_ctx, dict) and isinstance(preset_ctx.get('ack'), dict):
+            ack_body['preset_ack'] = preset_ctx['ack']
+        if ack_body and stop_reason != 'cancelled':
             try:
-                bridge.call(DIRECT_RPC, {'handoff_ack': {
-                    'target': handoff['target'], 'cursor': handoff['cursor']}}, timeout=10)
+                bridge.call(DIRECT_RPC, ack_body, timeout=10)
             except Exception:
                 pass
     except (OSError, ValueError, AcpError) as exc:

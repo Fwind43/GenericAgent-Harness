@@ -6,9 +6,10 @@ matching ``GenericAgentHandler.do_<name>`` from GA's ``ga.py``, so behaviour (pa
 resolution, output limits, browser bridge) is exactly GA's. Transport is MCP stdio:
 one JSON-RPC 2.0 message per line; stdout carries protocol only, logs go to stderr.
 
-With ``--bridge <port>`` (token in ``GAH_BRIDGE_TOKEN``) it also serves the conductor
-tools of the GAH run that started the agent: each call is one JSON line over a
-loopback TCP connection to that run (see ``ConductorBridge`` in main.py).
+With ``--bridge <port>`` (token in ``GAH_BRIDGE_TOKEN``) it also serves worker-side
+bridged tools (conductor tools or ``ga.tools`` plugin tools such as ``plugin_control``):
+each call is one JSON line over a loopback TCP connection to that run (see
+``ConductorBridge`` in main.py). ``--disable-tool`` hides and refuses disabled tools.
 """
 import argparse
 import json
@@ -45,7 +46,8 @@ class Response:
     content = ''
 
 
-def load(ga_root, cwd):
+def load(ga_root, cwd, disabled=()):
+    disabled = set(disabled or ())
     ga_root = os.path.abspath(ga_root)
     if ga_root not in sys.path:
         sys.path.insert(0, ga_root)
@@ -59,7 +61,7 @@ def load(ga_root, cwd):
     for item in schema:
         fn = item.get('function') or {}
         name = fn.get('name')
-        if name not in TOOLS:
+        if name not in TOOLS or name in disabled:
             continue
         params = json.loads(json.dumps(fn.get('parameters') or {'type': 'object', 'properties': {}}))
         params.setdefault('type', 'object')
@@ -72,7 +74,9 @@ def load(ga_root, cwd):
     return handler, tools, StepOutcome, json_default
 
 
-def run_tool(handler, StepOutcome, json_default, name, args):
+def run_tool(handler, StepOutcome, json_default, name, args, disabled=()):
+    if name in (disabled or ()):
+        return f"Tool '{name}' is disabled in this harness profile.", True
     method = getattr(handler, 'do_' + name, None)
     if name not in TOOLS or method is None:
         return f'Unknown tool: {name}', True
@@ -119,9 +123,38 @@ def bridge_tools(port, token):
     for item in bridge_request(port, token, {'op': 'list'}, timeout=30).get('tools') or []:
         fn = item.get('function') or item
         if fn.get('name'):
+            params = fn.get('parameters') or fn.get('inputSchema') or {'type': 'object', 'properties': {}}
+            if not isinstance(params, dict):
+                params = {'type': 'object', 'properties': {}}
+            else:
+                params = dict(params)
+                params.setdefault('type', 'object')
+                params.setdefault('properties', {})
             tools.append({'name': fn['name'], 'description': fn.get('description') or '',
-                          'inputSchema': fn.get('parameters') or {'type': 'object', 'properties': {}}})
+                          'inputSchema': params})
     return tools
+
+
+def build_instructions(local_tools, extra_tools):
+    parts = []
+    local_names = [t['name'] for t in local_tools]
+    if local_names:
+        if set(local_names) == set(TOOLS):
+            parts.append('GenericAgent (GA) tools: run code, read/patch/write files, and drive the '
+                         "user's real browser (web_scan / web_execute_js). Relative paths resolve "
+                         'against the workspace.')
+        else:
+            parts.append(f'GenericAgent (GA) tools ({", ".join(local_names)}): '
+                         'relative paths resolve against the workspace.')
+    conductor_names = [t['name'] for t in extra_tools if t['name'].startswith(('conductor_', 'autopilot_'))]
+    plugin_names = [t['name'] for t in extra_tools if not t['name'].startswith(('conductor_', 'autopilot_'))]
+    if conductor_names:
+        parts.append('Conductor tools (conductor_*): delegate work to worker sessions; '
+                     'see the conductor instructions in the prompt.')
+    if plugin_names:
+        parts.append(f'GAH worker plugin tools ({", ".join(plugin_names)}): execute inside the GAH worker; '
+                     'see mode/plugin instructions in the prompt.')
+    return ' '.join(parts)
 
 
 def main():
@@ -129,6 +162,7 @@ def main():
     ap.add_argument('--ga-root')
     ap.add_argument('--cwd', default=os.getcwd())
     ap.add_argument('--bridge', type=int)
+    ap.add_argument('--disable-tool', action='append', default=[])
     opts = ap.parse_args()
     out = sys.stdout
     sys.stdout = sys.stderr  # GA prints freely; keep stdout for protocol only
@@ -140,17 +174,23 @@ def main():
     cwd = os.path.abspath(opts.cwd)
     os.makedirs(cwd, exist_ok=True)
     os.chdir(cwd)
-    handler, tools, StepOutcome, json_default = load(opts.ga_root, cwd) if opts.ga_root else (None, [], None, None)
+    disabled = {name.strip() for raw in (opts.disable_tool or ()) for name in raw.split(',') if name.strip()}
+    handler, local_tools, StepOutcome, json_default = (
+        load(opts.ga_root, cwd, disabled) if opts.ga_root else (None, [], None, None)
+    )
     token = os.environ.pop('GAH_BRIDGE_TOKEN', '')
+    extra = []
     remote = set()
     if opts.bridge:
         try:
-            extra = bridge_tools(opts.bridge, token)
+            extra = [t for t in bridge_tools(opts.bridge, token) if t['name'] not in disabled]
         except (OSError, ValueError) as exc:
-            print(f'conductor bridge unavailable: {exc}', file=sys.stderr)
+            print(f'tool bridge unavailable: {exc}', file=sys.stderr)
             extra = []
         remote = {t['name'] for t in extra}
-        tools = tools + extra
+    active_local = [t for t in local_tools if t['name'] not in remote]
+    tools = active_local + extra
+    instructions = build_instructions(active_local, extra)
     lock = threading.Lock()
     running = []
 
@@ -161,17 +201,19 @@ def main():
 
     def call(mid, params):
         name = params.get('name')
-        if name in remote:
+        if name in disabled:
+            text, error = f"Tool '{name}' is disabled in this harness profile.", True
+        elif name in remote:
             try:
                 reply = bridge_request(opts.bridge, token, {'op': 'call', 'name': name,
                                                              'args': params.get('arguments') or {}})
                 text, error = str(reply.get('text') or ''), not reply.get('ok')
             except (OSError, ValueError) as exc:
-                text, error = f'conductor bridge error: {exc}', True
+                text, error = f'tool bridge error: {exc}', True
         elif handler is None:
             text, error = f'Unknown tool: {name}', True
         else:
-            text, error = run_tool(handler, StepOutcome, json_default, name, params.get('arguments'))
+            text, error = run_tool(handler, StepOutcome, json_default, name, params.get('arguments'), disabled)
         send({'jsonrpc': '2.0', 'id': mid, 'result': {'content': [{'type': 'text', 'text': text}], 'isError': error}})
 
     for line in sys.stdin:
@@ -195,11 +237,7 @@ def main():
                 'protocolVersion': params.get('protocolVersion') or PROTOCOL,
                 'capabilities': {'tools': {'listChanged': False}},
                 'serverInfo': {'name': 'ga-tools', 'version': '1'},
-                'instructions': ('GenericAgent (GA) tools: run code, read/patch/write files, and drive the '
-                                 "user's real browser (web_scan / web_execute_js). Relative paths resolve "
-                                 'against the workspace.' if handler is not None else '')
-                                + (' Conductor tools (conductor_*): delegate work to worker sessions; '
-                                   'see the conductor instructions in the prompt.' if remote else '')}})
+                'instructions': instructions}})
         elif method == 'tools/list':
             send({'jsonrpc': '2.0', 'id': mid, 'result': {'tools': tools}})
         elif method == 'tools/call':

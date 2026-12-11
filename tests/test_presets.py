@@ -47,3 +47,18 @@ def test_prompt_without_placeholder_is_unchanged(tmp_path, monkeypatch):
     preset = {"id": "x", "prompt": "plain {other} text", "disable_tools": [], "config": {}}
     recipe = presets.apply(_recipe(), preset)
     assert dict((m.name, c) for m, c in recipe)["ga-prompt"]["append"] == "plain {other} text"
+
+
+def test_expand_prompt_and_live_gah_home_user_preset(tmp_path, monkeypatch):
+    home = tmp_path / "live-home"
+    pdir = home / "presets"
+    pdir.mkdir(parents=True)
+    (pdir / "custom_ops.toml").write_text(
+        'name = "Ops"\nprompt = "Logs at {data_dir}/logs"\ndisable_tools = ["web_scan"]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GAH_HOME", str(home))
+    loaded = presets.get("custom_ops")
+    assert loaded is not None and loaded["name"] == "Ops"
+    assert loaded["disable_tools"] == ["web_scan"]
+    assert presets.expand_prompt(loaded) == f"Logs at {home.resolve()}/logs"

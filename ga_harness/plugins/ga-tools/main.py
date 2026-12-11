@@ -51,6 +51,14 @@ class ToolRegistry:
     def names(self) -> list[str]:
         return [_name(t) for t in self.mod.TOOLS_SCHEMA]
 
+    def registered(self) -> dict[str, tuple[dict, object]]:
+        """Enabled plugin-registered tools as ``{name: (schema, fn)}``."""
+        return {name: pair for name, pair in self.added.items() if name not in self.disabled}
+
+    def disabled_names(self) -> set[str]:
+        """Tool names currently disabled in this registry."""
+        return {name for name, count in self.disabled.items() if count}
+
     # ---- handler methods -----------------------------------------------
     def _set(self, name: str, fn):
         attr = "do_" + name

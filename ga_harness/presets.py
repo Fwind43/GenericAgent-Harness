@@ -37,6 +37,7 @@ from . import paths
 
 BUILTIN_DIR = Path(__file__).with_name("presets")
 USER_DIR = paths.home() / "presets"
+_INITIAL_USER_DIR = USER_DIR
 PROTECTED = frozenset(("ga-core", "ga-hooks", "ga-events", "ga-stdout"))
 STANDARD = "standard"
 _ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -86,10 +87,20 @@ def _parse(path):
             "builtin": path.parent == BUILTIN_DIR}
 
 
+def _user_dir() -> Path:
+    return USER_DIR if USER_DIR != _INITIAL_USER_DIR else paths.home() / "presets"
+
+
+def expand_prompt(preset) -> str:
+    """Return ``preset['prompt']`` with ``{data_dir}`` resolved to the live data directory."""
+    prompt = (preset or {}).get("prompt") or ""
+    return prompt.replace("{data_dir}", str(paths.home().resolve())) if prompt else ""
+
+
 def load(dirs=None):
     """Return {id: preset}; invalid files are skipped and reported under ``errors``."""
     presets, errors = {}, {}
-    for folder in dirs or (BUILTIN_DIR, USER_DIR):
+    for folder in dirs or (BUILTIN_DIR, _user_dir()):
         folder = Path(folder)
         if not folder.is_dir():
             continue
@@ -138,7 +149,7 @@ def apply(recipe, preset):
     if preset.get("prompt"):
         config = need("ga-prompt")
         old = config.get("append", "")
-        prompt = preset["prompt"].replace("{data_dir}", str(paths.home().resolve()))
+        prompt = expand_prompt(preset)
         config["append"] = (old + "\n\n" if old else "") + prompt
     if preset.get("disable_tools"):
         config = need("ga-tools")
