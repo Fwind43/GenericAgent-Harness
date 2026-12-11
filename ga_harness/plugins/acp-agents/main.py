@@ -925,40 +925,132 @@ class Turn:
             self.mark()
             self.tool(update)
 
+    def _emit_tool_call(self, tid):
+        tool = self.tools[tid]
+        if 'emitted' not in tool:
+            tool['emitted'] = True
+            self.emit('tool.call', id='acp:' + tid, name=self.tool_name(tool), args=self.tool_args(tool))
+
     def tool(self, update):
         tid = str(update.get('toolCallId') or len(self.order))
         tool = self.tools.get(tid)
         if tool is None:
             tool = self.tools[tid] = {'started': time.monotonic()}
             self.order.append(tid)
-        for key in ('title', 'kind', 'status', 'rawInput', 'rawOutput', 'locations'):
-            if update.get(key) is not None:
-                tool[key] = update[key]
-        if update.get('content') is not None:
-            tool['content'] = content_text(update['content'])
-        if 'emitted' not in tool:
-            tool['emitted'] = True
             self.turn_has_tools = True
             self.open_tools.add(tid)
-            self.emit('tool.call', id='acp:' + tid, name=self.tool_name(tool), args=tool.get('rawInput') or {})
+        for key in ('kind', 'status', 'rawOutput', 'locations'):
+            if update.get(key) is not None:
+                tool[key] = update[key]
+        if update.get('title') is not None and (str(update['title']).strip() or 'title' not in tool):
+            tool['title'] = update['title']
+        if update.get('rawInput') is not None and (update['rawInput'] or 'rawInput' not in tool):
+            tool['rawInput'] = update['rawInput']
+        if update.get('content') is not None:
+            tool['content'] = content_text(update['content'])
+        if 'emitted' not in tool and self._tool_ready(tool):
+            self._emit_tool_call(tid)
         if tid in self.open_tools and tool.get('status') in self.DONE:
             self.finish_tool(tid, tool['status'] == 'completed')
 
-    # Conductor tools reach the agent through the ga-tools MCP server, so clients title
-    # them e.g. ``mcp__ga-tools__conductor_say`` or ``ga-tools.conductor_say``. GAH's UI
-    # and channels key on the bare name (conductor_say is the user-facing reply).
-    # Some clients (agy) add a verb and use single underscores: ``Run mcp_ga-tools_conductor_say``.
-    CONDUCTOR_TITLE = re.compile(r'(?:[A-Za-z]+:?\s+)?(?:mcp_{1,2}[\w-]+?_{1,2}|[\w-]+[./:]\s*)?'
-                                 r'(conductor_[a-z]+(?:_[a-z]+)*)'
+    # Conductor/autopilot tools reach the agent through the ga-tools MCP server, so clients
+    # title them e.g. ``mcp__ga-tools__conductor_say``, ``ga-tools.conductor_say``,
+    # ``Run mcp_ga-tools_conductor_say``, or ``MCP Tool conductor_say``. GAH's UI, channels
+    # and conductor meta-tool checks key on the bare name.
+    CONDUCTOR_TITLE = re.compile(r'(?:[A-Za-z]+:?\s+)*(?:mcp_{1,2}[\w-]+?_{1,2}|[\w-]+[./:]\s*)?'
+                                 r'((?:conductor|autopilot)_[a-z]+(?:_[a-z]+)*)'
                                  r'(?:\s*\(.*\))?')
+    _GENERIC_TITLES = frozenset({'tool', 'mcp tool', 'call mcp tool'})
+
+    @staticmethod
+    def _mcp_wrapper(raw):
+        """Extract ``(server, tool_name, arguments)`` from a lazy-MCP wrapper rawInput
+        such as ``{"ServerName": "ga-tools", "ToolName": "conductor_say", "Arguments": {...}}``."""
+        if isinstance(raw, str):
+            text = raw.strip()
+            if not text.startswith('{'):
+                return None
+            try:
+                raw = json.loads(text)
+            except ValueError:
+                return None
+        if not isinstance(raw, dict):
+            return None
+        if 'ToolName' in raw and ('ServerName' in raw or 'Arguments' in raw):
+            s_key, t_key, a_key = 'ServerName', 'ToolName', 'Arguments'
+        elif 'toolName' in raw and ('serverName' in raw or 'arguments' in raw):
+            s_key, t_key, a_key = 'serverName', 'toolName', 'arguments'
+        else:
+            return None
+        if set(raw) - {s_key, t_key, a_key}:
+            return None
+        name = raw.get(t_key)
+        server = raw.get(s_key)
+        if not isinstance(name, str) or not name.strip():
+            return None
+        if server is not None and not isinstance(server, str):
+            return None
+        has_args = a_key in raw
+        args = raw.get(a_key)
+        if isinstance(args, str):
+            try:
+                parsed = json.loads(args)
+                if isinstance(parsed, dict):
+                    args = parsed
+            except ValueError:
+                pass
+        if has_args and args is not None and not isinstance(args, dict):
+            return None
+        return (server or '').strip(), name.strip(), (args if isinstance(args, dict) else {})
 
     @classmethod
     def tool_name(cls, tool):
+        wrapper = cls._mcp_wrapper(tool.get('rawInput'))
+        if wrapper is not None:
+            server, wrapped_name, _ = wrapper
+            match = cls.CONDUCTOR_TITLE.fullmatch(wrapped_name)
+            if match:
+                return match.group(1)
+            if server == 'ga-tools':
+                return wrapped_name[:200]
         title = str(tool.get('title') or tool.get('kind') or 'tool').strip()
         match = cls.CONDUCTOR_TITLE.fullmatch(title)
         return match.group(1) if match else title[:200]
 
+    @classmethod
+    def tool_args(cls, tool):
+        raw = tool.get('rawInput')
+        wrapper = cls._mcp_wrapper(raw)
+        if wrapper is not None:
+            return wrapper[2]
+        return raw or {}
+
+    @classmethod
+    def _tool_ready(cls, tool):
+        """Whether enough of a tool call has arrived to emit ``tool.call`` once.
+
+        Downstream consumers append on every ``tool.call`` rather than upserting, so
+        hold back skeleton/pending updates until title/rawInput (and ``conductor_say``
+        text) arrive. ``finish_tool`` always flushes before finishing.
+        """
+        if tool.get('status') in cls.DONE:
+            return True
+        if cls.tool_name(tool) == 'conductor_say':
+            args = cls.tool_args(tool)
+            return isinstance(args, dict) and bool(str(args.get('text') or '').strip())
+        raw = tool.get('rawInput')
+        has_input = bool(raw) if isinstance(raw, (dict, list, str)) else raw is not None
+        if has_input:
+            return True
+        title = str(tool.get('title') or '').strip()
+        if not title or tool.get('status') == 'pending':
+            return False
+        if re.sub(r'[\s_:-]+', ' ', title.lower()).strip() in cls._GENERIC_TITLES:
+            return False
+        return True
+
     def finish_tool(self, tid, ok):
+        self._emit_tool_call(tid)
         tool = self.tools[tid]
         self.open_tools.discard(tid)
         output = tool.get('content') or ''
