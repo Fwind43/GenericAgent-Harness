@@ -1259,11 +1259,13 @@ def conductor_of(ctx):
 
 
 def direct_request(ctx, config, request, nxt):
-    if request.get('source', 'user') not in ('user', 'conductor'):
-        return nxt(request)
     bridge = ctx.get('run.host')
     query = request.get('query') if isinstance(request.get('query'), str) else ''
-    mention = MENTION.match(query) if request.get('source', 'user') == 'user' else None
+    # All run sources (conductor, conductor-reflect, scheduler, channel:*, swarm, worldline,
+    # global-manager, ...) honor the session's ACP binding (#25); one-off "@agent" mentions
+    # stay restricted to interactive user messages so wake-up/event payloads cannot trigger them.
+    source = request.get('source', 'user')
+    mention = MENTION.match(query) if source == 'user' else None
     if mention:
         try:
             known = agents(config)
