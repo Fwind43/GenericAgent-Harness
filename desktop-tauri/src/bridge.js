@@ -42,7 +42,8 @@
     }),
   }) });
   // WebView2 does not raise a new-window request for plain <a target="_blank"> clicks here, so route them out ourselves.
-  document.addEventListener('click', e => {
+  // Listen on window in the bubble phase so page/React/document click handlers can preventDefault() first (#26).
+  window.addEventListener('click', e => {
     if (e.defaultPrevented || e.button !== 0) return;
     const a = e.target instanceof Element ? e.target.closest('a[href]') : null;
     if (!a || (a.target || '').toLowerCase() !== '_blank') return;
@@ -52,7 +53,7 @@
     e.preventDefault();
     // Backend pages (attachments, api/file) need this session's cookie: keep them in the app.
     send(url.origin === location.origin ? 'openWindow' : 'openExternal', url.href);
-  }, true);
+  });
   // Referenced local files (links and inline video/audio/images served from api/file) get a
   // native file menu, like the Electron shell's "Show in folder" for file links.
   const fileURL = target => {

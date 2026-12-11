@@ -55,10 +55,11 @@ export function MessageAttachments({ items }: { items?: Attachment[] }) {
   const [open, setOpen] = useState<number | null>(null);
   if (!items?.length) return null;
   const images = items.filter(a => a.image);
-  // href/target stay so middle-click, ctrl/cmd-click and "open link in new tab" keep working;
-  // a plain click previews in this window (#16) instead of spawning a desktop/browser window.
+  // href stays so middle-click, ctrl/cmd-click and "open link in new tab" keep working;
+  // a plain click previews in this window (#16). Omitting target="_blank" keeps older Tauri
+  // shells whose capture-phase bridge intercepts _blank clicks from also opening a window (#26).
   return <div className="gah-msg-attach">{items.map((a, i) => a.image
-    ? <a key={i} href={a.url} target="_blank" rel="noreferrer" className="gah-msg-img" title={a.name}
+    ? <a key={i} href={a.url} className="gah-msg-img" title={a.name}
         onClick={event => { if (!plainClick(event)) return; event.preventDefault(); setOpen(images.indexOf(a)); }}>
         <img src={a.url} alt={a.name} loading="lazy" /></a>
     : <a key={i} href={a.url} download={a.name} className="gah-msg-file" title={a.name}><span>📄</span><span className="gah-attach-name">{a.name}<small>{size(a.size)}</small></span></a>)}

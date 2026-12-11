@@ -1,7 +1,8 @@
-"""Optional real-browser regression for issue #16: sent images preview inside the current window.
+"""Optional real-browser regression for issues #16 and #26: sent images preview inside the current window.
 
 Run with: uv run --extra dev --with playwright pytest tests/test_ui_web_attachments_browser.py
 """
+from pathlib import Path
 import struct
 import zlib
 
@@ -10,6 +11,38 @@ import pytest
 pw = pytest.importorskip("playwright.sync_api")
 
 from tests.test_ui_web_output_browser import browser, output_app  # noqa: F401  (fixtures)
+
+BRIDGE_JS = Path(__file__).resolve().parents[1] / "desktop-tauri" / "src" / "bridge.js"
+
+# Captures window.__TAURI_INTERNALS__.invoke calls the same way Tauri's WebView does.
+TAURI_STUB_JS = """
+window.__tauriCalls = [];
+window.__TAURI_INTERNALS__ = {
+  invoke(cmd, args) {
+    window.__tauriCalls.push({ cmd, args });
+    return Promise.resolve(null);
+  },
+};
+"""
+
+# Exact click interceptor shipped in Tauri desktop shell 0.1.5 (capture phase on document).
+LEGACY_CAPTURE_BRIDGE_JS = """
+(() => {
+  const invoke = window.__TAURI_INTERNALS__?.invoke;
+  if (!invoke) return;
+  const send = (action, payload) => { invoke('desktop_call', { action, payload }); };
+  document.addEventListener('click', e => {
+    if (e.defaultPrevented || e.button !== 0) return;
+    const a = e.target instanceof Element ? e.target.closest('a[href]') : null;
+    if (!a || (a.target || '').toLowerCase() !== '_blank') return;
+    let url;
+    try { url = new URL(a.href, location.href); } catch { return; }
+    if (!['http:', 'https:', 'mailto:'].includes(url.protocol)) return;
+    e.preventDefault();
+    send(url.origin === location.origin ? 'openWindow' : 'openExternal', url.href);
+  }, true);
+})();
+"""
 
 
 def png(width, height, rgb):
@@ -35,8 +68,10 @@ def history(*attachments):
     ]
 
 
-def open_page(browser, base, viewport=(1280, 900)):
+def open_page(browser, base, viewport=(1280, 900), init_script=None):
     context = browser.new_context(locale="zh-CN", viewport={"width": viewport[0], "height": viewport[1]})
+    if init_script:
+        context.add_init_script(init_script)
     pages = []
     context.on("page", lambda new_page: pages.append(new_page))
 
@@ -64,8 +99,9 @@ def test_sent_image_previews_in_window(output_app, browser):
     try:
         thumbs = page.locator(".gah-msg-img")
         pw.expect(thumbs).to_have_count(2)
-        # The link still targets a new tab for middle/ctrl-click, but a plain click stays here.
-        assert thumbs.first.get_attribute("target") == "_blank"
+        # Keep href for middle/ctrl-click & context menu, but omit target="_blank" (#26).
+        assert thumbs.first.get_attribute("href") == "/test-img/red.png"
+        assert thumbs.first.get_attribute("target") is None
         thumbs.first.click()
         box = page.locator("dialog.gah-lightbox")
         pw.expect(box).to_be_visible()
@@ -86,6 +122,10 @@ def test_sent_image_previews_in_window(output_app, browser):
         box.locator(".gah-lightbox-nav.prev").click()
         pw.expect(img).to_have_attribute("src", "/test-img/blue.png")
         assert box.locator(".gah-lightbox-download").get_attribute("download") == "blue.png"
+        ext = box.locator(".gah-lightbox-external")
+        assert ext.get_attribute("href") == "/test-img/blue.png"
+        assert ext.get_attribute("target") == "_blank"
+        assert ext.get_attribute("rel") == "noreferrer"
 
         page.keyboard.press("Escape")
         pw.expect(box).to_have_count(0)
@@ -148,6 +188,98 @@ def test_pending_image_previews_before_send(output_app, browser):
         page.keyboard.press("Escape")
         pw.expect(box).to_have_count(0)
         pw.expect(page.locator(".gah-attach")).to_have_count(1)  # Esc did not drop the draft
+        assert len(pages) == 1 and errors == []
+    finally:
+        context.close()
+
+
+def _nav_calls(page):
+    calls = page.evaluate("() => window.__tauriCalls")
+    return [
+        (entry["args"]["action"], entry["args"]["payload"])
+        for entry in calls
+        if entry["cmd"] == "desktop_call" and entry["args"]["action"] in ("openWindow", "openExternal")
+    ]
+
+
+def test_tauri_legacy_capture_bridge_does_not_open_extra_window(output_app, browser):
+    """Frontend fix alone must work with legacy shell 0.1.5's capture-phase bridge (#26)."""
+    fe, _, base = output_app
+    fe.messages = history(attachment("red.png", "/test-img/red.png"))
+    context, page, pages, errors = open_page(browser, base, init_script=TAURI_STUB_JS + LEGACY_CAPTURE_BRIDGE_JS)
+    try:
+        thumb = page.locator(".gah-msg-img").first
+        assert thumb.get_attribute("href") == "/test-img/red.png"
+        assert thumb.get_attribute("target") is None
+
+        thumb.click()
+        box = page.locator("dialog.gah-lightbox")
+        pw.expect(box).to_be_visible()
+        assert _nav_calls(page) == [], "plain click on sent image must not trigger openWindow/openExternal"
+        assert len(pages) == 1
+
+        box.locator(".gah-lightbox-external").click()
+        assert _nav_calls(page) == [("openWindow", f"{base.rstrip('/')}/test-img/red.png")]
+        assert len(pages) == 1 and errors == []
+    finally:
+        context.close()
+
+
+def test_tauri_bridge_respects_prevent_default_and_routes_target_blank(output_app, browser):
+    """Current desktop-tauri/src/bridge.js runs after page handlers so preventDefault() wins (#26)."""
+    fe, _, base = output_app
+    fe.messages = history(attachment("red.png", "/test-img/red.png"), attachment("blue.png", "/test-img/blue.png"))
+    bridge_script = BRIDGE_JS.read_text(encoding="utf-8").replace("__GAH_PLATFORM__", "win32")
+    context, page, pages, errors = open_page(browser, base, init_script=TAURI_STUB_JS + "\n" + bridge_script)
+    try:
+        assert page.evaluate("() => window.gahDesktop?.version") == 1
+
+        page.locator(".gah-msg-img").first.click()
+        box = page.locator("dialog.gah-lightbox")
+        pw.expect(box).to_be_visible()
+        assert _nav_calls(page) == []
+
+        box.locator(".gah-lightbox-external").click()
+        assert _nav_calls(page) == [("openWindow", f"{base.rstrip('/')}/test-img/red.png")]
+
+        page.keyboard.press("Escape")
+        pw.expect(box).to_have_count(0)
+
+        # Mount test links to verify preventDefault() suppression (element & document bubble)
+        # alongside normal same-origin openWindow and cross-origin openExternal routing.
+        page.evaluate("""() => {
+          const wrap = document.createElement('div');
+          wrap.id = 'bridge-test-links';
+          wrap.style.cssText = 'position:fixed;top:0;left:0;z-index:99999;background:#fff;padding:8px';
+          const mk = (id, href, text) => {
+            const a = document.createElement('a');
+            a.id = id; a.href = href; a.target = '_blank'; a.textContent = text;
+            a.style.marginRight = '8px';
+            wrap.append(a);
+            return a;
+          };
+          const preventedEl = mk('t-prevent-el', '/test-img/blue.png', 'prevent-el');
+          preventedEl.addEventListener('click', e => e.preventDefault());
+          mk('t-prevent-doc', '/test-img/blue.png', 'prevent-doc');
+          document.addEventListener('click', e => {
+            if (e.target instanceof Element && e.target.closest('#t-prevent-doc')) e.preventDefault();
+          });
+          mk('t-same', '/test-img/blue.png', 'same');
+          mk('t-ext', 'https://example.com/docs', 'ext');
+          document.body.append(wrap);
+          window.__tauriCalls = [];
+        }""")
+
+        page.locator("#t-prevent-el").click()
+        page.locator("#t-prevent-doc").click()
+        assert _nav_calls(page) == [], "preventDefault() on _blank link must suppress Tauri routing"
+
+        page.locator("#t-same").click()
+        page.locator("#t-ext").click()
+        assert _nav_calls(page) == [
+            ("openWindow", f"{base.rstrip('/')}/test-img/blue.png"),
+            ("openExternal", "https://example.com/docs"),
+        ]
         assert len(pages) == 1 and errors == []
     finally:
         context.close()
