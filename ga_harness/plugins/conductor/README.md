@@ -94,18 +94,25 @@ policy. Reflect events do not by themselves reactivate the model's automatic
 continuation loop.
 
 - `conductor_finish` pauses active continuation but leaves sources watching.
-- Explicitly stopping a source, disabling conductor mode, or unloading the plugin
-  stops its owned script process. Stopping a source does not cancel an already
-  submitted model run or its child tasks.
+- Explicitly stopping a source or turning off event reflection for its session
+  stops its owned script process and removes the source (including inline scripts).
+  Unloading or restarting the host/plugin stops child processes while preserving
+  active sources so they can auto-resume on startup. Stopping a source does not
+  cancel an already submitted model run or its child tasks.
 - A script exception, invalid return value or timeout ends that source with an
   error rather than silently retrying script execution.
 - Each script call has a 30-second default timeout (configurable from 1 to 300).
   A source defaults to a one-day lifetime (configurable from 1 second to 7 days).
   Waiting for a submitted run result is additionally limited to one hour.
-- Metadata and inline scripts are stored beside `conductor.json`. A restart marks
-  nonterminal sources interrupted; it does not restart scripts or replay events.
-  Register a replacement explicitly after checking whether the last event ran.
-  This is not a durable or exactly-once job queue.
+- Metadata and inline scripts are stored beside `conductor.json`. Graceful
+  shutdown stops running child processes without discarding active sources or
+  inline scripts. On startup, active sources that have not expired and whose
+  session still exists with event reflection enabled automatically resume in
+  fresh child processes: in-memory script state is reset, `init(args)` runs
+  again, stale pre-restart events are not replayed, and `ONCE` sources that had
+  already triggered finish without re-triggering. Sources with missing scripts or
+  exceeding session/global limits on restart are marked `interrupted` and
+  reported to their owning session. This is still not an exactly-once job queue.
 
 ## Trust and authoring rules
 
@@ -129,8 +136,10 @@ Stop the old id before replacing a source.
 - Pending wakes resume on plugin startup or re-enable. Failed submissions retry
   indefinitely with exponential backoff capped at five minutes. Busy sessions and
   earlier user messages defer delivery without counting as submission failures.
-  Disabled conductors remain dormant. Reflect scripts still require explicit
-  re-registration after restart; their execution is not replayed.
+  Disabled conductors remain dormant. Eligible non-expired reflect sources
+  auto-resume on startup (re-running `init(args)` with fresh script state and no
+  replay of stale pre-restart events), while missing-script or over-limit sources
+  are reported as interrupted.
 - The panel exposes save/archive errors and repeatedly failing deliveries. Storage
   must become writable again for delivery intents and acknowledgements to survive
   a host crash; an in-memory warning is not a substitute for durable storage.

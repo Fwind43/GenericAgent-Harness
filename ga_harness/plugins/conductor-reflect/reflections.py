@@ -2,7 +2,15 @@
 
 All script code runs in a persistent child Python, never in the host. Metadata
 is in conductor.json; inline scripts and temporary IPC live beside that file.
-After a restart sources are explicitly interrupted, not silently replayed.
+
+Graceful shutdown stops child script processes while preserving active
+(non-terminal) source records and inline scripts. On startup, ``resume()``
+re-launches eligible non-expired sources for sessions that still exist with
+event reflection enabled: in-memory script state is reset, ``init(args)`` runs
+again, stale pre-restart events are not replayed, and ``ONCE`` sources that
+already triggered finish without re-triggering. Sources whose script file is
+missing or that exceed session/global limits on restart are marked
+``interrupted`` with a pending notification for the owning session.
 
 A source that has stopped watching (stopped/done/error/interrupted) is dropped
 from the records once nothing is left to do for it: its worker thread has exited
@@ -94,14 +102,134 @@ class Reflections:
         # late ``stop`` still reports how the source ended instead of failing.
         self.ended = OrderedDict()
         for item in records.values():
-            if item.get("status") not in TERMINAL:
-                item.update(status="interrupted", error="Host/plugin restarted; script state was lost. "
-                            "Register again explicitly; the last event may already have run.",
-                            finished=time.time())
-                item.pop("message", None)
-            item.pop("notify_error", None)
+            if item.get("status") in TERMINAL and item.get("notify_error"):
+                item.update(notify_error="pending", retries=0)
             item.pop("retry_at", None)
         self._prune()
+
+    def notice_parents(self):
+        """Sessions with an undelivered end-of-source notice."""
+        with self.lock:
+            return sorted({r["parent"] for r in self.records.values()
+                           if r.get("notify_error") == "pending" and r.get("parent")})
+
+    def _spawn(self, item):
+        # Caller holds self.lock.
+        self.directory.mkdir(parents=True, exist_ok=True)
+        control = {"stop": threading.Event(), "proc": None, "early": {}}
+        self.workers[item["id"]] = control
+        thread = threading.Thread(target=self._loop, args=(item, control),
+                                  name="conductor-" + item["id"], daemon=True)
+        control["thread"] = thread
+        thread.start()
+
+    def resume(self, allow=None):
+        """Restore eligible persisted sources after a host/plugin restart.
+
+        ``allow(parent)`` checks whether ``parent`` still exists and has event
+        reflection enabled; when omitted, all parents are considered allowed.
+        Returns the list of resumed source ids.
+        """
+        with self.lock:
+            if self.closed:
+                return []
+            parents = {item.get("parent") for item in self.records.values() if item.get("parent")}
+        allowed = {parent: (bool(allow(parent)) if callable(allow) else True) for parent in parents}
+        resumed = []
+        notify_parents = set()
+        changed = False
+        now = time.time()
+        with self.lock:
+            if self.closed:
+                return []
+            global_count = len(self.workers)
+            per_session = {}
+            for wrid in self.workers:
+                witem = self.records.get(wrid)
+                if witem and witem.get("parent"):
+                    p = witem["parent"]
+                    per_session[p] = per_session.get(p, 0) + 1
+            ordered = sorted(self.records.items(),
+                             key=lambda pair: (pair[1].get("created") or 0, pair[0]))
+            for rid, item in ordered:
+                item.setdefault("id", rid)
+                parent = item.get("parent")
+                status = item.get("status")
+                if status in TERMINAL:
+                    if item.get("notify_error"):
+                        if not parent or not allowed.get(parent, False):
+                            item.pop("notify_error", None)
+                            item.pop("retry_at", None)
+                            changed = True
+                        else:
+                            item.update(notify_error="pending", retries=0)
+                            item.pop("retry_at", None)
+                            notify_parents.add(parent)
+                    else:
+                        changed = True
+                    continue
+                if rid in self.workers:
+                    continue
+                changed = True
+                if not parent or not allowed.get(parent, False):
+                    self._end(item, "stopped", "Event reflection turned off or session removed")
+                    continue
+                expires = item.get("expires")
+                if expires is not None and expires <= now:
+                    self._end(item, "done")
+                    continue
+                if item.get("once") and (status in ("waiting", "callback")
+                                         or item.get("run_id") or item.get("triggers", 0) > 0):
+                    self._end(item, "done")
+                    continue
+                raw_path = item.get("path")
+                script_path = Path(raw_path) if isinstance(raw_path, str) and raw_path.strip() else None
+                if script_path is None or not script_path.is_file():
+                    self._end(
+                        item, "interrupted",
+                        f"Host/plugin restarted and reflect script is missing ({raw_path or 'no path'}). "
+                        "Register again explicitly if still needed.",
+                        notify=True,
+                    )
+                    notify_parents.add(parent)
+                    continue
+                if global_count >= GLOBAL_LIMIT or per_session.get(parent, 0) >= PER_SESSION:
+                    self._end(
+                        item, "interrupted",
+                        f"Host/plugin restarted and reflect limit was reached "
+                        f"({PER_SESSION} per session, {GLOBAL_LIMIT} globally). "
+                        "Stop an unneeded source and register again explicitly if still needed.",
+                        notify=True,
+                    )
+                    notify_parents.add(parent)
+                    continue
+                for stale in ("message", "result", "retry_at", "run_id", "result_deadline",
+                              "notify_error", "retries", "next_check", "finished"):
+                    item.pop(stale, None)
+                item["error"] = ""
+                if not isinstance(item.get("args"), list):
+                    item["args"] = []
+                if not isinstance(item.get("timeout"), (int, float)):
+                    item["timeout"] = 30
+                item.setdefault("created", now)
+                item.setdefault("triggers", 0)
+                item.setdefault("interval", 5)
+                item.setdefault("once", False)
+                item.setdefault("title", script_path.stem or "Reflect")
+                item["status"] = "starting"
+                self._spawn(item)
+                global_count += 1
+                per_session[parent] = per_session.get(parent, 0) + 1
+                resumed.append(rid)
+            before = len(self.records)
+            self._prune()
+            if len(self.records) != before:
+                changed = True
+        if changed:
+            self.publish()
+        for parent in sorted(notify_parents):
+            self.wake(parent)
+        return resumed
 
     def public(self, item):
         return {k: v for k, v in item.items() if k not in {"message", "result", "args", "notify_error"}}
@@ -215,12 +343,7 @@ class Reflections:
                         status="starting", interval=5, once=False, triggers=0,
                         **(dict(instruction=instruction) if instruction else {}))
             self.records[rid] = item
-            control = {"stop": threading.Event(), "proc": None, "early": {}}
-            self.workers[rid] = control
-            thread = threading.Thread(target=self._loop, args=(item, control),
-                                      name="conductor-" + rid, daemon=True)
-            control["thread"] = thread
-            thread.start()
+            self._spawn(item)
         self.publish()
         return self.public(item)
 
@@ -231,7 +354,7 @@ class Reflections:
         item.update(status=status, error=error[:4000], finished=time.time())
         item.pop("message", None)
         item.pop("result", None)
-        if notify and status == "error":
+        if notify and status in ("error", "interrupted"):
             item.update(notify_error="pending", retries=0)
             item.pop("retry_at", None)
         else:
@@ -259,10 +382,16 @@ class Reflections:
     def claim(self, item):
         if item.get("notify_error") == "pending":
             item["notify_error"] = "submitting"
-            parts = [
-                f"[Conductor event error \u00b7 {item['title']} ({item['id']})]",
-                f"Event source exited with error and is now stopped:\n{item.get('error') or 'Unknown error'}",
-            ]
+            if item.get("status") == "interrupted":
+                parts = [
+                    f"[Conductor event interrupted \u00b7 {item['title']} ({item['id']})]",
+                    f"Event source could not be resumed after restart and is now stopped:\n{item.get('error') or 'Unknown error'}",
+                ]
+            else:
+                parts = [
+                    f"[Conductor event error \u00b7 {item['title']} ({item['id']})]",
+                    f"Event source exited with error and is now stopped:\n{item.get('error') or 'Unknown error'}",
+                ]
             if item.get("instruction"):
                 parts.append(f"Action: {item['instruction']}")
             return "\n".join(parts)
@@ -284,7 +413,8 @@ class Reflections:
         item.update(status="waiting", run_id=run_id, triggers=item["triggers"] + 1,
                     result_deadline=time.time() + 3600, retries=0)
         item.pop("message", None)
-        early = self.workers[item["id"]]["early"].pop(run_id, None)
+        control = self.workers.get(item["id"])
+        early = control["early"].pop(run_id, None) if control else None
         if early is not None:
             item.update(status="callback", result=early)
 
@@ -321,7 +451,9 @@ class Reflections:
                     item.update(status="callback", result=result)
                 elif item["status"] == "submitting":
                     # A very fast run may finish before frontend.submit returns its id.
-                    self.workers[item["id"]]["early"][run_id] = result
+                    control = self.workers.get(item["id"])
+                    if control is not None:
+                        control["early"][run_id] = result
 
     def _loop(self, item, control):
         stop, proc = control["stop"], None
@@ -373,9 +505,10 @@ class Reflections:
 
                 reply = request("init", args=item["args"])
                 with self.lock:
-                    if not stop.is_set():
-                        item.update(status="sleeping", interval=reply["interval"], once=reply["once"],
-                                    next_check=time.time())
+                    if stop.is_set():
+                        return
+                    item.update(status="sleeping", interval=reply["interval"], once=reply["once"],
+                                next_check=time.time())
                 self.publish()
                 while not stop.is_set():
                     with self.lock:
@@ -411,7 +544,9 @@ class Reflections:
                     stop.wait(0.5)
         except Exception as error:
             with self.lock:
-                notify = item["status"] not in TERMINAL and not self.closed
+                if self.closed:
+                    return
+                notify = item["status"] not in TERMINAL
                 self._end(item, "error", str(error), notify=notify)
             self.publish()
             if notify:
@@ -440,9 +575,10 @@ class Reflections:
         with self.lock:
             self.closed = True
             controls = list(self.workers.values())
-            for item in self.records.values():
-                self._end(item, "interrupted", "Conductor plugin stopped; register again explicitly")
+            for control in controls:
+                control["stop"].set()
         # Only our script PIDs are stopped. Never touch a harness or model worker.
+        # Active sources and their inline scripts are preserved so startup can resume them.
         for control in controls:
             proc = control["proc"]
             if proc is not None and proc.poll() is None:

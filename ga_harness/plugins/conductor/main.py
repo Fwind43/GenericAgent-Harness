@@ -680,8 +680,7 @@ def apply(ctx, config):
             on = bool(reflect_on.get(sid))
             reflect = {"reflect": on,
                        "reflect_requested": on and _reflect_requested((sessions.get(sid) or {}).get("messages") or []),
-                       "reflect_active": on and any(r.get("status") in ("running", "pending", "submitting", "waiting", "callback")
-                                                    for r in reflections.listing(sid))}
+                       "reflect_active": on and bool(reflections.listing(sid))}
             if enabled.get(sid):
                 return {"role": "parent", **_counts(sid), "policy": policies.get(sid),
                         "active": bool(active.get(sid)), **reflect}
@@ -1856,7 +1855,6 @@ def apply(ctx, config):
     Reflections = ctx.get("conductor.reflect")  # provided by the conductor-reflect plugin
     reflections = Reflections(store.data["reflections"], store.path.parent / "conductor-reflect",
                               lock, _publish, _schedule_wake)
-    store.save()  # persist interrupted sources after a host/plugin restart
     ctx.scope.add(runs.register_rpc("conductor", rpc))
     ctx.scope.add(runs.register_worker_plugin("conductor-worker"))
     ctx.scope.add(runs.register_worker_plugin("ga-steer"))
@@ -1951,6 +1949,38 @@ def apply(ctx, config):
             continued.clear()
             store.save()
     ctx.scope.add(close)
+
+    def _session_alive(sid):
+        exists = getattr(sessions, "exists", None)
+        if callable(exists):
+            try:
+                return bool(exists(sid))
+            except Exception:
+                return False
+        getter = getattr(sessions, "get", None)
+        if not callable(getter):
+            return True
+        try:
+            return getter(sid, light=True) is not None
+        except TypeError:
+            try:
+                return getter(sid) is not None
+            except Exception:
+                return False
+        except Exception:
+            return False
+
+    def _can_resume_reflect(parent):
+        with lock:
+            if not reflect_on.get(parent) or _task_of_child(parent) is not None:
+                return False
+        return _session_alive(parent)
+
+    # Resume eligible persisted event sources only after RPC, event listeners,
+    # routes and cleanup hooks are wired up.
+    if hasattr(reflections, "resume"):
+        reflections.resume(allow=_can_resume_reflect)
+    store.save()  # persist interrupted tasks and reconciled reflect state on startup
     # Recover terminal tasks and persisted delivery intents without requiring a
     # new user message. Disabled parents remain dormant until explicitly enabled.
     for parent in list(enabled):

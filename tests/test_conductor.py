@@ -970,13 +970,29 @@ def _reflections(tmp_path, records, published=None):
 
 
 def test_reflect_drops_ended_sources_on_load(tmp_path):
-    """Issue #12: ended sources persisted in conductor.json must not pile up."""
+    """Issue #12: ended sources persisted in conductor.json must not pile up;
+    a live source whose script is missing is marked interrupted with a pending notice."""
+    woke = []
     records = {"a": _reflect_record("a", "stopped"), "b": _reflect_record("b", "done"),
                "c": _reflect_record("c", "error"), "d": _reflect_record("d", "sleeping")}
-    reflections = _reflections(tmp_path, records)
-    # "d" was live before the restart: it is interrupted and, like the others, dropped.
+    reflections = _reflections_module().Reflections(
+        records, tmp_path / "reflect", __import__("threading").RLock(), lambda: None, woke.append)
+    # Ended sources are pruned immediately on load; "d" stays until resume() checks it.
+    assert set(records) == {"d"}
+    resumed = reflections.resume()
+    assert resumed == []
     assert reflections.listing("parent") == []
-    assert records == {}
+    assert list(records) == ["d"]
+    assert records["d"]["status"] == "interrupted"
+    assert records["d"]["notify_error"] == "pending"
+    assert woke == ["parent"]
+    with reflections.lock:
+        item = reflections.ready("parent")
+        assert item is records["d"]
+        notice = reflections.claim(item)
+        assert "interrupted" in notice.lower() and "missing" in notice.lower()
+        reflections.submitted(item, "run-notice")
+    assert records == {} and not reflections.owns("parent")
 
 
 def test_reflect_stop_removes_source_but_reports_final_state(tmp_path):
@@ -1187,3 +1203,437 @@ def test_acp_did_you_mean_keeps_colons_in_model_ids(harness):
         harness.call("set_default", model="acp:ollama/qwen3:8b")
     harness.call("set_default", model="acp:opencode:ollama/qwen3:8b")
     assert harness.store.data["defaults"]["parent"]["model"] == "acp:opencode:ollama/qwen3:8b"
+
+
+def test_reflect_graceful_close_preserves_and_resumes_inline_source(tmp_path):
+    """Graceful close keeps active sources & inline scripts; restart auto-resumes with preserved metadata."""
+    import threading
+    import time
+
+    mod = _reflections_module()
+    reflect_dir = tmp_path / "conductor-reflect"
+    state_file = tmp_path / "conductor.json"
+    marker = tmp_path / "trigger.txt"
+    init_log = tmp_path / "inits.txt"
+
+    records1 = {}
+    woke1 = []
+
+    def persist(recs):
+        state_file.write_text(json.dumps({"reflections": recs}, ensure_ascii=False), encoding="utf-8")
+
+    r1 = mod.Reflections(records1, reflect_dir, threading.RLock(), lambda: persist(records1), woke1.append)
+    code = (
+        "from pathlib import Path\n"
+        "INTERVAL = 1\n"
+        "ARGS = []\n"
+        f"INIT_LOG = Path({str(init_log)!r})\n"
+        f"MARKER = Path({str(marker)!r})\n"
+        "def init(args):\n"
+        "    global ARGS\n"
+        "    ARGS = list(args)\n"
+        "    with open(INIT_LOG, 'a', encoding='utf-8') as f:\n"
+        "        f.write(','.join(ARGS) + '\\n')\n"
+        "def check():\n"
+        "    if MARKER.is_file():\n"
+        "        text = MARKER.read_text(encoding='utf-8').strip()\n"
+        "        MARKER.unlink()\n"
+        "        return f'fired:{text}:' + ','.join(ARGS)\n"
+        "    return ''\n"
+    )
+    started = r1.operation({
+        "session_id": "parent", "action": "start", "title": "Watch marker",
+        "code": code, "args": ["alpha", "beta"], "instruction": "Handle marker",
+        "timeout": 20, "lifetime": 3600,
+    })
+    rid = started["id"]
+    script_path = reflect_dir / f"{rid}.py"
+    try:
+        deadline = time.time() + 15
+        while time.time() < deadline and (not init_log.is_file() or records1[rid]["status"] != "sleeping"):
+            time.sleep(0.05)
+        assert records1[rid]["status"] == "sleeping"
+        # Simulate one prior trigger count before shutdown.
+        with r1.lock:
+            records1[rid]["triggers"] = 3
+        original_expires = records1[rid]["expires"]
+        original_created = records1[rid]["created"]
+    finally:
+        r1.close()
+
+    # After graceful close: record and inline script survive, temporary IPC dirs are gone.
+    saved = json.loads(state_file.read_text(encoding="utf-8"))["reflections"]
+    assert rid in saved
+    assert saved[rid]["status"] not in mod.TERMINAL
+    assert script_path.is_file()
+    assert not [p for p in reflect_dir.glob(rid + "-*") if p.is_dir()]
+
+    # Simulate host restart from persisted conductor.json.
+    records2 = json.loads(state_file.read_text(encoding="utf-8"))["reflections"]
+    woke2 = []
+    r2 = mod.Reflections(records2, reflect_dir, threading.RLock(), lambda: persist(records2), woke2.append)
+    try:
+        resumed = r2.resume()
+        assert resumed == [rid]
+        item = records2[rid]
+        assert item["id"] == rid
+        assert item["parent"] == "parent"
+        assert item["title"] == "Watch marker"
+        assert item["instruction"] == "Handle marker"
+        assert item["triggers"] == 3
+        assert item["expires"] == original_expires
+        assert item["created"] == original_created
+        assert item["args"] == ["alpha", "beta"]
+        assert [x["id"] for x in r2.listing("parent")] == [rid]
+
+        deadline = time.time() + 15
+        while time.time() < deadline and len(init_log.read_text(encoding="utf-8").splitlines()) < 2:
+            time.sleep(0.05)
+        assert init_log.read_text(encoding="utf-8").splitlines() == ["alpha,beta", "alpha,beta"]
+
+        # New event fires cleanly after restart.
+        marker.write_text("after-restart", encoding="utf-8")
+        deadline = time.time() + 15
+        while time.time() < deadline and not woke2:
+            time.sleep(0.05)
+        assert woke2 == ["parent"]
+        assert records2[rid]["status"] == "pending"
+        assert records2[rid]["message"] == "fired:after-restart:alpha,beta"
+    finally:
+        r2.close()
+
+
+@pytest.mark.parametrize("crash_status", ["sleeping", "pending", "waiting"])
+def test_reflect_crash_restart_clears_stale_state_without_replaying_old_message(tmp_path, crash_status):
+    """Non-graceful crash leaves records in sleeping/pending/waiting; resume clears stale fields and does not replay."""
+    import threading
+    import time
+
+    mod = _reflections_module()
+    reflect_dir = tmp_path / "conductor-reflect"
+    reflect_dir.mkdir(parents=True, exist_ok=True)
+    rid = "ref-crash01"
+    script = reflect_dir / f"{rid}.py"
+    flag = tmp_path / "new_event.txt"
+    script.write_text(
+        "from pathlib import Path\n"
+        "INTERVAL = 1\n"
+        f"FLAG = Path({str(flag)!r})\n"
+        "def check():\n"
+        "    if FLAG.is_file():\n"
+        "        FLAG.unlink()\n"
+        "        return 'fresh-event'\n"
+        "    return ''\n",
+        encoding="utf-8",
+    )
+    records = {
+        rid: _reflect_record(
+            rid, crash_status, path=str(script), expires=time.time() + 3600,
+            message="stale-unreplayed-event", result="stale-result",
+            retry_at=time.time() + 999, run_id="old-run-1",
+            result_deadline=time.time() + 3600, notify_error="pending",
+            triggers=2, instruction="check fresh",
+        ),
+    }
+    woke = []
+    reflections = mod.Reflections(records, reflect_dir, threading.RLock(), lambda: None, woke.append)
+    try:
+        assert reflections.resume() == [rid]
+        item = records[rid]
+        for stale in ("message", "result", "retry_at", "run_id", "result_deadline", "notify_error"):
+            assert stale not in item
+        assert item["triggers"] == 2
+        assert item["instruction"] == "check fresh"
+
+        deadline = time.time() + 15
+        while time.time() < deadline and item["status"] != "sleeping":
+            time.sleep(0.05)
+        assert item["status"] == "sleeping"
+        assert woke == []  # stale message was NOT replayed
+
+        flag.write_text("go", encoding="utf-8")
+        deadline = time.time() + 15
+        while time.time() < deadline and not woke:
+            time.sleep(0.05)
+        assert woke == ["parent"]
+        assert item["message"] == "fresh-event"
+    finally:
+        reflections.close()
+
+
+def test_reflect_resume_skips_expired_and_already_triggered_once_sources(tmp_path):
+    """Expired sources and already-triggered once=True sources finish without re-triggering."""
+    import threading
+    import time
+
+    mod = _reflections_module()
+    reflect_dir = tmp_path / "conductor-reflect"
+    reflect_dir.mkdir(parents=True, exist_ok=True)
+    fired = tmp_path / "once_unfired.txt"
+
+    def write_inline(rid, body="INTERVAL = 1\ndef check():\n    return ''\n"):
+        p = reflect_dir / f"{rid}.py"
+        p.write_text(body, encoding="utf-8")
+        return p
+
+    p_exp = write_inline("ref-expired")
+    p_wait = write_inline("ref-once-wait")
+    p_cb = write_inline("ref-once-cb")
+    p_run = write_inline("ref-once-runid")
+    p_fresh = write_inline(
+        "ref-once-fresh",
+        f"from pathlib import Path\nINTERVAL = 1\nONCE = True\n"
+        f"def init(args):\n    Path({str(fired)!r}).write_text('started', encoding='utf-8')\n"
+        "def check():\n    return ''\n",
+    )
+
+    now = time.time()
+    records = {
+        "ref-expired": _reflect_record("ref-expired", "sleeping", path=str(p_exp), expires=now - 10),
+        "ref-once-wait": _reflect_record("ref-once-wait", "waiting", path=str(p_wait), once=True, run_id="r1", triggers=1),
+        "ref-once-cb": _reflect_record("ref-once-cb", "callback", path=str(p_cb), once=True, result="ok", triggers=1),
+        "ref-once-runid": _reflect_record("ref-once-runid", "sleeping", path=str(p_run), once=True, run_id="r2"),
+        "ref-once-fresh": _reflect_record("ref-once-fresh", "sleeping", path=str(p_fresh), once=True, triggers=0, expires=now + 3600),
+    }
+    woke = []
+    reflections = mod.Reflections(records, reflect_dir, threading.RLock(), lambda: None, woke.append)
+    try:
+        resumed = reflections.resume()
+        assert resumed == ["ref-once-fresh"]
+        assert list(records) == ["ref-once-fresh"]
+        assert not p_exp.exists() and not p_wait.exists() and not p_cb.exists() and not p_run.exists()
+        assert p_fresh.is_file()
+        assert woke == []
+        for gone in ("ref-expired", "ref-once-wait", "ref-once-cb", "ref-once-runid"):
+            assert reflections.operation({"session_id": "parent", "action": "stop", "reflect_id": gone})["status"] == "done"
+        deadline = time.time() + 15
+        while time.time() < deadline and not fired.is_file():
+            time.sleep(0.05)
+        assert fired.is_file()
+    finally:
+        reflections.close()
+
+
+def test_reflect_resume_respects_per_session_and_global_limits(tmp_path):
+    """Excess sources over PER_SESSION (4) or GLOBAL_LIMIT (16) are marked interrupted with pending notice."""
+    import threading
+    import time
+
+    mod = _reflections_module()
+    reflect_dir = tmp_path / "conductor-reflect"
+    reflect_dir.mkdir(parents=True, exist_ok=True)
+    script = tmp_path / "watch.py"
+    script.write_text("INTERVAL = 60\ndef check():\n    return ''\n", encoding="utf-8")
+
+    # 5 sources on s0 (1 over PER_SESSION=4), plus 4 sources each on s1..s4 (total 21 > GLOBAL_LIMIT=16).
+    records = {}
+    idx = 0
+    for s_idx, count in ((0, 5), (1, 4), (2, 4), (3, 4), (4, 4)):
+        for _ in range(count):
+            rid = f"ref-lim-{idx:02d}"
+            records[rid] = _reflect_record(
+                rid, "sleeping", parent=f"s{s_idx}", path=str(script),
+                created=100 + idx, expires=time.time() + 3600,
+            )
+            idx += 1
+
+    woke = []
+    reflections = mod.Reflections(records, reflect_dir, threading.RLock(), lambda: None, woke.append)
+    try:
+        resumed = reflections.resume()
+        assert len(resumed) == mod.GLOBAL_LIMIT
+        # s0 keeps 4 (lim-00..03), lim-04 is interrupted by per-session limit; s4 (lim-17..20) interrupted by global limit.
+        assert "ref-lim-04" not in resumed
+        assert records["ref-lim-04"]["status"] == "interrupted"
+        assert records["ref-lim-04"]["notify_error"] == "pending"
+        for over in ("ref-lim-17", "ref-lim-18", "ref-lim-19", "ref-lim-20"):
+            assert records[over]["status"] == "interrupted"
+            assert records[over]["notify_error"] == "pending"
+        assert set(woke) == {"s0", "s4"}
+        assert len(reflections.listing("s0")) == mod.PER_SESSION
+        assert reflections.listing("s4") == []
+    finally:
+        reflections.close()
+
+
+def test_reflect_explicit_stop_and_disallowed_session_do_not_resume(tmp_path):
+    """Explicit stop/stop_parent and disallowed/deleted sessions must not resume on restart."""
+    import threading
+    import time
+
+    mod = _reflections_module()
+    reflect_dir = tmp_path / "conductor-reflect"
+    records = {}
+    r1 = mod.Reflections(records, reflect_dir, threading.RLock(), lambda: None, lambda p: None)
+    code = "INTERVAL = 60\ndef check():\n    return ''\n"
+    s_keep = r1.operation({"session_id": "off-session", "action": "start", "code": code})["id"]
+    s_stop = r1.operation({"session_id": "keep-session", "action": "start", "code": code})["id"]
+    s_parent = r1.operation({"session_id": "stopped-parent", "action": "start", "code": code})["id"]
+
+    r1.operation({"session_id": "keep-session", "action": "stop", "reflect_id": s_stop})
+    r1.stop_parent("stopped-parent")
+    # Wait briefly for stopped worker threads to clean up and prune.
+    deadline = time.time() + 10
+    while time.time() < deadline and (s_stop in records or s_parent in records):
+        time.sleep(0.05)
+    r1.close()
+
+    assert s_stop not in records and not (reflect_dir / f"{s_stop}.py").exists()
+    assert s_parent not in records and not (reflect_dir / f"{s_parent}.py").exists()
+    assert s_keep in records and (reflect_dir / f"{s_keep}.py").is_file()
+
+    # On restart, off-session is no longer allowed (reflect turned off or session deleted).
+    woke = []
+    r2 = mod.Reflections(records, reflect_dir, threading.RLock(), lambda: None, woke.append)
+    try:
+        resumed = r2.resume(allow=lambda parent: parent == "keep-session")
+        assert resumed == []
+        assert records == {}
+        assert not (reflect_dir / f"{s_keep}.py").exists()
+        assert woke == []
+    finally:
+        r2.close()
+
+
+def test_conductor_full_mount_restart_resumes_reflections_and_waiting_external(conductor, tmp_path, monkeypatch):
+    """End-to-end conductor.apply restart: snapshot & waiting_external see resumed sources immediately;
+    reflect_on=False or soft-deleted sessions prune their sources."""
+    import time
+    from types import SimpleNamespace
+
+    store_path = tmp_path / "sessions.json"
+    conductor_json = tmp_path / "conductor.json"
+    reflect_dir = tmp_path / "conductor-reflect"
+    alive_sessions = {"parent", "deleted-chat", "off-chat"}
+
+    def mount():
+        timers, callbacks, services, cleanup = [], {}, {}, []
+
+        class Timer:
+            def __init__(self, delay, callback, args=(), kwargs=None):
+                self.delay, self.callback = delay, callback
+                self.args, self.kwargs = args, kwargs or {}
+                self.cancelled = False
+
+            def start(self):
+                timers.append(self)
+
+            def cancel(self):
+                self.cancelled = True
+
+        monkeypatch.setattr(conductor.threading, "Timer", Timer)
+
+        def register_rpc(name, callback):
+            services[name] = callback
+            return lambda: None
+
+        sessions_obj = SimpleNamespace(
+            path=store_path,
+            exists=lambda sid: sid in alive_sessions,
+            get=lambda sid, light=False: ({"id": sid, "messages": []} if sid in alive_sessions else None),
+            cascades=[],
+        )
+
+        def make_snapshot(sid="parent"):
+            data = {"session_id": sid}
+            return callbacks["web.snapshot"](data, lambda d: d)
+
+        services.update({
+            "web.host": SimpleNamespace(
+                frontend=SimpleNamespace(snapshot=lambda: make_snapshot("parent"), broadcast=lambda *a: None),
+                register=lambda *a, **kw: lambda: None,
+            ),
+            "runs": SimpleNamespace(
+                register_rpc=register_rpc,
+                register_worker_plugin=lambda name: lambda: None,
+                active_for=lambda sid: None,
+            ),
+            "sessions": sessions_obj,
+            "conductor.reflect": _reflections_module().Reflections,
+        })
+        ctx = SimpleNamespace(
+            get=services.get, provide=services.__setitem__, on=callbacks.__setitem__,
+            scope=SimpleNamespace(add=cleanup.append),
+        )
+        conductor.apply(ctx, {})
+
+        def close_all():
+            for fn in reversed(cleanup):
+                if callable(fn):
+                    fn()
+
+        return SimpleNamespace(
+            rpc=services["conductor"],
+            mode=services["conductor.mode"],
+            callbacks=callbacks,
+            timers=timers,
+            snapshot=make_snapshot,
+            close=close_all,
+        )
+
+    # Boot 1: enable conductor + reflect, register sources on three sessions, set waiting_external.
+    app1 = mount()
+    try:
+        for sid in ("parent", "deleted-chat", "off-chat"):
+            app1.mode.set_reflect(sid, True)
+        app1.mode.toggle("parent", True)
+        app1.mode.set_active("parent", True)
+        code = "INTERVAL = 60\ndef check():\n    return ''\n"
+        rid_parent = app1.rpc({"op": "reflect", "session_id": "parent", "action": "start",
+                               "title": "Build watcher", "code": code})["id"]
+        rid_deleted = app1.rpc({"op": "reflect", "session_id": "deleted-chat", "action": "start",
+                                "title": "Deleted watcher", "code": code})["id"]
+        rid_off = app1.rpc({"op": "reflect", "session_id": "off-chat", "action": "start",
+                            "title": "Off watcher", "code": code})["id"]
+        app1.rpc({"op": "checkpoint", "session_id": "parent", "action": "update",
+                  "status": "waiting_external", "reason": "Waiting on build watcher"})
+        # Wait for parent watcher to initialize before graceful shutdown.
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            snap = app1.snapshot("parent")["conductor"]["reflections"]
+            if snap and snap[0]["status"] == "sleeping":
+                break
+            time.sleep(0.05)
+    finally:
+        app1.close()
+
+    # Verify conductor.json and inline scripts survived graceful close.
+    persisted = json.loads(conductor_json.read_text(encoding="utf-8"))
+    assert {rid_parent, rid_deleted, rid_off} <= set(persisted["reflections"])
+    for rid in (rid_parent, rid_deleted, rid_off):
+        assert (reflect_dir / f"{rid}.py").is_file()
+
+    # Before Boot 2: soft-delete deleted-chat, turn off reflect_on for off-chat, and inject a missing-script source.
+    alive_sessions.discard("deleted-chat")
+    persisted["reflect"].pop("off-chat", None)
+    persisted["reflections"]["ref-missing"] = _reflect_record(
+        "ref-missing", "sleeping", parent="parent", path=str(reflect_dir / "ref-missing.py"),
+    )
+    conductor_json.write_text(json.dumps(persisted, ensure_ascii=False), encoding="utf-8")
+
+    # Boot 2: auto-resume runs after full mount.
+    app2 = mount()
+    try:
+        snap_parent = app2.snapshot("parent")["conductor"]
+        assert [r["id"] for r in snap_parent["reflections"]] == [rid_parent]
+        assert snap_parent["reflections"][0]["title"] == "Build watcher"
+        assert snap_parent["progress"]["status"] == "waiting_external"
+
+        # waiting_external remains seamlessly valid right after restart.
+        app2.callbacks["run.finished"]({
+            "session_id": "parent", "run_id": "r-after-restart",
+            "run": {"status": "done", "source": conductor.SOURCE},
+        })
+        assert app2.rpc({"op": "role", "session_id": "parent"})["progress"]["status"] == "waiting_external"
+        assert app2.rpc({"op": "role", "session_id": "parent"})["reflect_active"] is True
+
+        # deleted-chat and off-chat sources were cleaned up along with their inline scripts.
+        assert app2.snapshot("deleted-chat")["conductor"]["reflections"] == []
+        assert app2.snapshot("off-chat")["conductor"]["reflections"] == []
+        assert not (reflect_dir / f"{rid_deleted}.py").exists()
+        assert not (reflect_dir / f"{rid_off}.py").exists()
+
+        # Missing-script source scheduled a wake timer for parent after mount.
+        assert any(t.name == "conductor-wake" for t in app2.timers)
+    finally:
+        app2.close()

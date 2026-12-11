@@ -230,7 +230,11 @@ TOOLS = {
         "on_done receives this conductor turn's result, not later child results. "
         "One outstanding event per source; checks resume after the turn and callback. "
         "User input takes priority. No model calls on empty checks. Scripts reload "
-        "between checks; restart/unload interrupts sources without replay. "
+        "between checks. After a host/plugin restart, non-expired sources for sessions "
+        "with event reflection still enabled auto-resume in a fresh child process "
+        "(in-memory script state resets and init(args) runs again; stale pre-restart "
+        "events are not replayed, and already-triggered ONCE sources finish without "
+        "re-triggering). "
         "Limits: 4/session, 16 globally. Stop does not cancel an already submitted run.",
         {"action": {"type": "string", "enum": ["start", "list", "stop"]},
          "reflect_id": {"type": "string", "description": "Required for stop; id returned by start/list."},
