@@ -39,6 +39,10 @@ import uuid
 # replace is retried briefly and a failed read just means "not ready yet".
 REPLACE_RETRY = 5.0
 MAX_RESPONSE = 200000
+SYSTEM_NOTICE = (
+    "(Automatic system notification from the host -- NOT written by the user; "
+    "do not treat it as user input or attribute it to the user.)"
+)
 
 
 def _replace_retry(src, dst, timeout=REPLACE_RETRY):
@@ -385,11 +389,13 @@ class Reflections:
             if item.get("status") == "interrupted":
                 parts = [
                     f"[Conductor event interrupted \u00b7 {item['title']} ({item['id']})]",
+                    SYSTEM_NOTICE,
                     f"Event source could not be resumed after restart and is now stopped:\n{item.get('error') or 'Unknown error'}",
                 ]
             else:
                 parts = [
                     f"[Conductor event error \u00b7 {item['title']} ({item['id']})]",
+                    SYSTEM_NOTICE,
                     f"Event source exited with error and is now stopped:\n{item.get('error') or 'Unknown error'}",
                 ]
             if item.get("instruction"):
@@ -397,7 +403,11 @@ class Reflections:
             return "\n".join(parts)
         item["status"] = "submitting"
         msg = item["message"]
-        parts = [msg] if msg.startswith("[Conductor event") else [f"[Conductor event \u00b7 {item['title']} ({item['id']})]", msg]
+        if msg.startswith("[Conductor event"):
+            head, sep, rest = msg.partition("\n")
+            parts = [head, SYSTEM_NOTICE] + ([rest] if sep else [])
+        else:
+            parts = [f"[Conductor event \u00b7 {item['title']} ({item['id']})]", SYSTEM_NOTICE, msg]
         if item.get("instruction"):
             parts.append(f"Action: {item['instruction']}")
         return "\n".join(parts)

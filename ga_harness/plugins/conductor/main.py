@@ -52,6 +52,10 @@ WAKE_RESULT_LIMIT = 1_500  # per task in the wake-up message; full text via coll
 TERMINAL = ("done", "error", "aborted", "interrupted")
 VERDICTS = ("verified", "needs_work")
 SOURCE = "conductor"
+SYSTEM_NOTICE = (
+    "(Automatic system notification from the host -- NOT written by the user; "
+    "do not treat it as user input or attribute it to the user.)"
+)
 WAKE_COALESCE = 0.3  # seconds to gather children finishing together into one wake-up
 WAKE_RETRIES = 5  # further attempts when a wake-up message could not be submitted
 WAKE_RETRY_DELAY = 5.0  # seconds between those attempts
@@ -1427,7 +1431,9 @@ def apply(ctx, config):
                     "id": uuid.uuid4().hex, "parent": parent, "kind": "wake", "attempts": 0,
                     "created": min(t.get("finished") or 0 for t in pending),
                     "tasks": [{"id": t["id"], "run_id": t.get("run_id")} for t in pending],
-                    "text": ("[Conductor] Delegated task(s) finished:\n" + "\n".join(lines)
+                    "text": ("[Conductor] Delegated task(s) finished:\n"
+                             + SYSTEM_NOTICE + "\n"
+                             + "\n".join(lines)
                              + f"\n{still} task(s) still running.\n\n" + "\n\n".join(details)
                              + "\n\nReview these in this turn with conductor_review (task_ids for several at once; "
                                "resolve=true to close verified ones, or needs_work + instruction to continue). "
@@ -1694,7 +1700,8 @@ def apply(ctx, config):
             review = (f"Task(s) still awaiting your review: {', '.join(awaiting)}. Review them with "
                       "conductor_review (resolve=true to close verified ones).") if awaiting else ""
             if is_active:
-                text = ("[Conductor] Active mode: your turn ended without conductor_finish, and no "
+                text = ("[Conductor] Active mode: " + SYSTEM_NOTICE
+                        + " Your turn ended without conductor_finish, and no "
                         "delegated task is running. " + (review + " " if review else "")
                         + "Check what the user's request still needs and keep going: dispatch or "
                           "instruct tasks, verify results, and if you are waiting on external work, "
@@ -1705,14 +1712,14 @@ def apply(ctx, config):
                 metadata = {"conductor": {"kind": "active", "mode": "conductor",
                                           **({"idle_backoff": True} if in_backoff else {})}}
             else:
-                text = "[Conductor] " + review
+                text = "[Conductor] " + review + "\n" + SYSTEM_NOTICE
                 metadata = {"conductor": {"kind": "review", "mode": "conductor"}}
         else:
             hint = " ".join(p for p in (
                 f"Current goal: {prog['goal']}." if prog.get("goal") else "",
                 f"Planned next step: {prog['next_step']}." if prog.get("next_step") else "",
             ) if p)
-            text = ("[Autopilot] Your turn ended without autopilot_finish. "
+            text = ("[Autopilot] " + SYSTEM_NOTICE + " Your turn ended without autopilot_finish. "
                     + (hint + " " if hint else "")
                     + "Check what the user's goal still needs and keep executing and verifying "
                     "directly with your tools. Do not repeat pure status updates without action. "

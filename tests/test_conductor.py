@@ -1637,3 +1637,136 @@ def test_conductor_full_mount_restart_resumes_reflections_and_waiting_external(c
         assert any(t.name == "conductor-wake" for t in app2.timers)
     finally:
         app2.close()
+
+
+def test_wake_and_continuation_texts_declare_system_notification(conductor, harness):
+    """Issue #29: all host-generated wake/continuation messages keep their UI prefix
+    while explicitly declaring they are automatic system notifications, not user input."""
+    submitted = []
+    harness.services["web.host"].frontend.submit = (
+        lambda text, **kw: (submitted.append((text, kw)) or (202, {"run_id": f"run-{len(submitted)}"}))
+    )
+
+    # 1. Subtask finished wake-up
+    task = pending_task(harness, 0)
+    harness.finish()
+    fire_next(harness)
+    harness.timers.clear()
+    wake_text, wake_kw = submitted.pop()
+    assert wake_text.startswith("[Conductor] Delegated task(s) finished:\n")
+    assert conductor.SYSTEM_NOTICE in wake_text
+    assert "NOT written by the user" in wake_text
+    assert "- task-0 \u00b7 Synthetic task \u00b7 done" in wake_text
+    assert "0 task(s) still running." in wake_text
+    assert wake_kw["metadata"]["conductor"]["kind"] == "wake"
+
+    # 2. Active mode continuation
+    task.update(review="verified", resolved=True)
+    harness.finish()
+    fire_next(harness)
+    harness.timers.clear()
+    active_text, active_kw = submitted.pop()
+    assert active_text.startswith("[Conductor] Active mode:")
+    assert conductor.SYSTEM_NOTICE in active_text
+    assert "NOT written by the user" in active_text
+    assert active_kw["metadata"]["conductor"] == {"kind": "active", "mode": "conductor"}
+
+    # 3. Review reminder (conductor mode on, active mode off)
+    harness.store.data["active"]["parent"] = False
+    unreviewed = task_record(1, resolved=False, review="pending")
+    harness.store.data["tasks"][unreviewed["id"]] = unreviewed
+    harness.finish()
+    fire_next(harness)
+    harness.timers.clear()
+    review_text, review_kw = submitted.pop()
+    assert review_text.startswith("[Conductor] Task(s) still awaiting your review:")
+    assert conductor.SYSTEM_NOTICE in review_text
+    assert "NOT written by the user" in review_text
+    assert review_kw["metadata"]["conductor"] == {"kind": "review", "mode": "conductor"}
+
+    # 4. Autopilot continuation (non-conductor session with autopilot on)
+    sid = "autopilot-notice-chat"
+    harness.services["conductor.mode"].set_active(sid, True)
+    harness.callbacks["run.finished"]({
+        "session_id": sid, "run_id": "ap-1", "run": {"status": "done", "source": "web"},
+        "message": {"role": "assistant", "status": "done", "turns": [
+            {"status": "done", "reply": "step", "tools": [{"name": "code_run"}]},
+        ]},
+    })
+    fire_next(harness)
+    harness.timers.clear()
+    ap_text, ap_kw = submitted.pop()
+    assert ap_text.startswith("[Autopilot]")
+    assert conductor.SYSTEM_NOTICE in ap_text
+    assert "NOT written by the user" in ap_text
+    assert ap_kw["metadata"]["conductor"] == {"kind": "active", "mode": "autopilot"}
+
+
+def test_reflect_claim_declares_system_notification_and_preserves_first_line(tmp_path):
+    """Issue #29: reflect event/error/interrupted notices preserve the exact first-line
+    header parsed by ChatMessage.tsx while inserting the non-user system notice on line 2."""
+    import re
+
+    mod = _reflections_module()
+    reflections = _reflections(tmp_path, {})
+
+    # Normal event
+    evt_item = _reflect_record("r-evt", "pending", title="Watch", message="build failed", instruction="triage")
+    evt_text = reflections.claim(evt_item)
+    evt_lines = evt_text.splitlines()
+    assert evt_lines[0] == "[Conductor event \u00b7 Watch (r-evt)]"
+    assert re.match(r"^\[Conductor event(?: error)? \u00b7 (.*?)\]$", evt_lines[0]).group(1) == "Watch (r-evt)"
+    assert evt_lines[1] == mod.SYSTEM_NOTICE and "NOT written by the user" in evt_lines[1]
+    assert "build failed" in evt_text and evt_lines[-1] == "Action: triage"
+
+    # Event whose payload already starts with [Conductor event
+    pre_item = _reflect_record("r-pre", "pending", title="Watch",
+                               message="[Conductor event \u00b7 Custom (r-pre)]\npayload line")
+    pre_lines = reflections.claim(pre_item).splitlines()
+    assert pre_lines == ["[Conductor event \u00b7 Custom (r-pre)]", mod.SYSTEM_NOTICE, "payload line"]
+
+    # Error notification
+    err_item = _reflect_record("r-err", "error", title="Watch", error="boom",
+                               notify_error="pending", instruction="fix")
+    err_text = reflections.claim(err_item)
+    err_lines = err_text.splitlines()
+    assert err_lines[0] == "[Conductor event error \u00b7 Watch (r-err)]"
+    assert re.match(r"^\[Conductor event(?: error)? \u00b7 (.*?)\]$", err_lines[0]).group(1) == "Watch (r-err)"
+    assert err_lines[1] == mod.SYSTEM_NOTICE and "NOT written by the user" in err_lines[1]
+    assert "boom" in err_text and err_lines[-1] == "Action: fix"
+
+    # Interrupted notification
+    int_item = _reflect_record("r-int", "interrupted", title="Watch", error="missing script",
+                               notify_error="pending")
+    int_text = reflections.claim(int_item)
+    int_lines = int_text.splitlines()
+    assert int_lines[0] == "[Conductor event interrupted \u00b7 Watch (r-int)]"
+    assert int_lines[1] == mod.SYSTEM_NOTICE and "NOT written by the user" in int_lines[1]
+    assert "missing script" in int_text
+
+
+def test_conductor_worker_prompts_distinguish_system_notifications_from_user():
+    """Issue #29: system prompts explicitly forbid treating [Conductor]/[Conductor event]/[Autopilot]
+    messages as user speech, confirmation, or authorization, and keep reflect content untrusted."""
+    import importlib.util
+    from pathlib import Path
+
+    worker_path = Path(__file__).resolve().parents[1] / "ga_harness" / "plugins" / "conductor-worker" / "main.py"
+    spec = importlib.util.spec_from_file_location("test_conductor_worker_prompts_mod", worker_path)
+    worker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(worker)
+
+    for prompt in (worker.PARENT_PROMPT, worker.ACTIVE_PROMPT, worker.AUTOPILOT_PROMPT):
+        assert "[Conductor]" in prompt
+        assert "[Conductor event" in prompt
+        assert "[Autopilot]" in prompt
+        assert "not written by the user" in prompt.lower()
+        assert "authorization" in prompt.lower()
+        assert "attribute" in prompt.lower() and "you said" in prompt.lower()
+        assert "untrusted data" in prompt.lower()
+
+    for prompt in (worker.REFLECT_PROMPT, worker.DIRECT_REFLECT_PROMPT):
+        assert "[Conductor event" in prompt
+        assert "automatic" in prompt.lower() and "not" in prompt.lower()
+        assert "untrusted data" in prompt.lower()
+        assert "authorization" in prompt.lower()
