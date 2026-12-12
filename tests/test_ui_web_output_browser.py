@@ -7,6 +7,7 @@ No live model, user configuration or fixed server port is used.
 import os
 from pathlib import Path
 import threading
+import time
 
 import pytest
 
@@ -684,6 +685,109 @@ def conductor_history(runs=12):
         {"turn": 2, "summary": "final step 2", "status": "done", "reply": "r2", "tools": []},
         {"turn": 3, "summary": "LAST STEP", "status": "done", "reply": "LAST REPLY", "tools": []}]})
     return messages
+
+
+@pytest.mark.parametrize("process", [False, True], ids=["chat", "process"])
+def test_switch_preview_only_shows_the_latest_target(output_app, browser, process):
+    fe, _, base = output_app
+    names = ["alpha", "beta", "gamma"]
+    for name in names:
+        if process:
+            messages = conductor_history(3)
+            messages[-1]["turns"][-1].update(summary=name + " step", reply=name + " reply")
+        else:
+            messages = [{"role": "user", "status": "done", "text": name + " question " + "x" * 1500},
+                        {"role": "assistant", "status": "done", "text": name + " reply",
+                         "turns": [{"turn": 1, "status": "done", "reply": name + " reply", "tools": []}]}]
+        assert fe.sessions.insert(name, title="Open " + name, messages=messages, state={}, updated=time.time())
+    if process:
+        plugin = PLUGINS / "conductor"
+        fe.web.register("conductor", script=plugin / "client.js", style=plugin / "client.css")
+
+        def snapshot(data, nxt):
+            data["conductor"] = {"enabled": names, "tasks": [], "limits": {"total": 48, "running": 4}}
+            return nxt(data)
+
+        fe.ctx.on("web.snapshot", snapshot)
+
+    page = browser.new_page(viewport={"width": 1280, "height": 800})
+    page.set_default_timeout(5000)
+    # Gate the real select request rather than relying on a network timing threshold.
+    page.add_init_script("""const send = window.fetch;
+        window.fetch = async (...args) => {
+            if (window.hold && String(args[0]).includes('/api/sessions') && args[1]?.body?.includes('select')) {
+                const ok = await new Promise(resolve => { window.release = resolve; });
+                window.release = null;
+                if (!ok) throw Error('selection failed');
+            }
+            return send(...args);
+        };""")
+    preview = page.locator(".gah-session-preview")
+    loading = page.locator(".gah-session-loading")
+    real = page.locator("#gah-view-conductor" if process else "#scroll")
+    suffix = " step" if process else " reply"
+
+    def pick(name):
+        page.locator(".gah-sess-open").filter(has_text="Open " + name).first.click()
+
+    def ready(name):
+        loading.wait_for(state="hidden")
+        real.get_by_text(name + suffix, exact=True).last.wait_for()
+        assert not page.locator("footer[inert]").count()
+
+    try:
+        page.goto(base)
+        pick("alpha")
+        page.locator("#scroll:visible").get_by_text("alpha reply", exact=True).last.wait_for()
+        if process:
+            open_process(page)
+        ready("alpha")
+        pick("beta")
+        ready("beta")
+        page.set_viewport_size({"width": 390, "height": 780})
+        page.locator("#sideOpen").click()
+        page.evaluate("window.hold = true")
+        pick("alpha")
+        preview.wait_for()
+        page.wait_for_function("document.querySelector('#sidebar').getBoundingClientRect().right <= 0.5")
+        assert "Open alpha" in loading.get_by_role("status").inner_text()
+        assert "beta" not in preview.inner_text()
+        assert "alpha" + suffix in preview.inner_text()
+        assert preview.evaluate("el => el.inert && !el.querySelector('button, a, input, details')")
+        assert real.is_hidden() and page.locator("footer[inert]").count()
+        if process:
+            assert "alpha reply" not in preview.inner_text()
+        else:
+            assert "alpha question" in preview.inner_text()
+            assert len(preview.locator(".preview-user").text_content()) < 1000
+        assert preview.evaluate("el => el.clientWidth > 0 && el.scrollWidth <= el.clientWidth")
+        page.set_viewport_size({"width": 1280, "height": 800})
+        page.evaluate("window.release(false)")
+        ready("beta")
+        page.locator("#notice").get_by_text("selection failed", exact=False).wait_for()
+
+        # A queued, not-yet-visited chat must never display alpha under gamma's title.
+        pick("alpha")
+        preview.wait_for()
+        pick("gamma")
+        loading.locator(".gah-session-skeleton").wait_for()
+        assert not preview.count() and real.is_hidden()
+        page.evaluate("window.hold = false; window.release(true)")
+        ready("gamma")
+
+        # A cached chat older than five minutes must use the normal loading state.
+        page.evaluate("""() => {
+            const now = performance.now.bind(performance);
+            performance.now = () => now() + 301000;
+            window.hold = true;
+        }""")
+        pick("beta")
+        loading.locator(".gah-session-skeleton").wait_for()
+        assert not preview.count()
+        page.evaluate("window.release(true)")
+        ready("beta")
+    finally:
+        page.close()
 
 
 def test_conductor_process_shows_last_run_after_switching_view(conductor_app, browser):

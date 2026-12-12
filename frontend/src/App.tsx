@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
+import { SessionLoading } from './components/SessionLoading';
 import { sessionDrafts } from './session-drafts';
 import { HttpError, request } from './api';
 import { PendingStrip } from './components/Attachments';
@@ -122,7 +123,8 @@ export function App() {
   const runs = useMemo(() => failureRuns(state.messages ?? [], isHiddenMessage), [state.messages]);
   const [openRuns, setOpenRuns] = useState<string[]>([]);
   const toggleRun = useCallback((key: string) => setOpenRuns(open => open.includes(key) ? open.filter(k => k !== key) : [...open, key]), []);
-  const currentSession = switchingSession ?? state.sessions?.find((session) => session.id === state.session_id);
+  const activeSession = state.sessions?.find((session) => session.id === state.session_id);
+  const currentSession = switchingSession ?? activeSession;
   const sessionTitle = !currentSession ? '' : !currentSession.title || currentSession.title === NEW_TITLE ? T(NEW_TITLE, 'New chat') : currentSession.title;
   // Older or budget-degraded messages arrive as outline stubs; fetch full bodies newest-first
   // in bounded batches so oversized turns inside the visible window hydrate without blocking switch.
@@ -381,10 +383,8 @@ export function App() {
       <div className="gah-chat-only" hidden={!!page} inert={switching}><ViewTabs /></div>
       <nav className="toolbar gah-bar" hidden={!!page} inert={switching} aria-label={T('工具栏', 'Toolbar')}><Slot name="toolbar" /></nav>
       <div id="notice" role="status" hidden={!notice}><span className="notice-text">{notice}</span>{noticeAction ? <button type="button" className="notice-retry" onClick={noticeAction.onClick}>{noticeAction.label}</button> : sendFailed !== null && sendFailed === (state.session_id ?? '') && !sending && (draft.trim() || ready.length > 0) ? <button type="button" className="notice-retry" onClick={() => input.current?.form?.requestSubmit()}>{T('重试发送', 'Retry')}</button> : null}</div>
-      <div className="gah-session-loading" hidden={!!page || !switching}>
-        <div className="gah-session-loading-label" role="status"><span className="gah-session-spinner" aria-hidden="true" />{T('正在打开会话…', 'Opening chat…')}</div>
-        <div className="gah-session-skeleton" aria-hidden="true"><i /><i /><i /><i /><i /></div>
-      </div>
+      {!page && <SessionLoading current={activeSession} target={switchingSession} view={view} title={sessionTitle}
+        sessions={state.sessions} />}
       <main id="scroll" ref={scroll} className={switching ? undefined : 'gah-session-ready'} hidden={!!page || view !== CHAT_VIEW || switching} inert={switching} aria-busy={switching} onScroll={() => { const node = scroll.current; if (node && !host.getSnapshot().switchingSession) stick.current = node.scrollHeight - node.scrollTop - node.clientHeight < 100; }}>
         {first > 0 && <button type="button" className="gah-load-earlier" onClick={() => setWin({ sid: state.session_id, limit: limit + WINDOW })}>{T(`显示更早的 ${Math.min(first, WINDOW)} 条消息（还有 ${first} 条）`, `Show ${Math.min(first, WINDOW)} earlier messages (${first} hidden)`)}</button>}
         <div id="thread">{state.messages.length ? state.messages.slice(first).map((message, i) => { const index = first + i, run = runs.get(index), foldKey = run ? `${state.session_id ?? ''}:${run.first}` : undefined, foldOpen = !!foldKey && openRuns.includes(foldKey); return <ChatMessage key={`${state.session_id ?? ''}:${index}`} message={message} index={index} last={index === state.messages.length - 1} foldKey={foldKey} foldCount={run && index === run.last ? run.size - 1 : 0} foldOpen={foldOpen} foldHidden={!!run && index !== run.last && !foldOpen} onFold={toggleRun} />; }) : <EmptyState />}</div>
