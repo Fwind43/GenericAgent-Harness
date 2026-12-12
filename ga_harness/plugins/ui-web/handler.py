@@ -2,6 +2,7 @@
 
 Split out of main.py; ``WebFrontend`` sets ``_Handler.frontend`` (via a subclass) before serving.
 """
+import hashlib
 import hmac
 import json
 import mimetypes
@@ -10,6 +11,7 @@ import queue
 import re
 import threading
 import zlib
+from functools import lru_cache
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -29,11 +31,39 @@ MAX_TOOL_DATA = 20000
 # browser revalidate static files instead of downloading ~1 MB of JS/CSS on every page load.
 GZIP_MIN = 1024
 COMPRESSIBLE = ("text/", "application/json", "image/svg+xml")
-IMMUTABLE = "private, max-age=31536000, immutable"   # Vite's content-hashed /assets/*
+IMMUTABLE = "private, max-age=31536000, immutable"   # content-addressed assets only
 REVALIDATE = "private, no-cache"                      # cached, but checked via ETag each load
 _GZ_CACHE = {}                                        # (path, mtime_ns, size) -> gzip bytes
 _GZ_CACHE_MAX = 128
 _GZ_LOCK = threading.Lock()
+
+
+# Host-owned assets only; never expose arbitrary files beside the page.
+HOST_ASSETS = {
+    "ga-logo.png": "image/png",
+    "output.css": "text/css; charset=utf-8",
+    "output.js": "text/javascript; charset=utf-8",
+    "marked.umd.js": "text/javascript; charset=utf-8",
+    "purify.min.js": "text/javascript; charset=utf-8",
+}
+
+
+def _fingerprint(body):
+    return hashlib.sha256(body).hexdigest()[:24]
+
+
+@lru_cache(maxsize=256)
+def _file_version(path, mtime_ns, size):
+    return _fingerprint(path.read_bytes())
+
+
+def _asset_url(url, path):
+    # Registration numbers repeat on restart. Re-check on rebuild even for a live plugin.
+    try:
+        st = path.stat()
+        return f"{url}?v={_file_version(path, st.st_mtime_ns, st.st_size)}"
+    except OSError:  # A missing plugin file must not take down the page or snapshot.
+        return url
 
 
 def _gzip(body, level=6):
@@ -76,6 +106,23 @@ class ClientQueue(queue.Queue):
         if item:
             self.pending_bytes -= len(item)
         return item
+
+    def get_batch(self, timeout):
+        """Flush live events immediately, but share a write and gzip flush across a backlog."""
+        first = self.get(timeout=timeout)
+        if first is None or not self.pending_bytes:
+            return first
+        parts = [first]
+        size = len(first)
+        with self.mutex:
+            # Leave the shutdown sentinel and any oversized next event for the next read.
+            while self.queue and len(parts) < 128:
+                msg = self.queue[0]
+                if msg is None or size + len(msg) > 32768:
+                    break
+                parts.append(self._get())
+                size += len(msg)
+        return "".join(parts)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -152,8 +199,17 @@ class _Handler(BaseHTTPRequestHandler):
         self._send_body(code, body, ctype, nosniff=True)
 
     def _static(self, path, ctype, immutable=False):
-        """A file that only changes on rebuild/upgrade: cacheable, validated by mtime+size."""
-        st = Path(path).stat()
+        """Cache content-addressed assets indefinitely and revalidate other files."""
+        path = Path(path)
+        version = parse_qs(urlsplit(self.path).query).get("v", [None])[0]
+        if not immutable and version:
+            # A rebuild can race the manifest or an old tab. Only pin the exact bytes named.
+            body = path.read_bytes()
+            digest = _fingerprint(body)
+            cache = IMMUTABLE if version == digest else REVALIDATE
+            return self._send_body(200, body, ctype, cache=cache, etag=f'"{digest}"',
+                                   gz_key=(str(path), digest), nosniff=True)
+        st = path.stat()
         etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
         cache = IMMUTABLE if immutable else REVALIDATE
         if etag in [t.strip() for t in (self.headers.get("If-None-Match") or "").split(",")]:
@@ -433,6 +489,9 @@ class _Handler(BaseHTTPRequestHandler):
             if not built_page.is_file():
                 return self._bytes(503, UNBUILT.encode("utf-8"), "text/html; charset=utf-8")
             page = built_page.read_text(encoding="utf-8")
+            for name in HOST_ASSETS:
+                url = f"/ui-web-assets/{name}"
+                page = page.replace(f'"{url}"', f'"{_asset_url(url, DIST.with_name(name))}"')
             # Plugin assets go last in <head> so plugin CSS overrides the host bundle at equal specificity.
             page = page.replace("<!--gah:head-->", "")
             body = page.replace("</head>", self.frontend.web.head_html() + "</head>", 1).encode("utf-8")
@@ -450,19 +509,11 @@ class _Handler(BaseHTTPRequestHandler):
             except OSError:
                 self._json(404, {"error": "asset unavailable"})
         elif path.startswith("/ui-web-assets/"):
-            # Host-owned assets only; never expose arbitrary files beside the page.
-            assets = {
-                "ga-logo.png": "image/png",
-                "output.css": "text/css; charset=utf-8",
-                "output.js": "text/javascript; charset=utf-8",
-                "marked.umd.js": "text/javascript; charset=utf-8",
-                "purify.min.js": "text/javascript; charset=utf-8",
-            }
             name = path.removeprefix("/ui-web-assets/")
-            if name not in assets:
+            if name not in HOST_ASSETS:
                 return self._json(404, {"error": "not found"})
             try:
-                self._static(DIST.with_name(name), assets[name])
+                self._static(DIST.with_name(name), HOST_ASSETS[name])
             except OSError:
                 self._json(404, {"error": "asset unavailable"})
         elif path.startswith("/web/"):
@@ -482,6 +533,9 @@ class _Handler(BaseHTTPRequestHandler):
             self._file()
         elif path == "/api/logs":
             self._logs()
+        elif path == "/api/ping":
+            # EventSource hides HTTP status. Let reconnects check auth without a snapshot.
+            self._bytes(200, b"", "text/plain")
         elif path == "/api/state":
             with self.frontend.lock:
                 snap = self.frontend.snapshot()
@@ -628,9 +682,7 @@ class _Handler(BaseHTTPRequestHandler):
             fe.log(f"[web] /api/events snapshot failed: {type(e).__name__}: {e}\n{traceback.format_exc()}")
             return self._json(500, {"error": f"snapshot failed: {type(e).__name__}: {e}"})
         try:
-            # The snapshot (whole visible history) is resent on every reconnect, which on a
-            # flaky link is the dominant cost; a gzip stream with a sync flush per event cuts
-            # it ~4x while each event still reaches the browser immediately.
+            # Flush each live event or replay batch so the browser can render incrementally.
             gz = zlib.compressobj(5, zlib.DEFLATED, 31) if self._accepts_gzip() else None
 
             def send(data):
@@ -657,7 +709,7 @@ class _Handler(BaseHTTPRequestHandler):
             send(first.encode("utf-8"))
             while True:
                 try:
-                    msg = q.get(timeout=15)
+                    msg = q.get_batch(timeout=15)
                 except queue.Empty:
                     msg = "event: ping\ndata: {}\n\n"
                 if msg is None:

@@ -24,6 +24,9 @@ import { CHAT_VIEW, showsComposer, useViews, views } from './views';
 import { pages, usePages } from './pages';
 import { PageNav } from './plugin-kit';
 import { Slot as TypedSlot } from './slots';
+// Share the server-versioned favicon URL with the sidebar.
+const logoUrl = document.querySelector<HTMLLinkElement>('link[rel="icon"]')?.href || '/ui-web-assets/ga-logo.png';
+
 // Desktop shell bridge (preload); absent in a normal browser.
 const desktopShell = (window as unknown as { gahDesktop?: {
   setPluginWindows?: (list: Pick<WebManifest, 'name' | 'desktop'>[]) => void;
@@ -363,7 +366,7 @@ export function App() {
   }
   return <>
     <aside className="sidebar" id="sidebar" style={{ '--side-w': `${sideWidth}px` } as CSSProperties}>
-      <div className="side-head"><img className="side-logo" src="/ui-web-assets/ga-logo.png" width={28} height={28} alt="" /><h1>GenericAgent-Harness</h1><button type="button" className="icon-btn side-close" data-gah-close onClick={() => { if (!narrow()) setCollapsed(true); }} title={T('收起侧边栏', 'Collapse sidebar')} aria-label={T('收起侧边栏', 'Close sidebar')}>×</button></div>
+      <div className="side-head"><img className="side-logo" src={logoUrl} width={28} height={28} alt="" /><h1>GenericAgent-Harness</h1><button type="button" className="icon-btn side-close" data-gah-close onClick={() => { if (!narrow()) setCollapsed(true); }} title={T('收起侧边栏', 'Collapse sidebar')} aria-label={T('收起侧边栏', 'Close sidebar')}>×</button></div>
       <div className="side-body"><PageNav fallback /><Slot name="sidebar" /></div>
       <div className="side-resize" role="separator" aria-orientation="vertical" aria-controls="sidebar" aria-valuemin={SIDE_MIN} aria-valuemax={SIDE_MAX} aria-valuenow={sideWidth} aria-label={T('拖动调整侧边栏宽度', 'Resize sidebar')} title={T('拖动调整宽度，双击恢复默认', 'Drag to resize, double-click to reset')} tabIndex={0} onPointerDown={startResize} onKeyDown={resizeKey} onDoubleClick={() => setSideWidth(SIDE_DEFAULT)} />
       <div className="side-foot"><Slot name="sidebar-foot" /><Settings><GeneralSettings /><GaRootSettings /><UpdateSettings /><LogSettings /><Slot name="settings" /></Settings><div className="side-conn"><span id="dot" className={'dot' + (connected ? ' live' : '')} /><span id="conn">{connected ? T('已连接', 'Connected') : T('连接中…', 'Connecting…')}</span></div></div>

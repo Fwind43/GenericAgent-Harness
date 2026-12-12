@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import { isServerSnapshot, markServerSnapshot, request, setViewing, viewHeaders, viewing } from './api';
+import { isServerSnapshot, markServerSnapshot, request, setViewing, viewing } from './api';
 import { T, errorText } from './i18n';
 import type { HostSnapshot, HostState, Message, NoticeAction, Session, Turn, Usage, WebManifest, RunEvent } from './types';
 
@@ -212,17 +212,20 @@ export class HostStore {
       clearTimeout(retry);
       retry = window.setTimeout(() => { retry = undefined; open(); }, wait);
     };
-    // A CLOSED stream may mean the login cookie is gone (expired, cleared, token reset): the
-    // server answers 401 and retrying can never succeed, so probe once and stop with a hint.
-    let unauthorized = false;
+    // EventSource hides the status. Probe auth in parallel with the retry delay, without
+    // transferring the transcript or letting a stalled probe hold up a resumed stream.
+    let unauthorized = false, probe: AbortController | undefined;
     const fail = () => {
       this.source?.close(); this.update({ connected: false });
-      const wait = delay; delay = Math.min(delay * 2, 30000);
-      fetch('/api/state', { cache: 'no-store', headers: viewHeaders() }).then(r => {
-        if (r.status !== 401) return reopen(wait);
-        unauthorized = true; this.source = null;
+      reopen(delay); delay = Math.min(delay * 2, 30000);
+      if (probe) return;
+      const current = probe = new AbortController();
+      fetch('/api/ping', { cache: 'no-store', signal: current.signal }).then(r => {
+        if (current.signal.aborted || r.status !== 401) return;
+        unauthorized = true; clearTimeout(retry);
+        this.source?.close(); this.source = null;
         this.notice(T('登录已失效，请重新打开带 token 的入口链接。', 'Session expired. Reopen the access link with the token.'));
-      }, () => reopen(wait));
+      }, () => {}).finally(() => { if (probe === current) probe = undefined; });
     };
     const wake = () => {
       if (stopped || unauthorized || document.visibilityState === 'hidden') return;
@@ -231,11 +234,12 @@ export class HostStore {
       else if (this.snapshot.state.running || Date.now() - seen > 15000) { this.refresh().catch(() => {}); }
     };
     const watchdog = window.setInterval(() => {
-      if (this.source?.readyState === EventSource.OPEN && Date.now() - seen > STALE_MS) fail();
+      if (this.source?.readyState !== EventSource.OPEN) return;
+      if (Date.now() - seen > STALE_MS) fail();
       else if (this.snapshot.state.running && Date.now() - seen > 20000) this.refresh().catch(() => {});
     }, 10000);
     const open = () => {
-      if (stopped) return;
+      if (stopped || unauthorized) return;
       const query = new URLSearchParams();
       if (this.lastId) query.set('last', this.lastId);
       if (viewing()) query.set('gah_view', viewing());
@@ -249,7 +253,11 @@ export class HostStore {
         catch (e) { console.error(`[gah ${name}]`, e); this.notice(T('同步数据失败，请刷新页面。', 'Unable to sync data. Please reload.')); }
       });
       es.addEventListener('ping', alive);
-      es.onopen = () => { alive(); this.update({ connected: true }); };
+      es.onopen = () => {
+        if (this.source !== es) return;
+        probe?.abort(); probe = undefined;
+        alive(); this.update({ connected: true });
+      };
       es.onerror = () => {
         if (this.source !== es) return;
         // Never let the browser reconnect on its own: it would reuse this URL's stale ?last=.
@@ -319,7 +327,7 @@ export class HostStore {
     window.addEventListener('online', wake);
     document.addEventListener('visibilitychange', wake);
     return () => {
-      stopped = true; clearTimeout(retry); clearInterval(watchdog);
+      stopped = true; probe?.abort(); clearTimeout(retry); clearInterval(watchdog);
       window.removeEventListener('online', wake);
       document.removeEventListener('visibilitychange', wake);
       this.source?.close(); this.source = null;

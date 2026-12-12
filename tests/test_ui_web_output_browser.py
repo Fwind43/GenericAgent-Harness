@@ -111,6 +111,41 @@ def browser():
             browser.close()
 
 
+def test_sse_reconnect_does_not_wait_for_ping_or_reload_state(output_app, browser):
+    fe, _, base = output_app
+    page = browser.new_page()
+    try:
+        page.add_init_script("""
+            window.streams = [];
+            window.EventSource = class extends EventSource {
+                constructor(url) {
+                    super(url);
+                    streams.push(this);
+                    this.addEventListener('snapshot', e => { this.snapshotId = e.lastEventId; });
+                    this.addEventListener('resume', () => { this.resumed = true; });
+                }
+            };
+            const originalFetch = window.fetch;
+            window.fetch = (url, options) => {
+                if (url !== '/api/ping') return originalFetch(url, options);
+                window.probe = options.signal;
+                return new Promise((_, reject) => probe.addEventListener('abort', () => reject(probe.reason)));
+            };
+        """)
+        page.goto(base)
+        page.wait_for_function("streams[0]?.snapshotId")
+        states = []
+        page.on("request", lambda req: states.append(req.url) if '/api/state' in req.url else None)
+        with fe._clients_lock:
+            client, = fe.clients
+            client.put(None)
+        page.wait_for_function("streams[1]?.resumed && window.probe?.aborted", timeout=6000)
+        assert page.evaluate("new URL(streams[1].url).searchParams.get('last') === streams[0].snapshotId")
+        assert not states
+    finally:
+        page.close()
+
+
 def seeded_messages():
     return [
         {"role": "user", "status": "done", "text": "\u8bf7\u68c0\u67e5\u5e76\u5c55\u793a\u7ed3\u679c\u3002"},
@@ -461,7 +496,7 @@ def test_parser_load_failure_is_plain_text(output_app, browser):
     fe, _, base = output_app
     fe.messages = seeded_messages()
     page = browser.new_page(locale="zh-CN")
-    page.route("**/marked.umd.js", lambda route: route.abort())
+    page.route("**/marked.umd.js*", lambda route: route.abort())
     page.goto(base)
     page.wait_for_selector(".body.md-plain")
     assert page.locator(".body.md-plain").inner_text() == BODY

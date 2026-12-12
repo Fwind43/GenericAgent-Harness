@@ -220,13 +220,35 @@ def test_ui_web_structured_turns_and_tool_cards(tmp_path):
         rt.dispose()
 
 
-def test_ui_web_clips_large_tool_data():
+def _handler_module():
     import importlib.util
     from pathlib import Path
     spec = importlib.util.spec_from_file_location(
         "uiweb_handler", Path(__file__).resolve().parents[1] / "ga_harness" / "plugins" / "ui-web" / "handler.py")
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)
+    return m
+
+
+def test_ui_web_sse_batches_only_ready_events_and_preserves_shutdown():
+    q = _handler_module().ClientQueue()
+    q.put("live")
+    assert q.get_batch(timeout=0) == "live"
+    events = [f"id: {i}\n\n" for i in range(130)]
+    big = "x" * 32769
+    for event in [*events, big, "tail", None]:
+        q.put(event)
+    assert q.get_batch(timeout=0) == "".join(events[:128])
+    assert q.get_batch(timeout=0) == "".join(events[128:])
+    assert q.pending_bytes == len(big) + len("tail")
+    assert q.get_batch(timeout=0) == big
+    assert q.get_batch(timeout=0) == "tail"
+    assert q.get_batch(timeout=0) is None
+    assert q.empty() and q.pending_bytes == 0
+
+
+def test_ui_web_clips_large_tool_data():
+    m = _handler_module()
     out = m._clip("x" * (m.MAX_TOOL_DATA + 5))
     assert out.startswith("x" * m.MAX_TOOL_DATA) and out.endswith("(5 more chars)")
     assert m._clip(None) == "" and m._clip("ok") == "ok"
@@ -298,6 +320,54 @@ def test_ui_web_output_assets(tmp_path):
             assert status == 200 and content_type.startswith(kind) and body
         for name in ("main.py", "index.html", "../main.py", "%2e%2e/main.py", "nested/output.js"):
             assert _req(base + "ui-web-assets/" + name)[0] == 404
+    finally:
+        off()
+        rt.dispose()
+
+
+def test_ui_web_ping_is_empty_uncached_and_requires_login(tmp_path):
+    rt, fe, off, base = _start(tmp_path)
+    try:
+        with urllib.request.urlopen(base + "api/ping", timeout=5) as r:
+            assert r.status == 200 and r.read() == b""
+            assert r.headers["Cache-Control"] == "no-store"
+        fe.set_token("a" * 32)
+        assert _req(base + "api/ping")[0] == 401
+    finally:
+        off()
+        rt.dispose()
+
+
+def test_ui_web_immutable_only_for_matching_asset_version(tmp_path):
+    rt, fe, off, base = _start(tmp_path)
+
+    def fetch(url, immutable):
+        with urllib.request.urlopen(base + url.lstrip("/"), timeout=5) as r:
+            policy = r.headers["Cache-Control"]
+            assert "private" in policy and ("immutable" in policy) == immutable
+            return r.read()
+
+    try:
+        page = _get(base)[2]
+        assets = re.findall(r'"(/ui-web-assets/[^"?]+\?v=[^"&]+)"', page)
+        assert len(assets) == 5
+        for url in assets:
+            assert fetch(url, True) == fetch(url.split("?")[0], False)
+
+        script = tmp_path / "client.js"
+        script.write_bytes(b"// before")
+        unregister = fe.web.register("demo", script=script)
+        old = fe.web.manifest()[0]
+        assert fetch(old["script"], True) == b"// before"
+        unregister()
+        fe.web.register("demo", script=script)
+        current = fe.web.manifest()[0]
+        assert current["rev"] != old["rev"] and current["script"] == old["script"]
+        # Rebuild without re-registering. A stale URL must not pin the new bytes for a year.
+        script.write_bytes(b"// after")
+        new = fe.web.manifest()[0]["script"]
+        assert new != old["script"]
+        assert fetch(old["script"], False) == fetch(new, True) == b"// after"
     finally:
         off()
         rt.dispose()

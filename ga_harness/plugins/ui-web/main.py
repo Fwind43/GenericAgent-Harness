@@ -57,7 +57,7 @@ from ga_harness import model_keys, paths, presets, uploads
 from ga_harness.sessions import EFFORTS, apply_effort
 from ga_harness.startup import progress
 
-from .handler import _Handler, _clip
+from .handler import _Handler, _asset_url, _clip
 
 EVENTS = ("turn.start", "assistant.delta", "assistant.text", "tool.call", "tool.result", "turn.end", "usage", "usage.total", "llm.start", "llm.timed", "llm.prompt")
 USAGE_KEYS = ("input", "cache_read", "cache_write", "output")
@@ -529,7 +529,8 @@ class WebHost:
             out = []
             for i in items:
                 m = {"name": i["name"], "rev": i["rev"],
-                     **{k: f"/web/{i['name']}/{ASSET_FILES[k]}?v={i['rev']}" for k in i["assets"]}}
+                     **{k: _asset_url(f"/web/{i['name']}/{ASSET_FILES[k]}", path)
+                        for k, path in i["assets"].items()}}
                 if i["desktop"]:
                     m["desktop"] = [{**{k: v for k, v in w.items() if k != "page"},
                                      "url": f"/web/{i['name']}/{w['page']}?v={i['rev']}"} for w in i["desktop"]]
