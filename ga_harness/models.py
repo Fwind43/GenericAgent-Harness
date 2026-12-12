@@ -29,7 +29,7 @@ _ADVANCED = {
     "service_tier": ("enum", ("auto", "default", "priority", "flex")),
     "api_mode": ("enum", ("chat_completions", "responses")),
     "api_key_header": ("enum", ("auto", "x-api-key", "bearer")),
-    "user_agent": ("str", 300), "fake_cc_system_prompt": ("bool",),
+    "user_agent": ("str", 300), "claude_compat": ("enum", ("off", "simple", "half", "full")),
     "proxy": ("proxy",), "timeout": ("int", 1, None), "read_timeout": ("int", 5, None), "verify": ("verify", 500),
     "max_retries": ("int", 0, 100), "max_retry_after": ("float", 0, None),
     "trim_keep_prefix": ("int", 0, None),
@@ -93,6 +93,8 @@ def _advanced_public(value):
             out[k] = v
         else:
             hidden.append(k)
+    if "claude_compat" not in value and value.get("fake_cc_system_prompt") is True:
+        out["claude_compat"] = "simple"
     return out, hidden
 _KEY = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,99}$")
 _PID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
@@ -1057,13 +1059,27 @@ class Models:
         options = body.get("options") or {}
         if not isinstance(values, dict) or set(values) - set(_FIELDS) - {"apikey", "provider"}:
             raise ValueError("invalid model fields")
-        if not isinstance(options, dict) or set(options) - set(_ADVANCED):
+        if not isinstance(options, dict):
+            raise ValueError("invalid model options")
+        options = dict(options)
+        clear_legacy = False
+        if "fake_cc_system_prompt" in options:
+            legacy = options.pop("fake_cc_system_prompt")
+            if legacy is True:
+                options.setdefault("claude_compat", "simple")
+            elif legacy is False or legacy is None or (isinstance(legacy, str) and not legacy.strip()):
+                clear_legacy = True
+            else:
+                raise ValueError("fake_cc_system_prompt must be true or false")
+        if set(options) - set(_ADVANCED):
             raise ValueError("invalid model options")
         for k, v in options.items():
             if v is None or (isinstance(v, str) and not v.strip()):
                 cfg.pop(k, None)
             else:
                 cfg[k] = _advanced_value(k, v)
+        if clear_legacy or "claude_compat" in options:
+            cfg.pop("fake_cc_system_prompt", None)
         if created and "read_timeout" not in options:
             # GA falls back to a 40 s stream read timeout, which long reasoning turns
             # exceed. An explicit value, including a cleared one, is left alone.

@@ -632,3 +632,134 @@ def test_new_configuration_defaults_read_timeout(tmp_path):
     assert "read_timeout" not in data["native_oai_config_cleared"]
     assert data["native_oai_config_batch"]["read_timeout"] == 300
     assert "read_timeout" not in data["native_oai_config_one"]
+
+
+def _save_options(store, key, options, values=None):
+    return store.change({"action": "save", "key": key, "values": values or {},
+                         "options": options, "revision": store.config()["revision"]})
+
+
+def _entry(store, key):
+    return next(e for e in store.config()["entries"] if e["key"] == key)
+
+
+def test_claude_compat_roundtrip_legacy_mapping_and_cleanup(tmp_path):
+    store = make_models(tmp_path)
+    key = "native_claude_config_cc"
+    change(store, key=key, values={
+        "name": "Claude", "model": "claude-test",
+        "apibase": "https://example.invalid/v1", "apikey": "test-secret-cc"})
+
+    # All allowed enum values (including reserved "full") round-trip cleanly with case/whitespace normalization.
+    for raw, expected in [("off", "off"), ("simple", "simple"), ("half", "half"),
+                          ("full", "full"), ("  HALF  ", "half")]:
+        _save_options(store, key, {"claude_compat": raw})
+        cfg = read_cfg(store.source.file)[key]
+        assert cfg["claude_compat"] == expected
+        assert "fake_cc_system_prompt" not in cfg
+        entry = _entry(store, key)
+        assert entry["options"]["claude_compat"] == expected
+        assert "fake_cc_system_prompt" not in entry["options"]
+
+    # Legacy fake_cc_system_prompt=True maps to "simple" on read without exposing the legacy key.
+    data = read_cfg(store.source.file)
+    data[key].pop("claude_compat", None)
+    data[key]["fake_cc_system_prompt"] = True
+    write_mykey(store.source.file, data)
+    entry = _entry(store, key)
+    assert entry["options"]["claude_compat"] == "simple"
+    assert "fake_cc_system_prompt" not in entry["options"]
+    assert "fake_cc_system_prompt" not in entry["options_hidden"]
+
+    # Editing unrelated fields does not silently rewrite the untouched legacy key.
+    change(store, key=key, values={"name": "Claude Renamed"})
+    cfg = read_cfg(store.source.file)[key]
+    assert cfg["fake_cc_system_prompt"] is True
+    assert "claude_compat" not in cfg
+
+    # When both keys exist, explicit claude_compat wins on read.
+    data = read_cfg(store.source.file)
+    data[key]["claude_compat"] = "half"
+    write_mykey(store.source.file, data)
+    assert _entry(store, key)["options"]["claude_compat"] == "half"
+
+    # Clearing claude_compat (None or "") also removes legacy fake_cc_system_prompt.
+    for clear_val in (None, ""):
+        data = read_cfg(store.source.file)
+        data[key]["fake_cc_system_prompt"] = True
+        data[key]["claude_compat"] = "half"
+        write_mykey(store.source.file, data)
+        _save_options(store, key, {"claude_compat": clear_val})
+        cfg = read_cfg(store.source.file)[key]
+        assert "claude_compat" not in cfg
+        assert "fake_cc_system_prompt" not in cfg
+        assert "claude_compat" not in _entry(store, key)["options"]
+
+    # Legacy fake_cc_system_prompt=False or non-bool is not mapped to "simple" and not exposed.
+    for legacy_val in (False, 1):
+        data = read_cfg(store.source.file)
+        data[key].pop("claude_compat", None)
+        data[key]["fake_cc_system_prompt"] = legacy_val
+        write_mykey(store.source.file, data)
+        entry = _entry(store, key)
+        assert "claude_compat" not in entry["options"]
+        assert "fake_cc_system_prompt" not in entry["options"]
+
+    # Saving a new claude_compat value deletes the legacy key.
+    data = read_cfg(store.source.file)
+    data[key]["fake_cc_system_prompt"] = True
+    write_mykey(store.source.file, data)
+    _save_options(store, key, {"claude_compat": "off"})
+    cfg = read_cfg(store.source.file)[key]
+    assert cfg["claude_compat"] == "off"
+    assert "fake_cc_system_prompt" not in cfg
+
+
+def test_claude_compat_legacy_api_input_normalization(tmp_path):
+    store = make_models(tmp_path)
+    key = "native_claude_config_api"
+    change(store, key=key, values={
+        "name": "Claude API", "model": "claude-api",
+        "apibase": "https://example.invalid/v1", "apikey": "test-secret-api"})
+
+    # Legacy API passing fake_cc_system_prompt=True normalizes to claude_compat="simple" without writing old key.
+    _save_options(store, key, {"fake_cc_system_prompt": True})
+    cfg = read_cfg(store.source.file)[key]
+    assert cfg["claude_compat"] == "simple"
+    assert "fake_cc_system_prompt" not in cfg
+
+    # Legacy API passing fake_cc_system_prompt=False/None deletes old key without writing fake_cc_system_prompt.
+    for val in (False, None):
+        data = read_cfg(store.source.file)
+        data[key].pop("claude_compat", None)
+        data[key]["fake_cc_system_prompt"] = True
+        write_mykey(store.source.file, data)
+        _save_options(store, key, {"fake_cc_system_prompt": val})
+        cfg = read_cfg(store.source.file)[key]
+        assert "fake_cc_system_prompt" not in cfg
+        assert "claude_compat" not in cfg
+
+    # Explicit claude_compat takes precedence when both are supplied in the same request.
+    _save_options(store, key, {"fake_cc_system_prompt": True, "claude_compat": "half"})
+    cfg = read_cfg(store.source.file)[key]
+    assert cfg["claude_compat"] == "half"
+    assert "fake_cc_system_prompt" not in cfg
+
+
+@pytest.mark.parametrize("options", [
+    {"claude_compat": "invalid"},
+    {"claude_compat": True},
+    {"claude_compat": 123},
+    {"fake_cc_system_prompt": "yes"},
+    {"fake_cc_system_prompt": 1},
+])
+def test_claude_compat_invalid_values_rejected_without_mutation(tmp_path, options):
+    store = make_models(tmp_path)
+    key = "native_claude_config_bad"
+    change(store, key=key, values={
+        "name": "Claude Bad", "model": "claude-bad",
+        "apibase": "https://example.invalid/v1", "apikey": "test-secret-bad"})
+    before = store.source.file.read_bytes()
+    with pytest.raises(ValueError):
+        _save_options(store, key, options)
+    assert store.source.file.read_bytes() == before

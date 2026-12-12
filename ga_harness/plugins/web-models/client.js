@@ -275,7 +275,7 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
       { key: "api_mode", kind: "enum", zh: "API 模式", en: "API mode", choices: ["chat_completions", "responses"], only: "oai" },
       { key: "api_key_header", kind: "enum", zh: "密钥请求头", en: "API key header", choices: ["auto", "x-api-key", "bearer"], only: "claude" },
       { key: "user_agent", kind: "str", zh: "User-Agent", en: "User-Agent" },
-      { key: "fake_cc_system_prompt", kind: "bool", zh: "模拟 Claude Code 系统提示", en: "Claude Code system prompt", only: "claude" },
+      { key: "claude_compat", kind: "enum", zh: "Claude Code 兼容模式", en: "Claude Code compatibility", choices: ["off", "simple", "half"], only: "claude", hint: ["off 仅发提示词；simple 加身份行；half 再加 CC 主提示指纹", "off: prompt only; simple: CC identity line; half: adds CC prompt fingerprint"] },
       { key: "proxy", kind: "str", zh: "代理", en: "Proxy", ph: "http://127.0.0.1:7890", hint: ["支持 http(s):// 与 socks5://", "http(s):// or socks5://"] },
       { key: "verify", kind: "verify", zh: "TLS 校验", en: "TLS verify", ph: "true", hint: ["true / false，或 CA 证书路径", "true / false, or a CA bundle path"] }
     ] },

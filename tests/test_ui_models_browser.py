@@ -9,7 +9,7 @@ import pytest
 
 from ga_harness.sessions import Sessions
 from tests.test_frontend import PLUGINS
-from tests.test_models import make_models
+from tests.test_models import make_models, read_cfg, write_mykey
 from tests.test_ui_web import _start
 from tests.test_ui_web_output_browser import browser, pw, shot
 
@@ -685,5 +685,69 @@ def test_picker_slot_renders_without_a_native_catalog(browser, models_app, tmp_p
         page.goto(base)
         pw.expect(page.locator(".x-alt-picker")).to_be_visible()
         pw.expect(page.locator(".gah-model-trigger")).to_have_count(0)
+    finally:
+        page.close()
+
+
+def test_claude_compat_option_and_legacy_migration(browser, models_app):
+    store, base = models_app
+    data = read_cfg(store.source.file)
+    data["native_claude_config_legacy"]["fake_cc_system_prompt"] = True
+    write_mykey(store.source.file, data)
+    store.agent.load_llm_sessions()
+
+    page = browser.new_page(locale="zh-CN", viewport={"width": 1280, "height": 1000})
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    try:
+        dialog = open_models(page, base)
+        form = model_form(dialog)
+        items = dialog.locator(".model-list-item")
+
+        # OAI model must not display claude_compat.
+        items.filter(has_text="oai-legacy").first.click()
+        pw.expect(form.get_by_label("\u6a21\u578b ID", exact=True)).to_have_value("oai-legacy")
+        pw.expect(form.get_by_label("Claude Code \u517c\u5bb9\u6a21\u5f0f")).to_have_count(0)
+
+        # Claude model with legacy fake_cc_system_prompt=True shows "simple" in the 3-level select.
+        items.filter(has_text="claude-legacy").first.click()
+        pw.expect(form.get_by_label("\u6a21\u578b ID", exact=True)).to_have_value("claude-legacy")
+        pw.expect(form.get_by_label("\u6a21\u62df Claude Code \u7cfb\u7edf\u63d0\u793a")).to_have_count(0)
+        compat = form.get_by_label("Claude Code \u517c\u5bb9\u6a21\u5f0f")
+        pw.expect(compat).to_be_visible()
+        pw.expect(compat).to_have_value("simple")
+        assert compat.locator("option").evaluate_all("els => els.map(e => e.value)") == ["", "off", "simple", "half"]
+
+        # Changing only the display name keeps legacy fake_cc_system_prompt untouched.
+        form.get_by_label("\u663e\u793a\u540d\u79f0", exact=True).fill("Claude Kept")
+        with page.expect_response("**/api/models/config") as resp:
+            button(form, "\u4fdd\u5b58\u5e76\u751f\u6548").click()
+        assert resp.value.ok
+        pw.expect(items.filter(has_text="Claude Kept")).to_have_count(1)
+        saved = read_cfg(store.source.file)["native_claude_config_legacy"]
+        assert saved["fake_cc_system_prompt"] is True
+        assert "claude_compat" not in saved
+
+        # Changing to "half" writes claude_compat="half" and removes fake_cc_system_prompt.
+        compat.select_option("half")
+        with page.expect_response("**/api/models/config") as resp:
+            button(form, "\u4fdd\u5b58\u5e76\u751f\u6548").click()
+        assert resp.value.ok
+        pw.expect(button(form, "\u4fdd\u5b58\u5e76\u751f\u6548")).to_be_disabled()
+        saved = read_cfg(store.source.file)["native_claude_config_legacy"]
+        assert saved["claude_compat"] == "half"
+        assert "fake_cc_system_prompt" not in saved
+        pw.expect(compat).to_have_value("half")
+
+        # Clearing back to Default removes claude_compat.
+        compat.select_option("")
+        with page.expect_response("**/api/models/config") as resp:
+            button(form, "\u4fdd\u5b58\u5e76\u751f\u6548").click()
+        assert resp.value.ok
+        pw.expect(button(form, "\u4fdd\u5b58\u5e76\u751f\u6548")).to_be_disabled()
+        saved = read_cfg(store.source.file)["native_claude_config_legacy"]
+        assert "claude_compat" not in saved
+        assert "fake_cc_system_prompt" not in saved
+        assert not errors
     finally:
         page.close()

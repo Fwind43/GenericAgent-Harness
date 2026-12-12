@@ -22,7 +22,7 @@ const GROUPS: { zh: string; en: string; items: Spec[] }[] = [
     { key: 'api_mode', kind: 'enum', zh: 'API \u6a21\u5f0f', en: 'API mode', choices: ['chat_completions', 'responses'], only: 'oai' },
     { key: 'api_key_header', kind: 'enum', zh: '\u5bc6\u94a5\u8bf7\u6c42\u5934', en: 'API key header', choices: ['auto', 'x-api-key', 'bearer'], only: 'claude' },
     { key: 'user_agent', kind: 'str', zh: 'User-Agent', en: 'User-Agent' },
-    { key: 'fake_cc_system_prompt', kind: 'bool', zh: '\u6a21\u62df Claude Code \u7cfb\u7edf\u63d0\u793a', en: 'Claude Code system prompt', only: 'claude' },
+    { key: 'claude_compat', kind: 'enum', zh: 'Claude Code \u517c\u5bb9\u6a21\u5f0f', en: 'Claude Code compatibility', choices: ['off', 'simple', 'half'], only: 'claude', hint: ['off \u4ec5\u53d1\u63d0\u793a\u8bcd\uff1bsimple \u52a0\u8eab\u4efd\u884c\uff1bhalf \u518d\u52a0 CC \u4e3b\u63d0\u793a\u6307\u7eb9', 'off: prompt only; simple: CC identity line; half: adds CC prompt fingerprint'] },
     { key: 'proxy', kind: 'str', zh: '\u4ee3\u7406', en: 'Proxy', ph: 'http://127.0.0.1:7890', hint: ['\u652f\u6301 http(s):// \u4e0e socks5://', 'http(s):// or socks5://'] },
     { key: 'verify', kind: 'verify', zh: 'TLS \u6821\u9a8c', en: 'TLS verify', ph: 'true', hint: ['true / false\uff0c\u6216 CA \u8bc1\u4e66\u8def\u5f84', 'true / false, or a CA bundle path'] },
   ] },
