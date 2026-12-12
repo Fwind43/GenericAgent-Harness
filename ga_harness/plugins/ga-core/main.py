@@ -47,7 +47,10 @@ class AgentHandle:
                 except Exception:
                     logging.getLogger(__name__).exception("reloading model sessions failed")
         if not getattr(self.raw, "llmclients", None):
-            raise RuntimeError(NO_MODEL)
+            from ga_harness.worker import WorkerUserError
+            raise WorkerUserError(NO_MODEL, preserve_state=True)
+        self._ctx.serial("agent.native_before",
+                         {"query": query, "source": source, "images": images, "timeout": timeout})
         # GA's run loop drops task["images"]; deliver them on the first LLM call instead.
         restore = _inject_images(getattr(self.raw, "llmclient", None), images) if images else None
         try:

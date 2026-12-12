@@ -139,6 +139,47 @@ class RpcError(RuntimeError):
     """A host RPC failed, was refused, timed out or the run was cancelled."""
 
 
+class WorkerUserError(RuntimeError):
+    """A known, non-sensitive failure whose message is safe to show to the user.
+
+    Never construct this from arbitrary third-party exception text, file paths,
+    or configuration values; pass only predefined or strictly sanitized text.
+    """
+
+    def __init__(self, message: str, *, preserve_state: bool = False):
+        super().__init__(message)
+        self.user_message = message
+        self.preserve_state = preserve_state
+
+
+def _safe_model_label(name, key) -> str:
+    raw = name if isinstance(name, str) and name.strip() else (key if isinstance(key, str) else "")
+    cleaned = " ".join("".join(ch if ch.isprintable() else " " for ch in raw).split())
+    if not cleaned or "://" in cleaned or "=" in cleaned:
+        return ""
+    return cleaned[:64] + ("..." if len(cleaned) > 64 else "")
+
+
+def _missing_model_message(name, key) -> str:
+    label = _safe_model_label(name, key)
+    if label:
+        return f"The session's model ({label}) is no longer configured. Select an available model to continue."
+    return "The session's model is no longer configured. Select an available model to continue."
+
+
+def _emit_assistant_metadata(send, raw, *, missing_model: bool = False) -> None:
+    if missing_model:
+        send("event", name="assistant.metadata", data={"model": "", "reasoning_effort": None})
+        return
+    backend = getattr(getattr(raw, "llmclient", None), "backend", None)
+    model = getattr(backend, "model", "") or getattr(backend, "name", "") or ""
+    effort = getattr(backend, "reasoning_effort", None)
+    send("event", name="assistant.metadata", data={
+        "model": model if isinstance(model, str) else "",
+        "reasoning_effort": effort if isinstance(effort, str) else None,
+    })
+
+
 class WorkerHost:
     """The ``run.host`` capability: a worker plugin's channel to the host process.
 
@@ -258,7 +299,7 @@ def run_worker(connection, recipe, payload):
     try:
         workspace = payload["scope"]["workspace"]
         if not Path(workspace).is_dir():
-            raise ValueError("workspace is no longer available")
+            raise WorkerUserError("Workspace is no longer available.", preserve_state=True)
         os.chdir(workspace)
         runtime.ctx.provide("run.context", {**{key: payload[key] for key in ("session_id", "run_id")},
                                             "workspace": str(workspace)})
@@ -273,13 +314,52 @@ def run_worker(connection, recipe, payload):
         agent = runtime.ctx.get("agent")
         raw = runtime.ctx.get("ga.agent")
         state = payload["state"]
-        if state.get("model_key") or state.get("model"):
-            hit = model_keys.find(raw.llmclients, state.get("model_key"), state.get("model"))
+        initial_state = copy.deepcopy(state if isinstance(state, dict) else {})
+        requested_key = initial_state.get("model_key")
+        requested_model = initial_state.get("model")
+        missing_model = False
+        if requested_key or requested_model:
+            hit = model_keys.find(getattr(raw, "llmclients", None), requested_key, requested_model)
             if hit is None:
-                raise ValueError("the session's model is no longer configured")
-            raw.llmclient = hit[1]
+                # Defer raising until the request actually reaches native GA
+                # execution so agent.request plugins (e.g. ACP agents) can take over.
+                missing_model = True
+            else:
+                raw.llmclient = hit[1]
         restore(raw, state)
-        apply_effort(raw)
+        if not missing_model:
+            apply_effort(raw)
+
+        def capture_state():
+            captured = capture(raw)
+            if missing_model:
+                # Keep the session's original unconfigured model identity instead of
+                # overwriting it with an unrelated default native client.
+                captured["model"] = initial_state.get("model", "")
+                captured["model_key"] = initial_state.get("model_key")
+            if getattr(getattr(raw, "llmclient", None), "backend", None) is None and "raw" in initial_state:
+                captured["raw"] = copy.deepcopy(initial_state["raw"])
+            return captured
+
+        def ensure_native_model(_request):
+            nonlocal missing_model
+            if not missing_model:
+                return
+            hit = model_keys.find(getattr(raw, "llmclients", None), requested_key, requested_model)
+            if hit is None:
+                raise WorkerUserError(_missing_model_message(requested_model, requested_key),
+                                      preserve_state=True)
+            i, raw.llmclient = hit
+            if hasattr(raw, "llm_no"):
+                raw.llm_no = i
+            backend = getattr(raw.llmclient, "backend", None)
+            if backend is not None:
+                backend.history = copy.deepcopy(initial_state.get("raw", []))
+            apply_effort(raw)
+            missing_model = False
+            _emit_assistant_metadata(send, raw, missing_model=False)
+
+        runtime.ctx.on("agent.native_before", ensure_native_model)
         # Reuse exactly the same workspace and project prompt hooks as single-agent
         # execution, with an immutable scope and no dependency on host selection.
         binding = SimpleNamespace(sessions=SimpleNamespace(agent=raw), active=payload["scope"])
@@ -316,7 +396,7 @@ def run_worker(connection, recipe, payload):
             if payload.get("source") in WAKE_SOURCES and not last["tools"]:
                 return
             try:
-                state = capture(raw)
+                state = capture_state()
             except Exception:
                 logging.getLogger("gah.worker").warning("run %s: state snapshot failed",
                                                         payload.get("run_id"), exc_info=True)
@@ -343,13 +423,7 @@ def run_worker(connection, recipe, payload):
         threading.Thread(target=control, name="run-control", daemon=True).start()
         # Snapshot the worker's actual selection after restore/apply_effort, not
         # the host's currently selected session or its model defaults.
-        backend = getattr(getattr(raw, "llmclient", None), "backend", None)
-        model = getattr(backend, "model", "") or getattr(backend, "name", "") or ""
-        effort = getattr(backend, "reasoning_effort", None)
-        send("event", name="assistant.metadata", data={
-            "model": model if isinstance(model, str) else "",
-            "reasoning_effort": effort if isinstance(effort, str) else None,
-        })
+        _emit_assistant_metadata(send, raw, missing_model=missing_model)
         send("ready")
         started = True
         result = agent.run(payload["task"], source=payload.get("source", "user"),
@@ -364,24 +438,28 @@ def run_worker(connection, recipe, payload):
             # push the real conversation out of the model's context.
             wasted = payload.get("source") in WAKE_SOURCES and not last["tools"]
             send("error", error=EMPTY_REPLY if last["empty"] else LLM_FAILED + last["failed"][:300],
-                 state=None if wasted else capture(raw))
+                 state=None if wasted else capture_state())
         else:
-            send("done", text=str(result or ""), state=capture(raw))
+            send("done", text=str(result or ""), state=capture_state())
     except Exception as error:
         # Once the agent has run, its history already contains this partial turn.
         # Return it so continuing the session matches the visible output. Setup
-        # failures keep the host's prior state rather than an empty runtime.
+        # and pre-flight failures keep the host's prior state rather than an
+        # empty or unrelated runtime.
         state = None
-        if started:
+        if started and not (isinstance(error, WorkerUserError) and error.preserve_state):
             try:
-                state = capture(raw)
+                state = capture_state()
             except Exception:
                 state = None
         # Keep the traceback in the local worker log (data/logs/worker-*.log) so the
-        # failure can be diagnosed; it may contain config values, so the run
-        # record and UI still get only the exception class.
+        # failure can be diagnosed; unclassified exceptions may contain config
+        # values, so the run record and UI still get only the exception class.
         logging.getLogger("gah.worker").exception("run %s failed", payload.get("run_id"))
-        send("error", error=f"Worker failed ({type(error).__name__})", state=state)
+        message = (error.user_message
+                   if isinstance(error, WorkerUserError) and error.user_message
+                   else f"Worker failed ({type(error).__name__})")
+        send("error", error=message, state=state)
     finally:
         runtime.dispose()
         connection.close()

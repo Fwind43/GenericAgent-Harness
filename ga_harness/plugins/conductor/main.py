@@ -199,6 +199,9 @@ def _failure(record, message=None):
     if kind:
         return {"failure_kind": kind, "retryable": bool(record.get("retryable"))}
     text = str(record.get("error") or "").lower()
+    if any(phrase in text for phrase in ("no longer configured", "no model is configured",
+                                         "workspace is no longer available")):
+        return {"failure_kind": "execution_error", "retryable": False}
     if any(word in text for word in ("rate limit", "429", "503", "502", "model unavailable", "model call failed",
                                      "connection error", "connectionerror", "timed out", "timeout")):
         return {"failure_kind": "model_unavailable", "retryable": True}
