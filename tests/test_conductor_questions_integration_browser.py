@@ -19,13 +19,18 @@ from urllib.parse import urlsplit
 import pytest
 
 from ga_harness.kernel import Plugin, Runtime
-from ga_harness.kernel.loader import discover
+from ga_harness.kernel.loader import Manifest, discover, mount
+from ga_harness.plugin_manager import PluginPreferences
 from ga_harness.runs import Runs
 from ga_harness.sessions import Sessions
 from ga_harness.workspaces import Workspaces
 
 pw = pytest.importorskip("playwright.sync_api")
 PLUGINS = Path(__file__).resolve().parents[1] / "ga_harness" / "plugins"
+QUESTIONS = "conductor-questions"
+ANSWER = f"/api/p/{QUESTIONS}/question_answer"
+LISTING = f"/api/p/{QUESTIONS}/questions"
+LINK = f'.gah-page-link[data-page="{QUESTIONS}"]'
 
 POSTER = "春日市集的海报采用哪种配色？"
 VENUE = "读书会在哪个场地举办？"
@@ -33,6 +38,8 @@ TIME = "读书会几点开始？"
 PLACES = ["庭院", "阅览室"]
 TIMES = ["上午十点", "下午两点"]
 ORDINARY = "请先整理书单，场地稍后确认。"
+WHILE_OFF = "暂时关闭了问题单，请继续整理书单。"
+OFF_REPLY = "好的，先继续整理书单。"
 FOLLOW = "请根据已选场地继续确认时间。"
 RESOLUTION = "已确认：周六下午两点，在阅览室举办读书会。"
 
@@ -64,7 +71,18 @@ class ScriptedAgent:
 
     def run(self, task, *, source, **kwargs):
         self.handler = GenericAgentHandler()
-        assert self.ctx.get("conductor.bridge").role() == "parent"
+        bridge = self.ctx.get("conductor.bridge")
+        assert bridge.role() == "parent"
+        # Check the host's role response through both worker entry points on every run.
+        enabled = task != WHILE_OFF
+        names = self.ctx.get("ga.tools").names()
+        assert "conductor_dispatch" in names
+        assert ("conductor_question" in names) == enabled
+        assert ("conductor_question" in {s["function"]["name"] for s in bridge.tools()}) == enabled
+        assert ("conductor_question" in bridge.prompt()) == enabled
+        if task == WHILE_OFF:
+            assert source == "user"
+            return OFF_REPLY
 
         def tool(action, **params):
             return self.handler.do_conductor_question(dict(action=action, **params), None).next_prompt
@@ -123,6 +141,11 @@ def host(tmp_path, monkeypatch):
         if key.startswith("GAH_"):
             monkeypatch.delenv(key)
     monkeypatch.setenv("GAH_HOME", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("GAH_WEB_HOST", "127.0.0.1")
+    monkeypatch.setenv("GAH_WEB_PORT", "0")
+    monkeypatch.setenv("GAH_WEB_OPEN_BROWSER", "0")
     plugins = discover([PLUGINS])
     runtime = Runtime()
     ctx = runtime.ctx
@@ -131,8 +154,12 @@ def host(tmp_path, monkeypatch):
     sessions.parallel = True
     workspaces = Workspaces(sessions, tmp_path)
 
-    def recipe(extra):
-        return [(AgentManifest(), {}), (plugins["ga-tools"], {}), (plugins["conductor-worker"], {})]
+    def recipe(mode):
+        # Standard mode inherits the host stack. Our scripted GA has no turn
+        # hooks for mid-run steering. Keep the host's actual worker registrations.
+        names = runs.extra_worker_plugins() - {"ga-steer"}
+        return [(AgentManifest(), {}), (plugins["ga-tools"], {}),
+                *((plugins[name], {}) for name in sorted(names))]
 
     runs = Runs(sessions, workspaces, recipe, emit=ctx.emit, event_retention=0)
     try:
@@ -141,8 +168,19 @@ def host(tmp_path, monkeypatch):
         ctx.provide("sessions", sessions)
         ctx.provide("workspaces", workspaces)
         ctx.provide("runs", runs)
-        for name in ("ui-web", "web-sessions", "conductor-reflect", "conductor"):
-            runtime.add(plugins[name].to_plugin(), {})
+        # Describe the services supplied above to the real dependency checker.
+        # Only mount the web/Conductor stack, never the user's configured profile.
+        services = Manifest("fixture-services", "", tmp_path,
+                            provides=["agent", "ga.agent", "sessions", "workspaces", "runs"])
+        names = ("plugin-manager", "ui-web", "web-sessions", "web-plugins",
+                 "conductor-reflect", "conductor", QUESTIONS)
+        catalog = {name: plugins[name] for name in names}
+        catalog[services.name] = services
+        tree = [dict(name=name, disabled=False, config={}) for name in (services.name, *names)]
+        preferences = PluginPreferences(tmp_path / "plugins.json", "test", catalog, tree)
+        assert not preferences.issues(tree), preferences.issues(tree)
+        ctx.provide("plugin.catalog", {"preferences": preferences, "tree": tree})
+        assert mount(runtime, tree[1:], catalog) == list(names)
         assert all(h["state"] == "active" for h in runtime.status().values()), runtime.status()
         url = ctx.get("frontend").start()
         yield ctx, sessions, runs, url
@@ -193,7 +231,7 @@ def test_global_answer_wakes_only_its_parent(browser, host, lang, reply):
         pw.expect(page.locator("#gah-view-tab-conductor-questions")).to_contain_text("(1)")
         draft = "A only — 尚未提交"
         local.locator("textarea").fill(draft)
-        link = page.locator('.gah-page-link[data-page="conductor"]')
+        link = page.locator(LINK)
         pw.expect(link).to_contain_text("(2)")
         link.click()
         board = page.locator(".gah-questions:visible")
@@ -203,7 +241,7 @@ def test_global_answer_wakes_only_its_parent(browser, host, lang, reply):
         pw.expect(first.locator("textarea")).to_have_value(draft)
         pw.expect(second.locator("textarea")).to_have_value("")
         second.get_by_role("button", name="Second").click()
-        with page.expect_response("**/api/p/conductor/question_answer") as request:
+        with page.expect_response("**" + ANSWER) as request:
             second.locator('button[type="submit"]').click()
         response = request.value
         assert response.ok, response.text()
@@ -247,8 +285,8 @@ def test_global_answer_wakes_only_its_parent(browser, host, lang, reply):
 def _global_board(page):
     if page.locator("#sideOpen").is_visible():
         page.locator("#sideOpen").click()
-    page.locator('.gah-page-link[data-page="conductor"]').click()
-    board = page.locator("#gah-page-conductor")
+    page.locator(LINK).click()
+    board = page.locator(f"#gah-page-{QUESTIONS}")
     pw.expect(board).to_be_visible()
     return board
 
@@ -260,9 +298,9 @@ def _capture(page, name):
         page.screenshot(path=Path(directory) / f"{name}.png", animations="disabled", caret="hide")
 
 
-@pytest.mark.parametrize("width,height", [(1440, 960), (390, 844)])
-def test_chat_reply_rounds(browser, host, width, height):
-    ctx, sessions, runs, url = host
+@pytest.fixture
+def pending_pair(host):
+    ctx, sessions, runs, _ = host
     a = sessions.current()["id"]
     sessions.change("rename", a, "春日市集 · 海报设计")
     b = sessions.create(title="周末读书会 · 活动策划")["id"]
@@ -280,6 +318,13 @@ def test_chat_reply_rounds(browser, host, width, height):
     for sid, question in [(a, POSTER), (b, VENUE)]:
         runs.start(question, session_id=sid)
         completed(sid, "user")
+    return a, b, completed, finished
+
+
+@pytest.mark.parametrize("width,height", [(1440, 960), (390, 844)])
+def test_chat_reply_rounds(browser, host, pending_pair, width, height):
+    _, sessions, runs, url = host
+    a, b, completed, finished = pending_pair
     before = sessions.get(a)["messages"]
     draft = "建议用松绿，等插画定稿后再确认。"
     unsent = "这条普通消息还没写完"
@@ -287,7 +332,7 @@ def test_chat_reply_rounds(browser, host, width, height):
 
     def observe(request):
         path = urlsplit(request.url).path
-        if path == "/api/p/conductor/question_answer":
+        if path == ANSWER:
             answers.append(request.post_data_json)
         if path == "/api/run":
             ordinary.append(request.post_data_json)
@@ -303,7 +348,7 @@ def test_chat_reply_rounds(browser, host, width, height):
         local = page.locator("#gah-view-conductor-questions")
         pw.expect(local.locator("h3")).to_have_text(POSTER)
         local.locator("textarea").fill(draft)
-        with page.expect_response(lambda r: urlsplit(r.url).path == "/api/p/conductor/questions"
+        with page.expect_response(lambda r: urlsplit(r.url).path == LISTING
                                   and "session_id" not in r.request.post_data_json) as listing:
             board = _global_board(page)
         rows = listing.value.json()["items"]
@@ -374,7 +419,7 @@ def test_chat_reply_rounds(browser, host, width, height):
             pw.expect(chat.locator(".gq-round")).to_have_text(f"第 {number} 轮")
             pw.expect(text).to_have_value(answer)
             expected.append(dict(session_id=b, question_id=qb, round=number, answer=answer))
-            with page.expect_response("**/api/p/conductor/question_answer") as posted:
+            with page.expect_response("**" + ANSWER) as posted:
                 chat.locator(".gq-chat-send").click()
             response = posted.value
             assert response.ok, response.text()
@@ -447,6 +492,142 @@ def test_chat_reply_rounds(browser, host, width, height):
         pw.expect(chat.locator("h3")).to_have_text(POSTER)
         pw.expect(text).to_have_value(draft)
         assert answers == expected and len(ordinary) == 1
+        assert sessions.get(a)["messages"] == before and len(runs.listing(a)) == 1
+        assert len(runs.listing(b)) == 5 and finished.empty()
+        assert not errors
+
+
+def _toggle_questions(page, enabled):
+    page.locator("#settingsBtn").click()
+    page.get_by_role("tab", name="插件", exact=True).click()
+    panel = page.locator(".gah-plugin-dialog")
+    panel.locator(".plugin-search").fill(QUESTIONS)
+    card = panel.locator(f'.plugin-card[data-plugin="{QUESTIONS}"]')
+    switch = panel.get_by_role("switch", name=("启用 " if enabled else "停用 ") + QUESTIONS, exact=True)
+    pw.expect(card).to_have_attribute("data-state", "disabled" if enabled else "active")
+    with page.expect_response(lambda r: urlsplit(r.url).path == "/api/plugins" and r.request.method == "POST") as save:
+        switch.click()
+    response = save.value
+    assert response.ok, response.text()
+    body = response.request.post_data_json
+    assert (body["action"], body["name"], body["enabled"]) == ("save", QUESTIONS, enabled)
+    items = {p["name"]: p for p in response.json()["items"]}
+    assert items["conductor"]["state"] == "active"
+    item = items[QUESTIONS]
+    assert item["hot"] and not item["restart_required"] and item["enabled"] is enabled, item
+    assert item["state"] == ("active" if enabled else "disabled"), item
+    pw.expect(card).to_have_attribute("data-state", item["state"])
+    _capture(page, item["state"])
+    page.locator(".gah-settings-close").click()
+    pw.expect(panel).to_be_hidden()
+
+
+@pytest.mark.parametrize("reload_page", [False, True], ids=["same-page", "reload"])
+def test_hot_toggle_during_follow_up(browser, host, pending_pair, reload_page):
+    _, sessions, runs, url = host
+    a, b, completed, finished = pending_pair
+    before = sessions.get(a)["messages"]
+    errors = []
+    with browser.new_context(viewport={"width": 1440, "height": 960}) as context:
+        context.add_init_script("localStorage.setItem('gah-lang', 'zh')")
+        page = context.new_page()
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.goto(url)
+        link = page.locator(LINK)
+        tab = page.locator("#gah-view-tab-conductor-questions")
+        chat = page.locator("#form .gq-chat")
+        pick = chat.locator(".gq-chat-pick")
+
+        def pending():
+            state = page.request.get(urlsplit(url)._replace(path="/api/state", query="").geturl()).json()
+            assert set(state["conductor"]["enabled"]) == {a, b}
+            assert "question_summary" not in state["conductor"]
+            summary = state[QUESTIONS]["question_summary"]
+            assert summary["pending"] == 2 and summary["by_session"] == {a: 1, b: 1}
+            with page.expect_response(lambda r: urlsplit(r.url).path == LISTING
+                                      and "session_id" not in r.request.post_data_json) as listing:
+                board = _global_board(page)
+            rows = listing.value.json()["items"]
+            assert len(rows) == 2
+            pw.expect(board.locator("article")).to_have_count(2)
+            return board, {q["session_id"]: q for q in rows}
+
+        board, initial = pending()
+        qb = initial[b]["id"]
+        board.locator("article").filter(has_text=VENUE).locator(".gq-go-chat").click()
+        pw.expect(chat.locator("h3")).to_have_text(VENUE)
+        chat.locator("textarea").fill(PLACES[1])
+        chat.locator(".gq-chat-send").click()
+        completed(b, "conductor")
+        pw.expect(tab).to_contain_text("(0)")
+        runs.start(FOLLOW, session_id=b)
+        _, result = completed(b, "user")
+        follow = json.loads(result["text"])["question"]
+        assert (follow["id"], follow["round"]) == (qb, 2)
+        pw.expect(pick).to_contain_text(TIME)
+        pw.expect(link).to_contain_text("(2)")
+
+        # Stay in B throughout the hot change. No navigation, reload or manual UI refresh.
+        _toggle_questions(page, False)
+        for ui in (link, tab, chat):
+            pw.expect(ui).to_have_count(0)
+        state = page.request.get(urlsplit(url)._replace(path="/api/state", query="").geturl()).json()
+        assert QUESTIONS not in state and set(state["conductor"]["enabled"]) == {a, b}
+        for path in (LISTING, ANSWER):
+            assert page.request.post(urlsplit(url)._replace(path=path, query="").geturl(), data={}).status == 404
+        page.locator("#input").fill(WHILE_OFF)
+        with page.expect_response("**/api/run") as sent:
+            page.locator("#send").click()
+        assert sent.value.ok, sent.value.text()
+        assert sent.value.request.post_data_json == dict(task=WHILE_OFF, session_id=b, attachments=[])
+        message, reply = completed(b, "user")
+        assert message["role"] == "user" and message["text"] == WHILE_OFF
+        assert "source" not in message and "metadata" not in message
+        assert reply["text"] == OFF_REPLY
+        pw.expect(page.locator("#thread")).to_contain_text(OFF_REPLY)
+        _capture(page, "off-chat")
+
+        _toggle_questions(page, True)
+        # APIRequestContext does not refresh the open tab's store. Check persistence
+        # independently of whether the plugin has reappeared in that tab.
+        listing = page.request.post(urlsplit(url)._replace(path=LISTING, query="").geturl(), data={})
+        assert listing.ok, listing.text()
+        rows = listing.json()["items"]
+        assert len(rows) == 2
+        restored = {q["session_id"]: q for q in rows}
+        assert restored[a] == initial[a]
+        current = restored[b]
+        assert (current["id"], current["round"], current["question"], current["status"]) == (qb, 2, TIME, "pending")
+        assert current["history"] == follow["history"]
+        previous, = current["history"]
+        assert (previous["round"], previous["question"], previous["answer"]) == (1, VENUE, PLACES[1])
+
+        # A separate reload case must not mask a broken live reactivation.
+        if reload_page:
+            page.reload()
+            page.locator("#gah-view-tab-chat").click()
+        try:
+            pw.expect(link).to_contain_text("(2)")
+            pw.expect(tab).to_contain_text("(1)")
+            pw.expect(pick).to_contain_text(TIME)
+        finally:
+            _capture(page, "after-reload" if reload_page else "same-page")
+        board, displayed = pending()
+        assert displayed == restored
+        pw.expect(board.locator("h3").filter(has_text=POSTER)).to_be_visible()
+        board.locator("article").filter(has_text=TIME).locator(".gq-go-chat").click()
+        pw.expect(chat.locator("h3")).to_have_text(TIME)
+        chat.locator("textarea").fill(TIMES[1])
+        with page.expect_response("**" + ANSWER) as posted:
+            chat.locator(".gq-chat-send").click()
+        assert posted.value.ok, posted.value.text()
+        assert posted.value.request.post_data_json == dict(session_id=b, question_id=qb, round=2, answer=TIMES[1])
+        _, result = completed(b, "conductor")
+        resolved = json.loads(result["text"])["question"]
+        assert (resolved["id"], resolved["status"], resolved["resolution"]) == (qb, "resolved", RESOLUTION)
+        pw.expect(page.locator("#thread .cw-label")).to_have_text(["问题单回复"] * 2)
+        pw.expect(tab).to_contain_text("(0)")
+        pw.expect(link).to_contain_text("(1)")
         assert sessions.get(a)["messages"] == before and len(runs.listing(a)) == 1
         assert len(runs.listing(b)) == 5 and finished.empty()
         assert not errors
