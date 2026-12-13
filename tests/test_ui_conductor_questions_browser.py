@@ -49,19 +49,26 @@ def questions(browser, messages):
     rows = [dict(id="q1", parent=s, question=f"Question {s}", status="pending", created=1700000000,
                  session_title=f"Session {s}", options=["First", "Second"]) for s in ("A", "B")]
     lists, answers = [], []
+    current = "A"
 
     def state():
         by_session = {s: sum(q["status"] == "pending" and q["parent"] == s for q in rows) for s in ("A", "B")}
         summary = dict(pending=sum(by_session.values()), by_session=by_session, revision=len(answers))
-        return dict(session_id="A", sessions=[dict(id=s, title=f"Session {s}") for s in ("A", "B")],
+        return dict(session_id=current, sessions=[dict(id=s, title=f"Session {s}") for s in ("A", "B")],
                     running=False, messages=messages, web_plugins=plugins,
                     conductor=dict(enabled=["A", "B"], tasks=[], question_summary=summary))
 
     def serve(route):
+        nonlocal current
         path = urlsplit(route.request.url).path
         if path in assets:
             return route.fulfill(path=assets[path])
         if path == "/api/state":
+            return route.fulfill(json=state())
+        if path == "/api/sessions":
+            body = route.request.post_data_json
+            assert body["action"] == "select" and body["id"] in ("A", "B")
+            current = body["id"]
             return route.fulfill(json=state())
         if path == "/api/events":
             return route.fulfill(content_type="text/event-stream",
@@ -79,6 +86,8 @@ def questions(browser, messages):
             answers.append(body)
             for q in rows:
                 if (q["parent"], q["id"]) == (body["session_id"], body["question_id"]):
+                    if q["status"] != "pending" or q.get("round") != body.get("round"):
+                        return route.fulfill(json={"ok": False, "error": "Stale round"})
                     q.update(status="answered", answer=body["answer"])
                     return route.fulfill(json={"ok": True})
         route.fulfill(status=404, json={"error": path})
@@ -254,3 +263,125 @@ def test_answering_last_page_returns_to_first_page(questions):
     pw.expect(local.locator("textarea").first).to_have_value("First page draft")
     assert lists[-1]["offset"] == 0
     assert answers == [dict(session_id="A", question_id="q13", answer="Last page answer")]
+
+
+def global_board(page):
+    if page.locator("#sideOpen").is_visible():
+        page.locator("#sideOpen").click()
+    page.locator('.gah-page-link[data-page="conductor"]').click()
+    return page.locator("#gah-page-conductor")
+
+
+@pytest.mark.parametrize("width,lang,go,send", [
+    (1280, "en", "Go to chat", "Reply and run"),
+    (375, "zh", "去对话", "回复并执行"),
+])
+def test_go_to_parent_chat_and_reply(questions, width, lang, go, send):
+    page, lists, answers, rows = questions
+    for q in rows:
+        q.update(round=1, task_id="t1")
+    page.set_viewport_size(dict(width=width, height=800))
+    page.add_init_script(f"localStorage.setItem('gah-lang', '{lang}')")
+    runs = []
+    page.on("request", lambda r: runs.append(r.url) if urlsplit(r.url).path == "/api/run" else None)
+    page.goto("http://questions.test/")
+    local = page.locator("#gah-view-conductor-questions")
+    local.locator("textarea").fill("A draft")
+    board = global_board(page)
+    pw.expect(board.locator(".gq-go-chat")).to_have_text([go, go])
+    b = board.locator("article").filter(has_text="Question B")
+    b.locator("textarea").fill("B draft")
+    with page.expect_request("**/api/sessions*") as request:
+        b.locator(".gq-go-chat").click()
+    assert request.value.post_data_json == dict(action="select", id="B")
+    chat = page.locator("#form .gq-chat")
+    pw.expect(chat.locator("h3")).to_have_text("Question B")
+    pw.expect(page.locator("#gah-view-tab-chat")).to_have_attribute("aria-selected", "true")
+    pw.expect(local).to_be_hidden()
+    assert lists[-1]["session_id"] == "B"
+    assert chat.evaluate("el => el.scrollWidth <= el.clientWidth && el.closest('form').scrollWidth <= innerWidth")
+    text = chat.locator(".gq-chat-reply textarea")
+    pw.expect(text).to_have_value("B draft")
+    page.locator("#input").fill("Ordinary message")
+    text.press("End")
+    text.press("Enter")
+    pw.expect(text).to_have_value("B draft\n")
+    chat.get_by_role("button", name="Second").click()
+    pw.expect(text).to_have_value("Second")
+    pw.expect(chat.locator(".gq-chat-send")).to_have_text(send)
+    chat.locator(".gq-chat-send").click()
+    pw.expect(chat).to_have_count(0)
+    pw.expect(page.locator("#input")).to_have_value("Ordinary message")
+    pw.expect(page.locator("#gah-view-tab-conductor-questions")).to_contain_text("(0)")
+    assert not runs
+    assert answers == [dict(session_id="B", question_id="q1", round=1, answer="Second")]
+    board = global_board(page)
+    pw.expect(board.locator("h3")).to_have_text(["Question A"])
+    board.locator(".gq-go-chat").click()
+    pw.expect(chat.locator("h3")).to_have_text("Question A")
+    pw.expect(text).to_have_value("A draft")
+    pw.expect(page.locator("#input")).to_have_value("")
+
+
+def test_chat_pick_cancel_and_follow_up(questions):
+    page, _, answers, rows = questions
+    first = rows[0]
+    first.update(round=1)
+    rows.append(dict(first, id="q2", question="Another question"))
+    page.goto("http://questions.test/")
+    pw.expect(page.locator("#gah-view-conductor-questions article")).to_have_count(2)
+    page.locator("#gah-view-tab-chat").click()
+    picks = page.locator(".gq-chat-pick")
+    pw.expect(picks).to_have_count(2)
+    text = page.locator(".gq-chat-reply textarea")
+    pw.expect(text).to_have_count(0)
+    picks.last.click()
+    text.fill("Keep q2")
+    page.locator(".gq-chat-cancel").click()
+    picks.first.click()
+    pw.expect(text).to_have_value("")
+    assert not answers
+    text.fill("  Blue  ")
+    page.locator(".gq-chat-send").click()
+    pw.expect(picks).to_have_count(1)
+    pw.expect(picks).to_contain_text("Another question")
+    assert answers == [dict(session_id="A", question_id="q1", round=1, answer="Blue")]
+
+    # Same parent and question ID; only the new round can accept a new answer.
+    history = [dict(round=1, question=first["question"], answer=first.pop("answer"), created=first["created"])]
+    first.update(round=2, status="pending", question="Which shade?", history=history)
+    board = global_board(page)
+    follow_up = board.locator("article").filter(has_text="Which shade?")
+    pw.expect(follow_up.locator("textarea")).to_have_value("")
+    follow_up.locator(".gq-go-chat").click()
+    pw.expect(page.locator(".gq-chat h3")).to_have_text("Which shade?")
+    page.locator(".gq-rounds summary").click()
+    pw.expect(page.locator(".gq-rounds")).to_contain_text("Question A")
+    pw.expect(page.locator(".gq-rounds")).to_contain_text("Blue")
+    pw.expect(text).to_have_value("")
+    text.fill("Navy")
+    page.locator(".gq-chat-send").click()
+    pw.expect(picks).to_have_count(1)
+    picks.click()
+    pw.expect(text).to_have_value("Keep q2")
+    assert answers[1:] == [dict(session_id="A", question_id="q1", round=2, answer="Navy")]
+
+
+def test_stale_chat_reply_requires_reselection(questions):
+    page, _, answers, rows = questions
+    rows[0].update(round=1)
+    page.goto("http://questions.test/")
+    pw.expect(page.locator("#gah-view-conductor-questions article")).to_be_visible()
+    page.locator("#gah-view-tab-chat").click()
+    page.locator(".gq-chat-pick").click()
+    text = page.locator(".gq-chat-reply textarea")
+    text.fill("Old answer")
+    rows[0].update(round=2, question="Changed question")
+    page.locator(".gq-chat-send").click()
+    pw.expect(page.locator('.gq-chat[aria-busy="false"] [role="status"]')).to_be_visible()
+    pw.expect(text).to_have_count(0)
+    page.locator(".gq-chat-cancel").click()
+    page.locator(".gq-chat-pick").filter(has_text="Changed question").click()
+    pw.expect(text).to_have_value("")
+    assert rows[0]["status"] == "pending"
+    assert answers == [dict(session_id="A", question_id="q1", round=1, answer="Old answer")]

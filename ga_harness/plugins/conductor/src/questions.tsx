@@ -1,12 +1,17 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { errorText, host, Icon, PagePanel, pages, PluginSlot, T, usePages, useViews, views, type PluginAPI } from '@gah/sdk';
+import { CHAT_VIEW, errorText, host, Icon, PagePanel, pages, PluginSlot, T, useHost, useOperation, usePages, useViews, views, type HostState, type PluginAPI } from '@gah/sdk';
 
 export type QuestionSummary = { pending: number; by_session: Record<string, number>; revision: string | number };
 const statuses = ['pending', 'answered', 'resolved'] as const;
 type Status = typeof statuses[number];
-type Question = {
-  id: string; parent: string; question: string; context?: string; options?: string[]; task_id?: string;
-  status: Status; created: number; answer?: string; answered_at?: number; resolution?: string; resolved_at?: number;
+type Round = {
+  round: number; question: string; context?: string; options?: string[];
+  created: number; answer?: string; answered_at?: number;
+};
+type Question = Omit<Round, 'round'> & {
+  round?: number; history?: Round[];
+  id: string; parent: string; task_id?: string;
+  status: Status; resolution?: string; resolved_at?: number;
   session_title?: string; project_name?: string; disabled?: boolean;
 };
 type Result = { items: Question[]; total: number; counts: Record<Status, number> };
@@ -17,9 +22,12 @@ const viewId = 'conductor-questions';
 const title = (n: number) => `${T('问题单', 'Questions')} (${n})`;
 const statusName = (status: Status) => ({ pending: T('待回复', 'Pending'), answered: T('已回复', 'Answered'),
   resolved: T('已解决', 'Resolved') })[status];
-const keyOf = (q: Question) => JSON.stringify([q.parent, q.id]);
+const keyOf = (q: Question) => JSON.stringify([q.parent, q.id, q.round ?? 1]);
+const roundName = (n: number) => T(`第 ${n} 轮`, `Round ${n}`);
+const canReply = (q: Question) => q.status === 'pending' && !q.disabled && !!q.parent && !!q.id
+  && (q.round === undefined || (Number.isSafeInteger(q.round) && q.round > 0));
 
-// Both routes can unmount while a reply is in flight. Keep drafts and locks above
+// All three surfaces can unmount while a reply is in flight. Keep drafts and locks above
 // them, keyed by the actual destination, never by the session currently on screen.
 function useReplies(api: PluginAPI) {
   const [drafts, setDrafts] = useState<Record<string, Reply>>({});
@@ -34,19 +42,21 @@ function useReplies(api: PluginAPI) {
   }
   async function send(q: Question) {
     const key = keyOf(q), text = drafts[key]?.text ?? '';
-    if (q.disabled || q.status !== 'pending' || !q.parent || !q.id || !text.trim() || text.length > maxAnswer || locked.current.has(key)) return;
+    if (!canReply(q) || !text.trim() || text.length > maxAnswer || locked.current.has(key)) return;
     locked.current.add(key);
     update(key, { text, sending: true });
     try {
-      const result = await api.post<{ ok: boolean }>('question_answer', {
-        session_id: q.parent, question_id: q.id, answer: text.trim(),
+      const result = await api.post<{ ok: boolean; error?: string }>('question_answer', {
+        session_id: q.parent, question_id: q.id, round: q.round, answer: text.trim(),
       });
-      if (!result.ok) throw new Error(T('回复未确认', 'Reply not confirmed'));
+      if (result.ok !== true) throw new Error(result.error || T('回复未确认，请检查最新轮次', 'Reply not confirmed. Check the latest round.'));
       // A delayed list response must not re-enable a successful submission.
       update(key, { text: '', sent: true });
     } catch (error) {
       locked.current.delete(key);
       update(key, { text, error: errorText(error) });
+      // Refresh may replace this row (e.g. a stale round), taking its inline error with it.
+      if (!api.signal.aborted) api.notice(`${T('回复失败', 'Reply failed')} #${q.id} · ${roundName(q.round ?? 1)}: ${errorText(error)}`);
     }
     refresh();
   }
@@ -54,13 +64,54 @@ function useReplies(api: PluginAPI) {
 }
 
 type BoardProps = { api: PluginAPI; summary: QuestionSummary; replies: ReturnType<typeof useReplies>; parent?: string };
+type ChatLink = { open: (q: Question) => void; busy: boolean; current?: string };
 
 export function QuestionCenter({ api, summary, parent }: Omit<BoardProps, 'replies'>) {
   const replies = useReplies(api);
+  const { state, switchingSession, changing } = useHost();
+  const { busy, run } = useOperation(api, !!state.parallel_runs);
+  const [target, setTarget] = useState<Question>();
+  const page = pages.current(usePages());
+  const chat = useViews().active === CHAT_VIEW && !page;
+  const sid = state.session_id;
+
+  function open(q: Question) {
+    const id = q.parent;
+    const snapshot = host.getSnapshot();
+    if (!id || snapshot.switchingSession || snapshot.changing) return;
+    if (snapshot.state.session_id === id) { setTarget(q); return; }
+    void run(async () => {
+      const finish = api.beginSessionSwitch({ id, title: q.session_title || id });
+      try {
+        const next = await api.host.post<HostState>('/api/sessions', { action: 'select', id });
+        if (api.signal.aborted) return;
+        if (next.session_id !== id) throw new Error(T('未能打开原会话', 'Could not open the original session'));
+        api.setState(next, true);
+        if (pages.current()?.id === api.name) setTarget(q);
+      } finally { finish(); }
+    });
+  }
+
+  // Run after the session tab's default selection, even if the host snapshot and
+  // the navigation arrive in one commit. Never carry a quote into another chat.
+  useLayoutEffect(() => {
+    if (!target) return;
+    if (target.parent !== sid) { setTarget(undefined); return; }
+    views.select(CHAT_VIEW);
+    pages.home();
+    if (!canReply(target) || parent !== sid) setTarget(undefined);
+  }, [target, sid, parent]);
+  const sent = target && replies.drafts[keyOf(target)]?.sent;
+  useEffect(() => { if (sent) setTarget(undefined); }, [sent]);
+  const link = { open, busy: !!switchingSession || busy, current: !switchingSession && !changing ? sid : undefined };
   return <>
     {parent && <SessionQuestions api={api} summary={summary} replies={replies} parent={parent} />}
+    {parent && chat && !switchingSession && (!!summary.by_session[parent] || !!target) && <PluginSlot api={api} name="composer-top">
+      <ChatQuestions key={parent} api={api} summary={summary} replies={replies} parent={parent}
+        target={target?.parent === parent ? target : undefined} select={setTarget} />
+    </PluginSlot>}
     <PagePanel api={api} label={title(summary.pending)} icon="conductor-questions" order={10}>
-      <Board api={api} summary={summary} replies={replies} />
+      <Board api={api} summary={summary} replies={replies} link={link} />
     </PagePanel>
   </>;
 }
@@ -85,7 +136,7 @@ function SessionQuestions(props: BoardProps & { parent: string }) {
   </PluginSlot>;
 }
 
-function Board({ api, summary, replies, parent, covered }: BoardProps & { covered?: boolean }) {
+function useQuestionList({ api, summary, replies, parent }: BoardProps, covered = false, seek?: string) {
   const [status, setStatus] = useState<Status>('pending');
   const [offset, setOffset] = useState(0);
   const [data, setData] = useState<Result>();
@@ -106,6 +157,13 @@ function Board({ api, summary, replies, parent, covered }: BoardProps & { covere
         setData(undefined);
         return;
       }
+      // A link from a later global page may point beyond the first session page.
+      // Revalidate the full destination before offering a reply to a quoted question.
+      if (seek && !result.items.some(q => keyOf(q) === seek) && offset + limit < result.total) {
+        setOffset(offset + limit);
+        setData(undefined);
+        return;
+      }
       setData(result);
       setLoading(false);
     }).catch(reason => {
@@ -114,7 +172,7 @@ function Board({ api, summary, replies, parent, covered }: BoardProps & { covere
       setLoading(false);
     });
     return () => { stale = true; };
-  }, [api, parent, covered, status, offset, summary.revision, pending, replies.change]);
+  }, [api, parent, covered, status, offset, summary.revision, pending, replies.change, seek]);
 
   function navigate(next: Status, start: number) {
     if (next === status && start === offset) return;
@@ -124,6 +182,49 @@ function Board({ api, summary, replies, parent, covered }: BoardProps & { covere
     setError('');
     setData(undefined);
   }
+  return { status, offset, data, loading, error, pending, navigate };
+}
+
+function ChatQuestions({ target, select, ...props }: BoardProps & {
+  target?: Question; select: (q?: Question) => void;
+}) {
+  const { parent, replies } = props;
+  const seek = target && keyOf(target);
+  const { data, loading, error, offset, navigate, pending } = useQuestionList(props, false, seek);
+  const items = data?.items.filter(q => q.parent === parent && !replies.drafts[keyOf(q)]?.sent) ?? [];
+  // Only the current session's pending list can authorize a quote. A replaced
+  // round must never inherit the previous text or select a different question.
+  const quoted = seek && items.find(q => keyOf(q) === seek && canReply(q));
+  const cancel = () => select(undefined);
+  const label = T('引用问题', 'Quote a question');
+  if (!target && !error && !loading && !items.length && !offset) return null;
+  return <section className="gah-questions gq-chat" aria-label={label} aria-busy={loading}>
+    {error && <div className="gq-error" role="alert">{error}
+      <button type="button" onClick={replies.refresh}>{T('重试', 'Retry')}</button>
+    </div>}
+    {target ? quoted && !error
+      ? <QuestionRow key={seek} q={quoted} replies={replies} chat cancel={cancel} />
+      : <div className="gq-meta">
+          {!error && <span role="status">{loading ? T('正在核对问题…', 'Checking question…')
+            : T('该问题已更新或无法回复，请重新选择。', 'This question changed or is unavailable. Select again.')}</span>}
+          <button className="gq-chat-cancel" type="button" onClick={cancel}>{T('取消', 'Cancel')}</button>
+        </div>
+      : <>
+          <div className="gq-chat-list">
+            <strong>{label} ({data?.total ?? pending})</strong>
+            {items.map(q => <button key={keyOf(q)} type="button" className="gq-chat-pick" disabled={!canReply(q)}
+              title={q.question} onClick={() => select(q)}>
+              {q.round != null && <span>{roundName(q.round)} · </span>}{q.question}
+            </button>)}
+          </div>
+          {data && <Pager total={data.total} offset={offset} move={start => navigate('pending', start)} />}
+        </>}
+  </section>;
+}
+
+function Board({ covered, link, ...props }: BoardProps & { covered?: boolean; link?: ChatLink }) {
+  const { replies } = props;
+  const { status, offset, data, loading, error, pending, navigate } = useQuestionList(props, covered);
   const refresh = T('刷新问题单', 'Refresh questions');
   return <div className="gah-questions">
     <div className="gq-bar">
@@ -142,13 +243,17 @@ function Board({ api, summary, replies, parent, covered }: BoardProps & { covere
       {loading && !data && <p className="gq-empty" role="status">{T('正在加载问题…', 'Loading questions…')}</p>}
       {data?.total === 0 && <p className="gq-empty" role="status">{status === 'pending' ? T('暂无待回复问题', 'No questions awaiting a reply')
         : status === 'answered' ? T('暂无已回复问题', 'No answered questions') : T('暂无已解决问题', 'No resolved questions')}</p>}
-      {data?.items.map(q => <QuestionRow key={keyOf(q)} q={q} replies={replies} />)}
-      {data && data.total > limit && <div className="gq-pages">
-        <button type="button" aria-label={T('上一页', 'Previous page')} disabled={!offset} onClick={() => navigate(status, offset - limit)}><Icon name="chevron-left" /></button>
-        <span>{offset / limit + 1} / {Math.ceil(data.total / limit)}</span>
-        <button type="button" aria-label={T('下一页', 'Next page')} disabled={offset + limit >= data.total} onClick={() => navigate(status, offset + limit)}><Icon name="chevron-right" /></button>
-      </div>}
+      {data?.items.map(q => <QuestionRow key={keyOf(q)} q={q} replies={replies} link={link} />)}
+      {data && <Pager total={data.total} offset={offset} move={start => navigate(status, start)} />}
     </div>
+  </div>;
+}
+
+function Pager({ total, offset, move }: { total: number; offset: number; move: (offset: number) => void }) {
+  return total > limit && <div className="gq-pages">
+    <button type="button" aria-label={T('上一页', 'Previous page')} disabled={!offset} onClick={() => move(offset - limit)}><Icon name="chevron-left" /></button>
+    <span>{offset / limit + 1} / {Math.ceil(total / limit)}</span>
+    <button type="button" aria-label={T('下一页', 'Next page')} disabled={offset + limit >= total} onClick={() => move(offset + limit)}><Icon name="chevron-right" /></button>
   </div>;
 }
 
@@ -159,22 +264,49 @@ function Stamp({ seconds }: { seconds: number }) {
   </time>;
 }
 
-function QuestionRow({ q, replies }: { q: Question; replies: BoardProps['replies'] }) {
+function QuestionRow({ q, replies, link, chat = false, cancel }: {
+  q: Question; replies: BoardProps['replies']; link?: ChatLink; chat?: boolean; cancel?: () => void;
+}) {
   const key = keyOf(q), draft = replies.drafts[key];
   const text = draft?.text ?? '';
   const pending = q.status === 'pending' && !draft?.sent;
-  const editable = pending && !q.disabled && !!q.parent && !!q.id;
+  const editable = pending && canReply(q);
   const reply = T('回复并执行', 'Reply and run');
+  const controls = editable && <>
+    <textarea rows={2} maxLength={maxAnswer} value={text} disabled={draft?.sending}
+      aria-label={`${T('回复', 'Reply')}: ${q.question}`} placeholder={T('输入回复…', 'Write a reply…')}
+      onChange={e => replies.update(key, { text: e.target.value })} />
+    {draft?.error && <div className="gq-error" role="alert">{T('回复失败：', 'Reply failed: ')}{draft.error}</div>}
+    <div className="gq-actions">
+      <span className={text.length > maxAnswer ? 'gq-error' : ''}>{text.length} / {maxAnswer}</span>
+      <button type={chat ? 'button' : 'submit'} disabled={draft?.sending || !text.trim() || text.length > maxAnswer}
+        className={chat ? 'gq-chat-send' : undefined} onClick={chat ? () => void replies.send(q) : undefined}>
+        {draft?.sending ? T('正在提交…', 'Sending…') : reply}
+      </button>
+    </div>
+  </>;
   return <article className="gq-row">
     <div className="gq-meta">
       <span className={'gq-status' + (pending ? ' pending' : '')}>{statusName(draft?.sent && q.status === 'pending' ? 'answered' : q.status)}</span>
       <span className="gq-source">{q.project_name && <>{q.project_name} / </>}{q.session_title || q.parent}
         {q.session_title && <small> · {q.parent}</small>}</span>
       {q.task_id && <span>{T('任务', 'Task')} {q.task_id}</span>}
+      {q.round != null && <span className="gq-round">{roundName(q.round)}</span>}
       <Stamp seconds={q.created} />
+      {link && <button type="button" className="gq-go-chat" disabled={!q.parent || (link.busy && link.current !== q.parent)}
+        onClick={() => link.open(q)}>{T('去对话', 'Go to chat')}</button>}
+      {cancel && <button type="button" className="gq-chat-cancel" onClick={cancel}>{T('取消', 'Cancel')}</button>}
     </div>
     <h3>{q.question}</h3>
     {q.context && <div className="gq-context"><strong>{T('背景', 'Context')}</strong> {q.context}</div>}
+    {!!q.history?.length && <details className="gq-rounds">
+      <summary>{T('历史问答', 'Previous rounds')} ({q.history.length})</summary>
+      {q.history.map((item, index) => <div className="gq-history" key={item.round ?? index}>
+        <strong>{roundName(item.round ?? index + 1)}</strong><div>{item.question}</div>
+        {item.context && <div className="gq-context">{item.context}</div>}
+        {item.answer && <div><strong>{T('回复', 'Reply')}</strong>{item.answer}</div>}
+      </div>)}
+    </details>}
     {!!q.options?.length && <div className="gq-options">{q.options.map((option, i) => editable
       ? <button type="button" key={i} aria-pressed={text === option} disabled={draft?.sending}
           onClick={() => replies.update(key, { text: option })}>{option}</button>
@@ -184,17 +316,8 @@ function QuestionRow({ q, replies }: { q: Question; replies: BoardProps['replies
     {(q.resolution || q.resolved_at) && <div className="gq-history"><strong>{T('解决结果', 'Resolution')}</strong>
       {q.resolved_at && <Stamp seconds={q.resolved_at} />}<div>{q.resolution}</div></div>}
     {pending && !editable && <p className="gq-disabled">{T('此问题暂不可回复', 'Replies are disabled for this question')}</p>}
-    {editable && <form className="gq-reply" onSubmit={e => { e.preventDefault(); void replies.send(q); }}>
-      <textarea rows={2} maxLength={maxAnswer} value={text} disabled={draft?.sending}
-        aria-label={`${T('回复', 'Reply')}: ${q.question}`} placeholder={T('输入回复…', 'Write a reply…')}
-        onChange={e => replies.update(key, { text: e.target.value })} />
-      {draft?.error && <div className="gq-error" role="alert">{T('回复失败：', 'Reply failed: ')}{draft.error}</div>}
-      <div className="gq-actions">
-        <span className={text.length > maxAnswer ? 'gq-error' : ''}>{text.length} / {maxAnswer}</span>
-        <button type="submit" disabled={draft?.sending || !text.trim() || text.length > maxAnswer}>
-          {draft?.sending ? T('正在提交…', 'Sending…') : reply}
-        </button>
-      </div>
-    </form>}
+    {/* composer-top is already inside the host's form. Only its own button can send a quoted reply. */}
+    {editable && (chat ? <div className="gq-reply gq-chat-reply">{controls}</div>
+      : <form className="gq-reply" onSubmit={e => { e.preventDefault(); void replies.send(q); }}>{controls}</form>)}
   </article>;
 }

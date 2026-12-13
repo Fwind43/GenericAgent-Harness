@@ -88,8 +88,8 @@
 .gq-bar{padding:10px 0;border-bottom:1px solid var(--border);justify-content:space-between;flex-wrap:nowrap}
 .gq-filters{gap:2px}
 .gah-questions button{font-size:13px;border-radius:7px;padding:6px 10px;min-height:32px}
-.gah-questions button:not([type=submit]){background:transparent;color:var(--muted)}
-.gah-questions button[aria-pressed=true],.gah-questions button:not([type=submit]):hover:enabled{background:var(--surface-muted);color:var(--text)}
+.gah-questions button:not([type=submit],.gq-chat-send){background:transparent;color:var(--muted)}
+.gah-questions button[aria-pressed=true],.gah-questions button:not([type=submit],.gq-chat-send):hover:enabled{background:var(--surface-muted);color:var(--text)}
 .gah-questions button[aria-pressed=true]{font-weight:600}
 .gq-filters span,.gq-pages,.gq-actions{font-variant-numeric:tabular-nums}
 .gq-filters span{margin-left:2px}
@@ -119,6 +119,18 @@
 .gq-actions button{padding-inline:14px}
 .gq-empty,.gq-pages{justify-content:center;text-align:center;padding:24px 0;color:var(--muted)}
 .gq-error{color:var(--danger);font-size:13px;margin-top:8px}
+.gq-rounds{margin-top:8px;font-size:13px}
+.gq-rounds summary{cursor:pointer;color:var(--muted)}
+.gq-meta .gq-go-chat,.gq-meta .gq-chat-cancel{color:var(--accent);margin-inline-start:auto}
+.gah-questions.gq-chat{flex:none;max-height:min(40dvh,360px);overflow:auto;overscroll-behavior:contain;overflow-wrap:anywhere;border-bottom:1px solid var(--border)}
+.gq-chat .gq-row{width:100%;padding:0 4px 10px 10px;border-inline-start:2px solid var(--accent)}
+.gq-chat h3{font-size:14px;margin-top:4px}
+.gq-chat-list{display:flex;align-items:center;flex-wrap:wrap;gap:4px;padding-bottom:6px}
+.gq-chat-list strong{font-size:12px;font-weight:500;color:var(--muted);margin-inline-end:4px}
+.gq-chat-list .gq-chat-pick{max-width:100%;border:1px solid var(--border);white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.gq-chat-list .gq-chat-pick[type=button]{color:var(--text)}
+.gq-chat-pick span{color:var(--muted)}
+.gq-chat .gq-pages{padding:0 0 6px}
 @container (max-width:500px){
   .gq-bar,.gq-row,.gq-empty,.gq-scroll>.gq-error{width:calc(100% - 24px)}
   .gq-bar{gap:2px}
