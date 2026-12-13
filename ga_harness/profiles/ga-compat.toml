@@ -140,6 +140,10 @@ name = "conductor-reflect"
 [[plugins]]
 name = "conductor"
 
+# Non-blocking human decisions, independently switchable.
+[[plugins]]
+name = "conductor-questions"
+
 # One durable coordinator above the per-project conductors.
 [[plugins]]
 name = "global-manager"

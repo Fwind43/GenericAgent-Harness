@@ -126,12 +126,21 @@ def _reflections_module():
 def harness(conductor, tmp_path, monkeypatch):
     """Wire the real RPC/events to inert services; never start timers or workers."""
     from types import SimpleNamespace
+    from ga_harness.kernel.events import EventBus
 
     store = conductor.Store(tmp_path / "conductor.json")
     store.data["enabled"]["parent"] = True
     store.data["active"]["parent"] = True
     monkeypatch.setattr(conductor, "Store", lambda path: store)
-    timers, callbacks, services, cleanup = [], {}, {}, []
+    timers, services, cleanup = [], {}, []
+    events = EventBus()
+    callbacks = {"web.snapshot": lambda data: events.waterfall("web.snapshot", data),
+                 "run.finished": lambda event: events.serial("run.finished", event)}
+
+    def on(name, callback):
+        off = events.on(name, callback)
+        cleanup.append(off)
+        return off
 
     class Timer:
         def __init__(self, delay, callback, args=(), kwargs=None):
@@ -176,10 +185,15 @@ def harness(conductor, tmp_path, monkeypatch):
         "conductor.reflect": _reflections_module().Reflections,
     })
     ctx = SimpleNamespace(
-        get=services.get, provide=services.__setitem__, on=callbacks.__setitem__,
+        get=services.get, provide=services.__setitem__, on=on, emit=events.emit,
         scope=SimpleNamespace(add=cleanup.append),
     )
-    conductor.apply(ctx, {})
+
+    def mount():
+        conductor.apply(ctx, {})
+        importlib.import_module("ga_harness.plugins.conductor-questions.main").apply(ctx, {})
+
+    mount()
 
     def call(op, **body):
         return services["conductor"]({"session_id": "parent", "op": op, **body})
@@ -191,7 +205,7 @@ def harness(conductor, tmp_path, monkeypatch):
         })
 
     yield SimpleNamespace(call=call, post=post, finish=finish, store=store, timers=timers,
-                          services=services, callbacks=callbacks, cleanup=cleanup, ctx=ctx)
+                          services=services, callbacks=callbacks, cleanup=cleanup, mount=mount)
     for close in reversed(cleanup):
         if callable(close):
             close()
@@ -423,6 +437,7 @@ def test_question_is_nonblocking_persistent_and_idempotent(harness):
     assert harness.call("question", **fields) == {"created": False, "question": q}
     q["options"].clear()
     assert harness.call("question", action="list")["questions"][0]["options"] == fields["options"]
+    assert harness.call("role")["questions_enabled"] is True
     assert harness.call("role")["question_counts"]["pending"] == 1
     assert not harness.timers and not harness.store.data["deliveries"]
     assert harness.services["conductor.pending_since"]("parent") is None
@@ -437,6 +452,32 @@ def test_question_is_nonblocking_persistent_and_idempotent(harness):
     assert harness.post("question_answer", session_id="parent", question_id=q["id"], answer="CSV")[0] == 409
     saved = type(harness.store)(harness.store.path).data["questions"]
     assert saved[q["id"]]["resolution"] == "No longer needed"
+
+
+def test_question_late_answer_wakes_only_owner_once_after_done(harness):
+    harness.store.data["enabled"]["other"] = True
+    q = harness.call("question", action="ask", question="Next release date?")["question"]
+    harness.call("checkpoint", action="update", goal="Publish this release")
+    harness.call("finish", status="done")
+    harness.finish(source="user")
+    assert harness.call("role")["progress"]["status"] == "done"
+    assert harness.call("question", action="list")["questions"] == [q]
+    assert q["status"] == "pending"
+
+    calls = []
+    harness.services["web.host"].frontend.submit = lambda text, **kw: (
+        calls.append(kw) or (202, {"run_id": "late-answer"}))
+    ref = dict(session_id="parent", question_id=q["id"], round=1, answer="Friday")
+    assert harness.post("question_answer", **ref)[0] == 200
+    fire_next(harness)
+    assert harness.post("question_answer", **ref)[0] == 200
+    fire_next(harness)  # Check the outbox again after the accepted run.
+    assert [c["session_id"] for c in calls] == ["parent"]
+    assert calls[0]["metadata"]["conductor"]["question_id"] == q["id"]
+    saved = type(harness.store)(harness.store.path).data
+    assert saved["questions"][q["id"]]["notified_run_id"] == "late-answer"
+    assert saved["progress"]["parent"]["status"] == "done"
+    assert not saved["deliveries"] and not harness.timers
 
 
 def test_question_scope_and_web_listing(harness):
@@ -464,8 +505,10 @@ def test_question_scope_and_web_listing(harness):
     harness.services["sessions"].listing = lambda: chats
     harness.services["workspaces"] = SimpleNamespace(projects=lambda: [{"id": "p", "name": "Project"}])
     snapshot = harness.callbacks["web.snapshot"]
-    data = snapshot({"session_id": "parent", "sessions": chats})["conductor"]
-    assert "questions" not in data and "Parent only" not in json.dumps(data)
+    state = snapshot({"session_id": "parent", "sessions": chats})
+    assert "question_summary" not in state["conductor"] and "questions" not in state["conductor"]
+    data = state["conductor-questions"]
+    assert "questions" not in data and "Parent only" not in json.dumps(state)
     summary = data["question_summary"]
     assert summary == {"pending": 2, "by_session": {"parent": 1, "other": 1}, "revision": summary["revision"]}
     code, body = harness.post("questions", status="pending", offset=0, limit=12)
@@ -473,7 +516,7 @@ def test_question_scope_and_web_listing(harness):
     assert body["total"] == 2 and body["counts"] == {"pending": 2, "answered": 0, "resolved": 0}
     assert harness.post("questions", session_id="other")[1]["items"][0]["id"] == other["id"]
     chats.pop()
-    assert snapshot({"sessions": chats})["conductor"]["question_summary"]["by_session"] == {"parent": 1}
+    assert snapshot({"sessions": chats})["conductor-questions"]["question_summary"]["by_session"] == {"parent": 1}
     assert harness.post("question_answer", session_id="other", question_id=other["id"], answer="x")[0] == 400
     row = dict(q, session_title="Home", project_id="p", project_name="Project", workspace="work", disabled=False)
     assert harness.post("questions")[1]["items"] == [row]
@@ -493,7 +536,7 @@ def test_question_pagination_and_snapshot_revision(harness):
         return result
 
     def revision():
-        return harness.callbacks["web.snapshot"]({})["conductor"]["question_summary"]["revision"]
+        return harness.callbacks["web.snapshot"]({})["conductor-questions"]["question_summary"]["revision"]
 
     first, last = page(), page(offset=12)
     assert first["total"] == last["total"] == 13 and len(last["items"]) == 1
@@ -548,7 +591,7 @@ def test_question_follow_up_keeps_one_thread_and_archives_all_rounds(harness, co
     clock[0] += 1
     other = harness.call("question", action="ask", question="Another topic?")["question"]
     snapshot = harness.callbacks["web.snapshot"]
-    before = snapshot({})["conductor"]["question_summary"]
+    before = snapshot({})["conductor-questions"]["question_summary"]
     clock[0] += 1
     follow = dict(action="follow_up", round=1, question="Delimiter?", context="For export", options=[",", "|"])
     second = harness.call("question", **follow, **ref)["question"]
@@ -563,8 +606,8 @@ def test_question_follow_up_keeps_one_thread_and_archives_all_rounds(harness, co
     assert code == 200 and page["total"] == 2 and page["items"][0]["id"] == first["id"]
     assert page["items"][0]["history"] == history and page["items"][0]["round"] == 2
     assert page["counts"] == harness.call("role")["question_counts"] == {"pending": 2, "answered": 0, "resolved": 0}
-    data = snapshot({"session_id": "parent"})["conductor"]
-    summary = data["question_summary"]
+    data = snapshot({"session_id": "parent"})
+    summary = data["conductor-questions"]["question_summary"]
     assert summary["pending"] == 2 and summary["by_session"] == {"parent": 2}
     assert summary["revision"] != before["revision"]
     assert all(value not in json.dumps(data) for value in ("Format?", "CSV", "Delimiter?"))
@@ -699,7 +742,7 @@ def test_question_same_answer_across_busy_rounds_survives_restart(harness, condu
     harness.cleanup.clear()
     harness.timers.clear()
     monkeypatch.setattr(conductor, "Store", lambda path: restored)
-    conductor.apply(harness.ctx, {})
+    harness.mount()
     harness.services["runs"].active_for = lambda sid: None
     fire_next(harness)
     current = restored.data["questions"][q["id"]]
@@ -838,7 +881,7 @@ def test_question_answer_retries_same_request_after_restart(harness, conductor, 
     harness.timers.clear()
     monkeypatch.setattr(conductor, "Store", lambda path: restored)
     clock[0] += 1000
-    conductor.apply(harness.ctx, {})
+    harness.mount()
     fire_next(harness)
     assert len(calls) == 2 and calls[0] == calls[1]
     saved = type(restored)(restored.path).data
@@ -938,7 +981,7 @@ def test_startup_schedules_persisted_delivery_without_user_input(harness, conduc
     monkeypatch.setattr(conductor, "Store", lambda path: restored)
     calls = []
     harness.services["web.host"].frontend.submit = lambda text, **kw: (calls.append(kw) or (202, {"run_id": "recovered"}))
-    conductor.apply(harness.ctx, {})
+    harness.mount()
     fire_next(harness)
     assert len(calls) == 1
     assert restored.data["tasks"]["task-0"]["notified_run_id"] == "recovered"
@@ -961,7 +1004,7 @@ def test_startup_resumes_persisted_idle_backoff_timer(harness, conductor, monkey
     harness.timers.clear()
     clock[0] = 1600.0
     monkeypatch.setattr(conductor, "Store", lambda path: restored)
-    conductor.apply(harness.ctx, {})
+    harness.mount()
     assert any(t.name == "conductor-continue" and t.delay == 1200.0 for t in harness.timers)
 
 
@@ -1997,6 +2040,7 @@ def test_conductor_full_mount_restart_resumes_reflections_and_waiting_external(c
         })
         ctx = SimpleNamespace(
             get=services.get, provide=services.__setitem__, on=callbacks.__setitem__,
+            emit=lambda *args: None,
             scope=SimpleNamespace(add=cleanup.append),
         )
         conductor.apply(ctx, {})
