@@ -179,6 +179,10 @@ needed. The reply goes to the original conductor, not the currently viewed chat.
   in conversation.
 
 Only the parent has `conductor_question` (GA and ACP, conductor RPC `op="question"`).
+It is the parent's only tool for asking the user. Synchronous `ask_user` is
+hidden and stale calls are rejected without waiting for a reply. Ordinary chats
+and non-conductor autopilot sessions keep their existing `ask_user` policy.
+
 Children report blockers to the parent. The global view does not give one
 conductor access to another session's questions. `role.question_counts` reports
 `pending` and `answered` counts at startup; use the tool for current data.

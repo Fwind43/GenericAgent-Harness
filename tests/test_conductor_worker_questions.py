@@ -19,12 +19,17 @@ def start(monkeypatch, request):
 
     monkeypatch.setitem(sys.modules, "agent_loop", SimpleNamespace(StepOutcome=outcome))
 
-    def run(role="parent", **info):
+    def run(role="parent", *, expose_ask=True, **info):
+        asked = []
+
         class Handler:
-            pass
+            def do_ask_user(self, args, response):
+                asked.append(args)
+                return outcome("waiting for user", should_exit=True)
 
         def load():
-            mod.TOOLS_SCHEMA = [worker._tool(name, name) for name in ("ask_user", "code_run", "file_read")]
+            names = ("ask_user", "code_run", "file_read") if expose_ask else ("code_run", "file_read")
+            mod.TOOLS_SCHEMA = [worker._tool(name, name) for name in names]
 
         mod = SimpleNamespace(GenericAgentHandler=Handler, load_tool_schema=load)
         load()
@@ -51,17 +56,49 @@ def start(monkeypatch, request):
         worker.apply(ctx, {})
         assert not calls  # Role RPC must wait until the control thread is available.
         return SimpleNamespace(tools=tools, handler=Handler(), calls=calls, disposers=disposers,
-                               bridge=services["conductor.bridge"],
+                               bridge=services["conductor.bridge"], asked=asked,
                                prompt=lambda: hooks["ga.system_prompt"]("Base", lambda t: t))
 
     return run
+
+
+@pytest.mark.parametrize("expose_ask", [True, False])
+def test_parent_rejects_stale_ask_user_even_without_schema(start, expose_ask):
+    run = start(expose_ask=expose_ask)
+    original = run.handler.do_ask_user
+    run.prompt()
+    run.tools.refresh()
+    result = run.handler.do_ask_user({"question": "Where?"}, None)
+    assert not run.asked and not result.should_exit
+    assert "disabled" in result.next_prompt
+    assert "ask_user" not in run.tools.names()
+    assert [call["op"] for call in run.calls] == ["role"]
+
+    for dispose in reversed(run.disposers):
+        dispose()
+    assert run.handler.do_ask_user == original
+    assert ("ask_user" in run.tools.names()) == expose_ask
+
+
+def test_parent_disable_is_independent_of_other_plugins(start):
+    run = start()
+    enable = run.tools.disable("ask_user")
+    run.prompt()
+    enable()
+    assert "ask_user" in run.tools.disabled_names()
+    enable = run.tools.disable("ask_user")
+    for dispose in reversed(run.disposers):
+        dispose()
+    assert "ask_user" in run.tools.disabled_names()
+    enable()
+    assert "ask_user" in run.tools.names()
 
 
 def test_parent_question_registered_nonblocking_and_scoped(start):
     run = start()
     assert "conductor_question" in run.prompt()
     assert {"conductor_question", "manager_report", "file_read"} <= set(run.tools.names())
-    assert "code_run" not in run.tools.names()
+    assert {"ask_user", "code_run"}.isdisjoint(run.tools.names())
     assert run.handler.do_manager_report({}, None) == "reported"
     schema, _ = run.tools.registered()["conductor_question"]
     params = schema["function"]["parameters"]
@@ -97,6 +134,10 @@ def test_direct_resume_reads_answer_by_id_and_resolves(start):
     run = start(active=True, question_counts={"pending": 2, "answered": 1})
     bridge = run.bridge
     assert bridge.role() == "parent"
+    assert "ask_user" in run.tools.disabled_names()
+    assert "ask_user" not in {tool["function"]["name"] for tool in bridge.tools()}
+    assert not bridge.call("ask_user", {"question": "Where?"})[0]
+    assert not run.asked
     assert run.tools.registered()["conductor_question"][0] in bridge.tools()
     for prompt in (run.prompt(), bridge.prompt(), bridge.prompt(full=False)):
         assert "2 pending, 1 answered" in prompt
@@ -122,6 +163,10 @@ def test_other_roles_cannot_use_questions(start, role, active):
     assert "conductor_question" not in run.tools.names()
     assert not hasattr(run.handler, "do_conductor_question")
     assert ("ask_user" in run.tools.names()) == (role != "worker")
+    args = {"question": "Where?"}
+    result = run.handler.do_ask_user(args, None)
+    assert result.should_exit == (role != "worker")
+    assert run.asked == ([] if role == "worker" else [args])
     assert ("autopilot_finish" in run.tools.names()) == active
     assert not run.bridge.tools() and not run.bridge.prompt(full=False)
     assert not run.bridge.call("conductor_question", {"action": "list"})[0]

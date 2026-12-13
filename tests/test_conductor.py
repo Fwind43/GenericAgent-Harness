@@ -940,7 +940,7 @@ def test_conductor_parent_keeps_only_read_only_tools(harness, monkeypatch):
 
     assert "### Conductor mode" in rendered
     # The conductor plans and reviews: everything that edits or executes is disabled.
-    assert sorted(disabled) == ["code_run", "file_patch", "file_write", "web_execute_js"]
+    assert sorted(disabled) == ["ask_user", "code_run", "file_patch", "file_write", "web_execute_js"]
     assert {"conductor_dispatch", "conductor_instruct", "conductor_say"} <= set(tools)
 
     # Direct (ACP) turns bypass GA's loop and reach the same role through conductor.bridge.

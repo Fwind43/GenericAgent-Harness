@@ -6,7 +6,7 @@ start of the task (RPC replies are only delivered once the run's control thread
 is up, so the call cannot happen in ``apply``):
 
 * ``parent``  -- register the ``conductor_*`` tools, hide every other tool except
-  ``ask_user`` / ``update_working_checkpoint`` / ``no_tool`` and the read-only
+  ``update_working_checkpoint`` / ``no_tool`` and the read-only
   ``file_read`` / ``web_scan`` (for spot checks), and add the conductor rules
   (with the host's limits) to the system prompt.
 * ``worker``  -- a delegated child task: add a short brief so it works unattended
@@ -18,7 +18,7 @@ from __future__ import annotations
 import importlib
 import json
 
-KEEP = ("ask_user", "update_working_checkpoint", "no_tool",
+KEEP = ("update_working_checkpoint", "no_tool",
         "file_read", "web_scan")  # read-only, for spot-checking results
 RPC_TIMEOUT = 150.0
 
@@ -534,9 +534,11 @@ def apply(ctx, config):
             ctx.scope.add(tools.register(schema, handler_for(op, name)))
         ctx.scope.add(tools.register(SAY_TOOL, say))
         mine = set(TOOLS) | set(KEEP) | {"conductor_say", "manager_report"}
-        for name in tools.names():
-            if name and name not in mine:
-                ctx.scope.add(tools.disable(name))
+        # A stale call can reach do_ask_user even when its schema is hidden.
+        blocked = {name for name in tools.names() if name and name not in mine}
+        blocked.add("ask_user")
+        for name in sorted(blocked):
+            ctx.scope.add(tools.disable(name))
 
     def before(gactx, nxt):
         if not state["checked"]:
