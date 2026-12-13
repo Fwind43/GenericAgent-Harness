@@ -38,6 +38,7 @@
   ] });
   const STATUS = {
     running: ["运行中", "Running"],
+    starting: ["启动中", "Starting"],
     queued: ["排队中", "Queued"],
     idle: ["空闲", "Idle"],
     recovering: ["等待恢复", "Waiting to resume"],
@@ -557,51 +558,72 @@
       ))
     ] });
   }
+  const OpenSessionIcon = () => /* @__PURE__ */ jsxRuntime.jsx("svg", { viewBox: "0 0 16 16", width: "13", height: "13", "aria-hidden": "true", fill: "none", stroke: "currentColor", strokeWidth: "1.5", strokeLinecap: "round", strokeLinejoin: "round", children: /* @__PURE__ */ jsxRuntime.jsx("path", { d: "M5 11 11 5M6.5 5H11v4.5" }) });
+  const StopRunIcon = () => /* @__PURE__ */ jsxRuntime.jsx("svg", { viewBox: "0 0 16 16", width: "13", height: "13", "aria-hidden": "true", children: /* @__PURE__ */ jsxRuntime.jsx("rect", { x: "4", y: "4", width: "8", height: "8", rx: "1.5", fill: "currentColor" }) });
+  const RemoveMemberIcon = () => /* @__PURE__ */ jsxRuntime.jsx("svg", { viewBox: "0 0 16 16", width: "13", height: "13", "aria-hidden": "true", fill: "none", stroke: "currentColor", strokeWidth: "1.4", strokeLinecap: "round", strokeLinejoin: "round", children: /* @__PURE__ */ jsxRuntime.jsx("path", { d: "M3.5 4.5h9M6.2 4.5V3.3a.8.8 0 0 1 .8-.8h2a.8.8 0 0 1 .8.8v1.2M5 4.5l.6 7.7a1 1 0 0 0 1 .8h2.8a1 1 0 0 0 1-.8L11 4.5" }) });
   function MemberRow({ m, me, busy, act, enter, models, loadModels, save }) {
     var _a;
     const [open, setOpen] = react.useState(false);
     const st = m.removed ? "removed" : m.status || "idle";
-    const stopLabel = st === "recovering" ? sdk.T("取消恢复", "Cancel recovery") : sdk.T("停止当前运行", "Stop current run");
-    const detail = [m.role, m.model || sdk.T("默认模型", "Default model"), m.effort, m.branch && `⎇ ${m.branch}`].filter(Boolean).join(" · ");
-    return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: `gah-sw-member${m.removed ? " removed" : ""}${m.name === me ? " me" : ""}`, children: [
+    const openLabel = sdk.T(`打开 @${m.name} 会话（私聊不会发到留言板）`, `Open @${m.name} session (private chat stays off the board)`);
+    const stopLabel = st === "recovering" ? sdk.T(`取消 @${m.name} 恢复`, `Cancel recovery for @${m.name}`) : sdk.T(`停止 @${m.name} 当前运行`, `Stop current run for @${m.name}`);
+    const removeLabel = sdk.T(`将 @${m.name} 移出蜂群`, `Remove @${m.name} from swarm`);
+    const groupsText = ((_a = m.groups) == null ? void 0 : _a.length) ? m.groups.map((g) => `@${g}`).join(" ") : "";
+    const rolePart = [m.role, m.branch && `⎇ ${m.branch}`].filter(Boolean).join(" · ");
+    const modelPart = [m.model || sdk.T("默认模型", "Default model"), m.effort].filter(Boolean).join(" · ");
+    const detail = [rolePart, modelPart].filter(Boolean).join(" · ");
+    const stText = `${statusLabel(st)}${m.recovery ? ` ${m.recovery.attempt}/${m.recovery.limit}` : ""}${st === "running" && m.elapsed != null ? ` ${fmtSecs(m.elapsed)}` : ""}${m.pending ? ` +${m.pending}` : ""}`;
+    const stTitle = m.error ? `${stText} · ${m.error}` : m.stall ? `${stText} · ${sdk.T("运行中长时间无进展", "Running without recent progress")}` : stText;
+    const canOpen = Boolean(m.session && m.name !== me);
+    const canStop = st === "running" || st === "recovering";
+    const canRemove = !m.removed && m.name !== COORD;
+    return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: `gah-sw-member${m.removed ? " removed" : ""}${m.name === me ? " me" : ""}${open ? " open" : ""}`, children: [
       /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-row", children: [
         /* @__PURE__ */ jsxRuntime.jsxs("button", { type: "button", className: "gah-sw-name", onClick: () => {
           if (!open) loadModels();
           setOpen(!open);
         }, "aria-expanded": open, children: [
-          /* @__PURE__ */ jsxRuntime.jsx("span", { className: `gah-sw-dot ${st}`, "aria-hidden": "true" }),
-          /* @__PURE__ */ jsxRuntime.jsxs("b", { children: [
-            "@",
-            m.name
+          /* @__PURE__ */ jsxRuntime.jsxs("span", { className: "gah-sw-main-top", children: [
+            /* @__PURE__ */ jsxRuntime.jsx("span", { className: `gah-sw-dot ${st}`, "aria-hidden": "true" }),
+            /* @__PURE__ */ jsxRuntime.jsxs("b", { className: "gah-sw-handle", title: `@${m.name}`, children: [
+              "@",
+              m.name
+            ] }),
+            m.name === me ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-me", title: sdk.T("当前会话", "Current session"), children: sdk.T("当前", "Current") }) : null,
+            groupsText ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-groups", title: groupsText, children: groupsText }) : null
           ] }),
-          ((_a = m.groups) == null ? void 0 : _a.length) ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-groups", children: m.groups.map((g) => `@${g}`).join(" ") }) : null,
-          /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-detail", children: detail })
+          /* @__PURE__ */ jsxRuntime.jsxs("span", { className: `gah-sw-st ${st}`, title: stTitle, children: [
+            m.stall ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-stall", title: sdk.T("运行中长时间无进展", "Running without recent progress"), children: sdk.T("卡顿", "Stalled") }) : null,
+            /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-st-text", children: stText })
+          ] }),
+          /* @__PURE__ */ jsxRuntime.jsxs("span", { className: "gah-sw-detail", title: detail, children: [
+            rolePart ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-role", title: rolePart, children: rolePart }) : null,
+            rolePart && modelPart ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-sep", "aria-hidden": "true", children: "·" }) : null,
+            modelPart ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-model-tag", title: modelPart, children: modelPart }) : null
+          ] })
         ] }),
-        /* @__PURE__ */ jsxRuntime.jsxs("span", { className: "gah-sw-st", children: [
-          statusLabel(st),
-          m.recovery ? ` ${m.recovery.attempt}/${m.recovery.limit}` : "",
-          st === "running" && m.elapsed != null ? ` ${fmtSecs(m.elapsed)}` : "",
-          m.pending ? ` +${m.pending}` : ""
-        ] }),
-        m.stall ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-stall", title: sdk.T("运行中长时间无进展", "Running without recent progress"), children: sdk.T("卡顿", "Stalled") }) : null,
-        m.session && m.name !== me ? /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sw-act", title: sdk.T("打开该成员会话（私聊不会发到留言板）", "Open member session (private chat stays off the board)"), onClick: () => enter(m), children: "↗" }) : null,
-        st === "running" || st === "recovering" ? /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sw-act", disabled: busy, title: stopLabel, "aria-label": stopLabel, onClick: () => act("cancel", m), children: "■" }) : null,
-        !m.removed && m.name !== COORD ? /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sw-act", disabled: busy, title: sdk.T("移出蜂群", "Remove from swarm"), onClick: () => act("remove", m), children: "×" }) : null
+        /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-acts", children: [
+          canOpen ? /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sw-act gah-sw-act-open", title: openLabel, "aria-label": openLabel, onClick: () => enter(m), children: /* @__PURE__ */ jsxRuntime.jsx(OpenSessionIcon, {}) }) : null,
+          canStop ? /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sw-act gah-sw-act-stop", disabled: busy, title: stopLabel, "aria-label": stopLabel, onClick: () => act("cancel", m), children: /* @__PURE__ */ jsxRuntime.jsx(StopRunIcon, {}) }) : null,
+          canRemove ? /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sw-act gah-sw-act-danger", disabled: busy, title: removeLabel, "aria-label": removeLabel, onClick: () => act("remove", m), children: /* @__PURE__ */ jsxRuntime.jsx(RemoveMemberIcon, {}) }) : null
+        ] })
       ] }),
       open ? /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-brief", children: [
-        m.brief ? /* @__PURE__ */ jsxRuntime.jsx("div", { children: m.brief }) : null,
+        m.brief ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-brief-text", children: m.brief }) : null,
         /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-facts", children: [
-          sdk.T("运行", "Runs"),
-          " ",
-          m.runs || 0,
-          m.worktree ? /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
+          /* @__PURE__ */ jsxRuntime.jsxs("span", { className: "gah-sw-facts-meta", children: [
+            sdk.T("运行", "Runs"),
             " ",
-            "·",
-            " ",
-            /* @__PURE__ */ jsxRuntime.jsx("code", { title: m.worktree, children: m.worktree })
-          ] }) : null
+            m.runs || 0,
+            m.worktree ? /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
+              " ",
+              "·",
+              " ",
+              /* @__PURE__ */ jsxRuntime.jsx("code", { title: m.worktree, children: m.worktree })
+            ] }) : null
+          ] }),
+          canRemove ? /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sw-off gah-sw-respawn", disabled: busy || st === "running" || st === "starting", onClick: () => act("respawn", m), children: sdk.T("重置会话（换血）", "Respawn") }) : null
         ] }),
-        !m.removed && m.name !== COORD ? /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sw-act", disabled: busy || st === "running" || st === "starting", onClick: () => act("respawn", m), children: sdk.T("重置会话（换血）", "Respawn") }) : null,
         m.error ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-err", children: m.error }) : null,
         !m.removed ? /* @__PURE__ */ jsxRuntime.jsx(ModelEdit, { m, busy, models, save }, `${m.model_key || m.model || ""}|${m.effort || ""}|${JSON.stringify(m.pending_settings || null)}`) : null
       ] }) : null
@@ -985,16 +1007,19 @@
         tab === "board" || tab === "tasks" ? /* @__PURE__ */ jsxRuntime.jsx(Pins, { view, run, busy }, `pins:${view.id}`) : null,
         tab === "tasks" ? /* @__PURE__ */ jsxRuntime.jsx(Tasks, { view }, `tasks:${view.id}`) : null,
         tab === "board" ? /* @__PURE__ */ jsxRuntime.jsx(Board, { api, view, run, busy }, view.id) : null,
-        tab === "members" ? /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-list", children: [
+        tab === "members" ? /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-members-panel", children: [
           /* @__PURE__ */ jsxRuntime.jsx(Playbooks, { api, view, run, busy }, view.id),
-          /* @__PURE__ */ jsxRuntime.jsx(MemberRow, { m: { ...view.coordinator, name: COORD, role: sdk.T("协调者", "Coordinator") }, me: view.me, busy, act, enter, models, loadModels, save }),
-          live.map((m) => /* @__PURE__ */ jsxRuntime.jsx(MemberRow, { m, me: view.me, busy: busy || !view.enabled, act, enter, models, loadModels, save }, m.session || m.name)),
-          !live.length ? /* @__PURE__ */ jsxRuntime.jsx(Empty, { compact: true, title: sdk.T("还没有招募其他成员", "No other members yet"), hint: sdk.T("协调者会按任务需要招募角色，每个成员都有独立会话", "The coordinator recruits roles as needed; each member gets its own session.") }) : null,
-          data.limits ? /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-facts", children: [
-            sdk.T("全局运行", "Running globally"),
-            " ",
-            data.running ?? 0,
-            data.limits.global_max ? ` / ${data.limits.global_max}` : ""
+          /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-list", children: [
+            /* @__PURE__ */ jsxRuntime.jsx(MemberRow, { m: { ...view.coordinator, name: COORD, role: sdk.T("协调者", "Coordinator") }, me: view.me, busy, act, enter, models, loadModels, save }),
+            live.map((m) => /* @__PURE__ */ jsxRuntime.jsx(MemberRow, { m, me: view.me, busy: busy || !view.enabled, act, enter, models, loadModels, save }, m.session || m.name)),
+            !live.length ? /* @__PURE__ */ jsxRuntime.jsx(Empty, { compact: true, title: sdk.T("还没有招募其他成员", "No other members yet"), hint: sdk.T("协调者会按任务需要招募角色，每个成员都有独立会话", "The coordinator recruits roles as needed; each member gets its own session.") }) : null
+          ] }),
+          data.limits ? /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-list-foot", children: [
+            /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("全局运行", "Running globally") }),
+            /* @__PURE__ */ jsxRuntime.jsxs("b", { children: [
+              data.running ?? 0,
+              data.limits.global_max ? ` / ${data.limits.global_max}` : ""
+            ] })
           ] }) : null
         ] }) : null,
         tab === "graph" ? /* @__PURE__ */ jsxRuntime.jsx(Graph, { view }) : null

@@ -74,7 +74,8 @@ const Empty = ({ title, hint, compact }: { title: string; hint?: string; compact
 );
 
 const STATUS: Record<string, [string, string]> = {
-  running: ['\u8fd0\u884c\u4e2d', 'Running'], queued: ['\u6392\u961f\u4e2d', 'Queued'], idle: ['\u7a7a\u95f2', 'Idle'],
+  running: ['\u8fd0\u884c\u4e2d', 'Running'], starting: ['\u542f\u52a8\u4e2d', 'Starting'],
+  queued: ['\u6392\u961f\u4e2d', 'Queued'], idle: ['\u7a7a\u95f2', 'Idle'],
   recovering: ['\u7b49\u5f85\u6062\u590d', 'Waiting to resume'],
   waiting: ['\u7b49\u5f85\u4e2d', 'Waiting'], error: ['\u51fa\u9519', 'Error'], removed: ['\u5df2\u79fb\u9664', 'Removed'],
 };
@@ -496,41 +497,80 @@ function Playbooks({ api, view, run, busy }: { api: PluginAPI; view: View; run: 
   );
 }
 
+const OpenSessionIcon = () => (
+  <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M5 11 11 5M6.5 5H11v4.5" />
+  </svg>
+);
+const StopRunIcon = () => (
+  <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+    <rect x="4" y="4" width="8" height="8" rx="1.5" fill="currentColor" />
+  </svg>
+);
+const RemoveMemberIcon = () => (
+  <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M3.5 4.5h9M6.2 4.5V3.3a.8.8 0 0 1 .8-.8h2a.8.8 0 0 1 .8.8v1.2M5 4.5l.6 7.7a1 1 0 0 0 1 .8h2.8a1 1 0 0 0 1-.8L11 4.5" />
+  </svg>
+);
+
 function MemberRow({ m, me, busy, act, enter, models, loadModels, save }: {
   m: Member; me: string; busy: boolean; act: (path: string, m: Member) => void; enter: (m: Member) => void;
   models: Catalog | null; loadModels: () => void; save: (m: Member, model: string, effort: string) => Promise<boolean>;
 }) {
   const [open, setOpen] = useState(false);
   const st = m.removed ? 'removed' : m.status || 'idle';
-  const stopLabel = st === 'recovering' ? T('\u53d6\u6d88\u6062\u590d', 'Cancel recovery') : T('\u505c\u6b62\u5f53\u524d\u8fd0\u884c', 'Stop current run');
-  const detail = [m.role, m.model || T('\u9ed8\u8ba4\u6a21\u578b', 'Default model'), m.effort, m.branch && `\u2387 ${m.branch}`].filter(Boolean).join(' \u00b7 ');
+  const openLabel = T(`\u6253\u5f00 @${m.name} \u4f1a\u8bdd\uff08\u79c1\u804a\u4e0d\u4f1a\u53d1\u5230\u7559\u8a00\u677f\uff09`, `Open @${m.name} session (private chat stays off the board)`);
+  const stopLabel = st === 'recovering' ? T(`\u53d6\u6d88 @${m.name} \u6062\u590d`, `Cancel recovery for @${m.name}`) : T(`\u505c\u6b62 @${m.name} \u5f53\u524d\u8fd0\u884c`, `Stop current run for @${m.name}`);
+  const removeLabel = T(`\u5c06 @${m.name} \u79fb\u51fa\u8702\u7fa4`, `Remove @${m.name} from swarm`);
+  const groupsText = m.groups?.length ? m.groups.map(g => `@${g}`).join(' ') : '';
+  const rolePart = [m.role, m.branch && `\u2387 ${m.branch}`].filter(Boolean).join(' \u00b7 ');
+  const modelPart = [m.model || T('\u9ed8\u8ba4\u6a21\u578b', 'Default model'), m.effort].filter(Boolean).join(' \u00b7 ');
+  const detail = [rolePart, modelPart].filter(Boolean).join(' \u00b7 ');
+  const stText = `${statusLabel(st)}${m.recovery ? ` ${m.recovery.attempt}/${m.recovery.limit}` : ''}${st === 'running' && m.elapsed != null ? ` ${fmtSecs(m.elapsed)}` : ''}${m.pending ? ` +${m.pending}` : ''}`;
+  const stTitle = m.error ? `${stText} \u00b7 ${m.error}` : m.stall ? `${stText} \u00b7 ${T('\u8fd0\u884c\u4e2d\u957f\u65f6\u95f4\u65e0\u8fdb\u5c55', 'Running without recent progress')}` : stText;
+  const canOpen = Boolean(m.session && m.name !== me);
+  const canStop = st === 'running' || st === 'recovering';
+  const canRemove = !m.removed && m.name !== COORD;
   return (
-    <div className={`gah-sw-member${m.removed ? ' removed' : ''}${m.name === me ? ' me' : ''}`}>
+    <div className={`gah-sw-member${m.removed ? ' removed' : ''}${m.name === me ? ' me' : ''}${open ? ' open' : ''}`}>
       <div className="gah-sw-row">
         <button type="button" className="gah-sw-name" onClick={() => { if (!open) loadModels(); setOpen(!open); }} aria-expanded={open}>
-          <span className={`gah-sw-dot ${st}`} aria-hidden="true" />
-          <b>@{m.name}</b>
-          {m.groups?.length ? <span className="gah-sw-groups">{m.groups.map(g => `@${g}`).join(' ')}</span> : null}
-          <span className="gah-sw-detail">{detail}</span>
+          <span className="gah-sw-main-top">
+            <span className={`gah-sw-dot ${st}`} aria-hidden="true" />
+            <b className="gah-sw-handle" title={`@${m.name}`}>@{m.name}</b>
+            {m.name === me ? <span className="gah-sw-me" title={T('\u5f53\u524d\u4f1a\u8bdd', 'Current session')}>{T('\u5f53\u524d', 'Current')}</span> : null}
+            {groupsText ? <span className="gah-sw-groups" title={groupsText}>{groupsText}</span> : null}
+          </span>
+          <span className={`gah-sw-st ${st}`} title={stTitle}>
+            {m.stall ? <span className="gah-sw-stall" title={T('\u8fd0\u884c\u4e2d\u957f\u65f6\u95f4\u65e0\u8fdb\u5c55', 'Running without recent progress')}>{T('\u5361\u987f', 'Stalled')}</span> : null}
+            <span className="gah-sw-st-text">{stText}</span>
+          </span>
+          <span className="gah-sw-detail" title={detail}>
+            {rolePart ? <span className="gah-sw-role" title={rolePart}>{rolePart}</span> : null}
+            {rolePart && modelPart ? <span className="gah-sw-sep" aria-hidden="true">{'\u00b7'}</span> : null}
+            {modelPart ? <span className="gah-sw-model-tag" title={modelPart}>{modelPart}</span> : null}
+          </span>
         </button>
-        <span className="gah-sw-st">{statusLabel(st)}{m.recovery ? ` ${m.recovery.attempt}/${m.recovery.limit}` : ''}{st === 'running' && m.elapsed != null ? ` ${fmtSecs(m.elapsed)}` : ''}{m.pending ? ` +${m.pending}` : ''}</span>
-        {m.stall ? <span className="gah-sw-stall" title={T('\u8fd0\u884c\u4e2d\u957f\u65f6\u95f4\u65e0\u8fdb\u5c55', 'Running without recent progress')}>{T('\u5361\u987f', 'Stalled')}</span> : null}
-        {m.session && m.name !== me ? <button type="button" className="gah-sw-act" title={T('\u6253\u5f00\u8be5\u6210\u5458\u4f1a\u8bdd\uff08\u79c1\u804a\u4e0d\u4f1a\u53d1\u5230\u7559\u8a00\u677f\uff09', 'Open member session (private chat stays off the board)')} onClick={() => enter(m)}>{'\u2197'}</button> : null}
-        {st === 'running' || st === 'recovering' ? <button type="button" className="gah-sw-act" disabled={busy} title={stopLabel} aria-label={stopLabel} onClick={() => act('cancel', m)}>{'\u25a0'}</button> : null}
-        {!m.removed && m.name !== COORD ? <button type="button" className="gah-sw-act" disabled={busy} title={T('\u79fb\u51fa\u8702\u7fa4', 'Remove from swarm')} onClick={() => act('remove', m)}>{'\u00d7'}</button> : null}
+        <div className="gah-sw-acts">
+          {canOpen ? <button type="button" className="gah-sw-act gah-sw-act-open" title={openLabel} aria-label={openLabel} onClick={() => enter(m)}><OpenSessionIcon /></button> : null}
+          {canStop ? <button type="button" className="gah-sw-act gah-sw-act-stop" disabled={busy} title={stopLabel} aria-label={stopLabel} onClick={() => act('cancel', m)}><StopRunIcon /></button> : null}
+          {canRemove ? <button type="button" className="gah-sw-act gah-sw-act-danger" disabled={busy} title={removeLabel} aria-label={removeLabel} onClick={() => act('remove', m)}><RemoveMemberIcon /></button> : null}
+        </div>
       </div>
       {open ? (
         <div className="gah-sw-brief">
-          {m.brief ? <div>{m.brief}</div> : null}
+          {m.brief ? <div className="gah-sw-brief-text">{m.brief}</div> : null}
           <div className="gah-sw-facts">
-            {T('\u8fd0\u884c', 'Runs')} {m.runs || 0}
-            {m.worktree ? <> {'\u00b7'} <code title={m.worktree}>{m.worktree}</code></> : null}
+            <span className="gah-sw-facts-meta">
+              {T('\u8fd0\u884c', 'Runs')} {m.runs || 0}
+              {m.worktree ? <> {'\u00b7'} <code title={m.worktree}>{m.worktree}</code></> : null}
+            </span>
+            {canRemove ? (
+              <button type="button" className="gah-sw-off gah-sw-respawn" disabled={busy || st === 'running' || st === 'starting'} onClick={() => act('respawn', m)}>
+                {T('\u91cd\u7f6e\u4f1a\u8bdd\uff08\u6362\u8840\uff09', 'Respawn')}
+              </button>
+            ) : null}
           </div>
-          {!m.removed && m.name !== COORD ? (
-            <button type="button" className="gah-sw-act" disabled={busy || st === 'running' || st === 'starting'} onClick={() => act('respawn', m)}>
-              {T('\u91cd\u7f6e\u4f1a\u8bdd\uff08\u6362\u8840\uff09', 'Respawn')}
-            </button>
-          ) : null}
           {m.error ? <div className="gah-sw-err">{m.error}</div> : null}
           {!m.removed ? <ModelEdit key={`${m.model_key || m.model || ''}|${m.effort || ''}|${JSON.stringify(m.pending_settings || null)}`} m={m} busy={busy} models={models} save={save} /> : null}
         </div>
@@ -790,12 +830,19 @@ function Panel({ api }: { api: PluginAPI }) {
           {tab === 'tasks' ? <Tasks key={`tasks:${view.id}`} view={view} /> : null}
           {tab === 'board' ? <Board key={view.id} api={api} view={view} run={run} busy={busy} /> : null}
           {tab === 'members' ? (
-            <div className="gah-sw-list">
+            <div className="gah-sw-members-panel">
               <Playbooks key={view.id} api={api} view={view} run={run} busy={busy} />
-              <MemberRow m={{ ...view.coordinator, name: COORD, role: T('\u534f\u8c03\u8005', 'Coordinator') }} me={view.me} busy={busy} act={act} enter={enter} models={models} loadModels={loadModels} save={save} />
-              {live.map(m => <MemberRow key={m.session || m.name} m={m} me={view.me} busy={busy || !view.enabled} act={act} enter={enter} models={models} loadModels={loadModels} save={save} />)}
-              {!live.length ? <Empty compact title={T('\u8fd8\u6ca1\u6709\u62db\u52df\u5176\u4ed6\u6210\u5458', 'No other members yet')} hint={T('\u534f\u8c03\u8005\u4f1a\u6309\u4efb\u52a1\u9700\u8981\u62db\u52df\u89d2\u8272\uff0c\u6bcf\u4e2a\u6210\u5458\u90fd\u6709\u72ec\u7acb\u4f1a\u8bdd', 'The coordinator recruits roles as needed; each member gets its own session.')} /> : null}
-              {data.limits ? <div className="gah-sw-facts">{T('\u5168\u5c40\u8fd0\u884c', 'Running globally')} {data.running ?? 0}{data.limits.global_max ? ` / ${data.limits.global_max}` : ''}</div> : null}
+              <div className="gah-sw-list">
+                <MemberRow m={{ ...view.coordinator, name: COORD, role: T('\u534f\u8c03\u8005', 'Coordinator') }} me={view.me} busy={busy} act={act} enter={enter} models={models} loadModels={loadModels} save={save} />
+                {live.map(m => <MemberRow key={m.session || m.name} m={m} me={view.me} busy={busy || !view.enabled} act={act} enter={enter} models={models} loadModels={loadModels} save={save} />)}
+                {!live.length ? <Empty compact title={T('\u8fd8\u6ca1\u6709\u62db\u52df\u5176\u4ed6\u6210\u5458', 'No other members yet')} hint={T('\u534f\u8c03\u8005\u4f1a\u6309\u4efb\u52a1\u9700\u8981\u62db\u52df\u89d2\u8272\uff0c\u6bcf\u4e2a\u6210\u5458\u90fd\u6709\u72ec\u7acb\u4f1a\u8bdd', 'The coordinator recruits roles as needed; each member gets its own session.')} /> : null}
+              </div>
+              {data.limits ? (
+                <div className="gah-sw-list-foot">
+                  <span>{T('\u5168\u5c40\u8fd0\u884c', 'Running globally')}</span>
+                  <b>{data.running ?? 0}{data.limits.global_max ? ` / ${data.limits.global_max}` : ''}</b>
+                </div>
+              ) : null}
             </div>
           ) : null}
           {tab === 'graph' ? <Graph view={view} /> : null}
