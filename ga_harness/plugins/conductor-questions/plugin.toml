@@ -1,0 +1,6 @@
+name = "conductor-questions"
+category = "extension"
+entry = "main:apply"
+description = "Non-blocking questions, follow-ups and human answers for conductor sessions. Dormant without conductor."
+description_zh = "指挥家问题单：非阻塞提问、追问和用户答复。指挥家未启用时休眠。"
+inject = ["web.host", "sessions", "conductor.mode?"]
