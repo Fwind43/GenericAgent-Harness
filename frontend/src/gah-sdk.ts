@@ -15,6 +15,7 @@ export { Icon, Modal, PluginSlot, SettingsPanel, ViewPanel, PagePanel, PageNav, 
 export type { AskOptions } from './plugin-kit';
 export type * from './types';
 export type { PluginAPI, SlotName, Cleanup, Interceptor, ClaimContext, InterceptOptions, PluginSetup, ReactPlugin, DomChild } from './sdk';
+export { registerMessageNotice, useMessageNotice } from './message-notices';
 export { ProcessLog } from './components/ChatMessage';
 export { Slot, useSlotEntries } from './slots';
 export type { SlotMap, SlotKind, SlotProps, SlotComponent, SlotsAPI, SlotEntry } from './slots';

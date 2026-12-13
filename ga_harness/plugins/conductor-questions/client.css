@@ -1,0 +1,60 @@
+/* Question inbox, shared by the session tab and the sidebar page. */
+.gah-ico[data-i="conductor-questions"]{--i:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M21 11.5a9 9 0 0 1-13.2 8L3 21l1.5-4.8A9 9 0 1 1 21 11.5Z'/%3E%3Cpath d='M9.5 9a2.5 2.5 0 0 1 5 0c0 1.8-2.5 2-2.5 3.5M12 16h.01'/%3E%3C/svg%3E")}
+.gah-questions{flex:1;min-height:0;min-width:0;display:flex;flex-direction:column;font-size:14px;line-height:1.5;color:var(--text);container-type:inline-size}
+.gq-bar,.gq-row,.gq-empty,.gq-scroll>.gq-error{width:min(100% - 36px,820px);margin-inline:auto}
+.gq-bar,.gq-filters,.gq-actions,.gq-pages,.gq-options,.gq-meta{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.gq-bar{padding:10px 0;border-bottom:1px solid var(--border);justify-content:space-between;flex-wrap:nowrap}
+.gq-filters{gap:2px}
+.gah-questions button{font-size:13px;border-radius:7px;padding:6px 10px;min-height:32px}
+.gah-questions button:not([type=submit],.gq-chat-send){background:transparent;color:var(--muted)}
+.gah-questions button[aria-pressed=true],.gah-questions button:not([type=submit],.gq-chat-send):hover:enabled{background:var(--surface-muted);color:var(--text)}
+.gah-questions button[aria-pressed=true]{font-weight:600}
+.gq-filters span,.gq-pages,.gq-actions{font-variant-numeric:tabular-nums}
+.gq-filters span{margin-left:2px}
+.gq-bar .gq-refresh,.gq-pages button{display:grid;place-items:center;padding:8px}
+.gq-scroll{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;padding-bottom:max(20px,env(safe-area-inset-bottom));overflow-wrap:anywhere}
+.gq-row{padding:16px 0 18px}
+.gq-row+.gq-row{border-top:1px solid var(--border)}
+.gq-meta,.gq-history time,.gq-actions,.gq-pages,.gq-disabled{font-size:12px;color:var(--muted)}
+.gq-meta{gap:4px 10px}
+.gq-meta time{margin-left:auto}
+.gq-source{font-weight:500;color:var(--text)}
+.gq-source small{color:var(--muted);font:inherit}
+.gq-status{font-weight:600}
+.gq-status.pending{color:light-dark(#97520b,#f6bc78)}
+.gq-row h3,.gq-context,.gq-history>div,.gq-options>*{white-space:pre-wrap}
+.gq-row h3{font-size:16px;font-weight:600;margin:7px 0 0}
+.gq-context{margin-top:4px;color:var(--muted);font-size:13px}
+.gq-context strong,.gq-history strong{font-weight:600;margin-right:6px}
+.gq-options,.gq-reply,.gq-history{margin-top:10px}
+.gq-options>*{text-align:start;max-width:100%;overflow-wrap:anywhere;border:1px solid var(--border);border-radius:7px;font-size:13px;padding:4px 9px}
+.gq-options button[type=button]{color:var(--text)}
+.gq-options button[aria-pressed=true]{border-color:var(--accent)}
+.gq-history{border-inline-start:2px solid var(--border);padding-left:10px}
+.gq-reply textarea{width:100%;display:block;border:1px solid var(--border);border-radius:7px;resize:vertical;padding:8px 10px;font:inherit;background:var(--surface)}
+.gq-reply textarea:focus{border-color:var(--accent)}
+.gq-actions{justify-content:flex-end;margin-top:6px;gap:12px}
+.gq-actions button{padding-inline:14px}
+.gq-empty,.gq-pages{justify-content:center;text-align:center;padding:24px 0;color:var(--muted)}
+.gq-error{color:var(--danger);font-size:13px;margin-top:8px}
+.gq-rounds{margin-top:8px;font-size:13px}
+.gq-rounds summary{cursor:pointer;color:var(--muted)}
+.gq-meta .gq-go-chat,.gq-meta .gq-chat-cancel{color:var(--accent);margin-inline-start:auto}
+.gah-questions.gq-chat{flex:none;max-height:min(40dvh,360px);overflow:auto;overscroll-behavior:contain;overflow-wrap:anywhere;border-bottom:1px solid var(--border)}
+.gq-chat .gq-row{width:100%;padding:0 4px 10px 10px;border-inline-start:2px solid var(--accent)}
+.gq-chat h3{font-size:14px;margin-top:4px}
+.gq-chat-list{display:flex;align-items:center;flex-wrap:wrap;gap:4px;padding-bottom:6px}
+.gq-chat-list strong{font-size:12px;font-weight:500;color:var(--muted);margin-inline-end:4px}
+.gq-chat-list .gq-chat-pick{max-width:100%;border:1px solid var(--border);white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.gq-chat-list .gq-chat-pick[type=button]{color:var(--text)}
+.gq-chat-pick span{color:var(--muted)}
+.gq-chat .gq-pages{padding:0 0 6px}
+@container (max-width:500px){
+  .gq-bar,.gq-row,.gq-empty,.gq-scroll>.gq-error{width:calc(100% - 24px)}
+  .gq-bar{gap:2px}
+  .gq-filters button{font-size:12px;padding-inline:5px}
+  .gq-filters span{margin-left:0}
+  .gq-meta time{margin-left:0}
+  .gq-reply textarea{font-size:16px}
+  .gah-questions button{min-height:36px}
+}
