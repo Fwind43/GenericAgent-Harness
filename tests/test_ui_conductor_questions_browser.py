@@ -28,7 +28,12 @@ def browser():
 
 
 @pytest.fixture
-def questions(browser):
+def messages():
+    return []
+
+
+@pytest.fixture
+def questions(browser, messages):
     page = browser.new_page()
     errors = []
     page.on("pageerror", lambda exc: errors.append(str(exc)))
@@ -49,7 +54,7 @@ def questions(browser):
         by_session = {s: sum(q["status"] == "pending" and q["parent"] == s for q in rows) for s in ("A", "B")}
         summary = dict(pending=sum(by_session.values()), by_session=by_session, revision=len(answers))
         return dict(session_id="A", sessions=[dict(id=s, title=f"Session {s}") for s in ("A", "B")],
-                    running=False, messages=[], web_plugins=plugins,
+                    running=False, messages=messages, web_plugins=plugins,
                     conductor=dict(enabled=["A", "B"], tasks=[], question_summary=summary))
 
     def serve(route):
@@ -84,6 +89,37 @@ def questions(browser):
     finally:
         page.close()
         assert not errors
+
+
+@pytest.mark.parametrize("lang,reply,wake,event,user", [
+    ("zh", "问题单回复", "子任务唤醒", "事件通知", "用户消息"),
+    ("en", "Question reply", "Task wake-up", "Event", "User message"),
+])
+def test_process_question_reply_label(questions, messages, lang, reply, wake, event, user):
+    page, _, answers, _ = questions
+    page.add_init_script(f"localStorage.setItem('gah-lang', '{lang}')")
+    notice = dict(conductor=dict(kind="question_answer", question_id="q1", task_id="t1"))
+    text = "Question reply: approved"
+    # Runs.start attaches source and metadata to the triggering user row, not the assistant.
+    for i, trigger in enumerate([
+        dict(text=text, source="conductor", metadata=notice),
+        dict(text=text),
+        dict(text=text, source="user", metadata=notice),
+        dict(text=text, source="conductor"),
+        dict(text="Finished", source="conductor", metadata=dict(conductor=dict(kind="wake", tasks=[]))),
+        dict(text="[Conductor] Delegated task(s) finished:"),
+        dict(text="Repo change", source="conductor-reflect"),
+        dict(text="[Conductor event · repo]"),
+    ]):
+        run = dict(run_id=f"r{i}", created_at=1700000000 + i)
+        messages.append(dict(role="user", **run, **trigger))
+        messages.append(dict(role="assistant", text="Done", status="done", turns=[], **run))
+
+    page.goto("http://questions.test/")
+    page.locator("#gah-view-tab-conductor").click()
+    tags = page.locator("#gah-view-conductor .gah-proc-event-tag")
+    pw.expect(tags).to_have_text([reply, user, user, wake, wake, wake, event, event])
+    assert not answers
 
 
 @pytest.mark.parametrize("width", [1280, 375])

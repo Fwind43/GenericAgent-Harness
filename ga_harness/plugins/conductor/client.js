@@ -829,7 +829,10 @@
     ] });
   }
   function eventLabel(message) {
+    var _a, _b;
     const source = message.source ?? "", text = message.text ?? "";
+    const kind = (_b = (_a = message.metadata) == null ? void 0 : _a.conductor) == null ? void 0 : _b.kind;
+    if (source === "conductor" && kind === "question_answer") return sdk.T("问题单回复", "Question reply");
     if (source === "conductor-reflect" || text.startsWith("[Conductor event")) return sdk.T("事件通知", "Event");
     if (source.startsWith("conductor") || text.startsWith("[Conductor]")) return sdk.T("子任务唤醒", "Task wake-up");
     return sdk.T("用户消息", "User message");
