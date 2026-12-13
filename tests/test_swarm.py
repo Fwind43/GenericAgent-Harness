@@ -3,7 +3,9 @@ import importlib
 import importlib.util
 import json
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -315,6 +317,211 @@ def start_member_assignment(world):
     return sid, started_for(world, sid)[0][3]
 
 
+def test_only_save_direct_note_and_read_progress_once(load, world, swarm_mod, monkeypatch):
+    ctx = load()
+    sid, _ = start_member_assignment(world)
+    world.call({"op": "read"}, sid)
+    writes = []
+    save = swarm_mod.Store.save
+
+    def track(store):
+        writes.append(store.path)
+        save(store)
+
+    monkeypatch.setattr(swarm_mod.Store, "save", track)
+    ctx.hooks["run.started"]({"session_id": sid, "run": {"source": "user", "task": "check this"}})
+    assert len(writes) == 1
+    assert world.call({"op": "read"}, sid)["posts"][0]["kind"] == "direct"
+    assert len(writes) == 2
+    assert not world.call({"op": "read"}, sid)["posts"]
+    assert world.call({"op": "read", "since": 0}, sid)["posts"]
+    assert len(writes) == 2
+
+
+def test_post_keeps_other_authors_unread_across_multiple_posts(load, world):
+    load()
+    sid, _ = start_member_assignment(world)
+    cursor = world.call({"op": "read"}, sid)["cursor"]
+    world.call({"op": "post", "text": "context"}, "coord")
+    for text in ("progress", "evidence"):
+        out = world.call({"op": "post", "text": text}, sid)
+        assert (out["unread_before"], out["unread_since"]) == (1, cursor)
+    first = world.call({"op": "read", "limit": 1}, sid)
+    assert [p["text"] for p in first["posts"]] == ["context"]
+    out = world.call({"op": "post", "text": "done"}, sid)
+    assert out["unread_before"] == 0 and "unread_since" not in out
+    assert world.call({"op": "read"}, sid)["posts"] == []
+
+
+@pytest.mark.parametrize("any_post", [False, True])
+def test_wait_consumes_already_queued_mentions_once(load, world, any_post):
+    ctx = load()
+    sid, rid = start_member_assignment(world)
+    world.call({"op": "read"}, sid)
+    texts = ["context", "@a first", "@a second", "other news"]
+    for text in texts:
+        world.call({"op": "post", "text": text}, "coord")
+    out = world.call({"op": "wait", "any": any_post, "timeout": 1}, sid)
+    assert not out["timed_out"]
+    assert [p["text"] for p in out["posts"]] == (texts if any_post else texts[1:3])
+    member, = world.call({"op": "members"}, "coord")["members"]
+    assert member["pending"] == 0
+    if not any_post:
+        world.call({"op": "post", "text": "@a third"}, "coord")
+        again = world.call({"op": "wait", "timeout": 1}, sid)
+        assert [p["text"] for p in again["posts"]] == ["@a third"]
+    unread = world.call({"op": "read"}, sid)["posts"]
+    assert [p["text"] for p in unread if not p["mentions"]] == ([] if any_post else texts[::3])
+    finish_run(ctx, world, sid, rid)
+    assert len(started_for(world, sid)) == 1
+
+
+def test_coordinator_and_worker_slots_are_independent(load, world):
+    ctx = load(max_concurrent=1, global_max=1)
+    sid, rid = start_member_assignment(world)
+    b = world.call({"op": "add", "name": "b", "role": "Writer"}, "coord")["member"]["session"]
+    world.call({"op": "post", "text": "@coordinator review"}, sid)
+    assert len(started_for(world, "coord")) == 1
+    world.call({"op": "post", "text": "@b revise"}, "coord")
+    assert not started_for(world, b)
+    finish_run(ctx, world, sid, rid)
+    assert wait_for(lambda: started_for(world, b))
+    data = ctx.hooks["web.snapshot"]({}, lambda d: d)
+    assert data["swarm"]["running"] == 2
+
+
+def test_start_reserves_slot_without_blocking_the_board(load, world, monkeypatch):
+    ctx = load(max_concurrent=1)
+    world.route("toggle", {"session_id": "coord", "enabled": True})
+    for name in ("a", "b"):
+        world.call({"op": "add", "name": name, "role": "Reviewer"}, "coord")
+    runs = ctx.get("runs")
+    start = runs.start
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_start(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return start(*args, **kwargs)
+
+    monkeypatch.setattr(runs, "start", slow_start)
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(world.call, {"op": "post", "text": "@a review"}, "coord")
+        try:
+            assert entered.wait(2)
+            saved = json.loads((world.tmp_path / "swarm.json").read_text(encoding="utf-8"))
+            a = saved["swarms"]["coord"]["members"]["a"]
+            assert a["status"] == "starting" and a["assignment"]["request_id"]
+            second = pool.submit(world.call, {"op": "post", "text": "@a @b more"}, "coord")
+            second.result(timeout=2)
+            assert not world.started
+        finally:
+            release.set()
+        first.result(timeout=2)
+    assert len(world.started) == 1 and world.started[0][0] == a["session"]
+    assert world.call({"op": "members"}, "coord")["members"][1]["pending"]
+
+
+def test_reconcile_does_not_block_finish_or_settle_a_new_run(load, world, monkeypatch):
+    ctx = load()
+    sid, rid = start_member_assignment(world)
+    entered, release = threading.Event(), threading.Event()
+    checked_new_run = threading.Event()
+    runs = ctx.get("runs")
+    get = runs.get
+
+    def slow_get(run_id):
+        if run_id != rid:
+            checked_new_run.set()
+            return get(run_id)
+        entered.set()
+        assert release.wait(8)
+        return {"id": rid, "status": "error", "error": "stale record"}
+
+    monkeypatch.setattr(runs, "get", slow_get)
+    with ThreadPoolExecutor(1) as pool:
+        try:
+            assert entered.wait(5)  # the monitor is in runs.get
+            pool.submit(finish_run, ctx, world, sid, rid).result(timeout=2)
+            pool.submit(world.call, {"op": "post", "text": "@a next"}, "coord").result(timeout=2)
+            assert wait_for(lambda: len(started_for(world, sid)) == 2)
+        finally:
+            release.set()
+    # The next monitor pass must still see the new run after handling the stale result.
+    assert checked_new_run.wait(5)
+    saved = json.loads((world.tmp_path / "swarm.json").read_text(encoding="utf-8"))
+    member = saved["swarms"]["coord"]["members"]["a"]
+    assert member["status"] == "running" and member["run_id"] == world.started[-1][3]
+
+
+def test_add_reserves_member_and_group_names_during_creation(load, world, monkeypatch):
+    ctx = load()
+    world.route("toggle", {"session_id": "coord", "enabled": True})
+    sessions = ctx.get("sessions")
+    create = sessions.create
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_create(**kwargs):
+        entered.set()
+        assert release.wait(5)
+        return create(**kwargs)
+
+    monkeypatch.setattr(sessions, "create", slow_create)
+    add = {"op": "add", "name": "a", "role": "R", "groups": ["team"]}
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(world.call, add, "coord")
+        try:
+            assert entered.wait(2)
+            for name, groups in [("a", []), ("team", []), ("b", ["a"])]:
+                clash = dict(add, name=name, groups=groups)
+                with pytest.raises(ValueError, match="already exists|clash"):
+                    pool.submit(world.call, clash, "coord").result(timeout=2)
+        finally:
+            release.set()
+        assert first.result(timeout=2)["member"]["name"] == "a"
+    assert len(world.sessions) == 2
+
+
+@pytest.mark.parametrize("operation", ["create", "remember_for"])
+def test_add_rolls_back_worktree_and_releases_name(load, world, swarm_mod, monkeypatch, operation):
+    ctx = load()
+    world.route("toggle", {"session_id": "coord", "enabled": True})
+    world.sessions["coord"]["workspace"] = str(world.tmp_path)
+    tree = ("workdir", "swarm/test", "repo", "base", "root")
+    cleanup = []
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("session failure")
+
+    add = {"op": "add", "name": "a", "role": "R", "worktree": True, "effort": "high"}
+    with monkeypatch.context() as patch:
+        patch.setattr(swarm_mod, "_add_worktree", lambda *args: tree)
+        patch.setattr(swarm_mod, "_git", lambda *args, **kwargs: cleanup.append(args))
+        patch.setattr(ctx.get("sessions"), operation, fail)
+        with pytest.raises(RuntimeError, match="session failure"):
+            world.call(add, "coord")
+    assert cleanup == [("repo", "worktree", "remove", "--force", "root"),
+                       ("repo", "branch", "-D", "swarm/test")]
+    assert world.call({"op": "members"}, "coord")["members"] == []
+    assert world.call(dict(add, worktree=False), "coord")["member"]["name"] == "a"
+
+
+def test_cancel_failure_is_reported_and_can_be_retried(load, world, monkeypatch):
+    ctx = load()
+    _, rid = start_member_assignment(world)
+    body = {"session_id": "coord", "name": "a"}
+
+    def fail(run_id):
+        raise OSError("not reachable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ctx.get("runs"), "cancel", fail)
+        status, result = world.route("cancel", body)
+    assert status == 409 and rid in result["error"] and "not reachable" in result["error"]
+    assert world.route("cancel", body)[1]["cancelling"]
+    assert world.cancelled == [rid]
+
+
 def test_crashed_member_resumes_before_queued_mention(load, world, swarm_mod, monkeypatch):
     monkeypatch.setattr(swarm_mod, "RECOVERY_DELAYS", (0, 0, 0))
     ctx = load()
@@ -399,7 +606,7 @@ def worker_mod():
     return mod
 
 
-def _worker(worker_mod, world, sid, monkeypatch):
+def _worker(worker_mod, world, sid, monkeypatch, *, hooks=None):
     monkeypatch.setitem(sys.modules, "agent_loop", SimpleNamespace(
         StepOutcome=lambda msg, next_prompt=None, should_exit=False: SimpleNamespace(
             msg=msg, next_prompt=next_prompt, should_exit=should_exit)))
@@ -411,6 +618,8 @@ def _worker(worker_mod, world, sid, monkeypatch):
         register=lambda schema, fn: tools.__setitem__(schema["function"]["name"], fn) or (lambda: None))
     ctx = FakeCtx({"run.host": host, "ga.tools": ga_tools})
     worker_mod.apply(ctx, {})
+    if hooks is not None:
+        hooks.update(ctx.hooks)
     prompt = ctx.hooks["ga.system_prompt"]("BASE", lambda t: t)
     return tools, prompt
 
@@ -451,7 +660,36 @@ def test_worker_end_turn_tool_stops_run(load, world, worker_mod, monkeypatch):
     member = json.loads(tools["swarm_add_member"](None, {"name": "alice", "role": "R"}, None).msg)["member"]
     tools, prompt = _worker(worker_mod, world, member["session"], monkeypatch)
     assert "swarm_end_turn" in tools and "swarm_end_turn" in prompt
+    nudge = tools["swarm_end_turn"](None, {}, None)
+    assert "board_post" in nudge.next_prompt and "swarm_end_turn" in nudge.next_prompt
+    assert not nudge.should_exit
     assert tools["swarm_end_turn"](None, {}, None).next_prompt is None
+
+
+def test_member_sync_guard_resets_each_wake_and_accepts_only_success(load, world, worker_mod, monkeypatch):
+    load()
+    sid, _ = start_member_assignment(world)
+    hooks = {}
+    tools, _ = _worker(worker_mod, world, sid, monkeypatch, hooks=hooks)
+
+    def start(text):
+        hooks["ga.agent_before"]({"user_input": text}, lambda data: data)
+
+    def end():
+        return tools["swarm_end_turn"](None, {}, None).next_prompt
+
+    start("[Swarm] review")
+    out = tools["board_post"](None, {"text": "验证通过"}, None)
+    assert out.msg == json.dumps(json.loads(out.msg), ensure_ascii=False, separators=(",", ":"))
+    assert "验证通过" in out.msg and end() is None
+    for _ in range(2):
+        start("[Swarm] review again")
+        assert tools["board_post"](None, {"text": ""}, None).msg.startswith("[Error]")
+        assert "board_post" in end()
+        assert end() is None
+    start("private user question")
+    assert tools["swarm_end_turn"](None, {}, SimpleNamespace(content="Done.")).next_prompt is None
+
 
 def test_worker_end_turn_answers_user_first(load, world, worker_mod, monkeypatch):
     load()

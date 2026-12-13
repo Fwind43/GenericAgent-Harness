@@ -146,7 +146,7 @@ def apply(ctx, config):
         for m in _all_parts(sw):
             if not sw.get("enabled") or m.get("removed"):
                 m.pop("assignment", None)
-            if m.get("status") == "running" and not m.get("run_id"):
+            if m.get("status") == "starting" or (m.get("status") == "running" and not m.get("run_id")):
                 m.update(status="idle", run_id=None)
         sw.setdefault("wakes", 0)
 
@@ -230,6 +230,16 @@ def apply(ctx, config):
 
     def _running_total():
         return sum(p.get("status") == "running" for sw in swarms.values() for p in _all_parts(sw))
+
+    def _running_workers(sw):
+        return sum(m.get("status") == "running" for m in sw["members"].values())
+
+    def _running_workers_total():
+        return sum(_running_workers(sw) for sw in swarms.values())
+
+    def _starting_workers(sw):
+        # A start in flight reserves a worker slot until the ledger returns its ID.
+        return sum(m.get("status") == "starting" for m in sw["members"].values())
 
     # ---- models ----------------------------------------------------------
     def _catalog():
@@ -496,41 +506,50 @@ def apply(ctx, config):
         with lock:
             if stop.is_set():
                 return
-            for sw in swarms.values():
-                for p in _all_parts(sw):
-                    rid = p.get("run_id")
-                    if not rid or p.get("status") != "running":
-                        continue
-                    try:
-                        record = runs.get(rid)
-                    except ValueError as error:
-                        # A deleted run is not evidence of a worker crash.
-                        record = {"status": "error", "error": str(error)}
-                    except Exception:
-                        log.warning("swarm: cannot reconcile run %s", rid, exc_info=True)
-                        continue
-                    if record.get("status") == "cancelling":
-                        if p.get("assignment"):
-                            _discard_assignment(p)
-                            dirty = True
-                    elif record.get("status") != "running":
-                        _settle(sw, p, record)
+            active = [(sid, p["name"], p["run_id"]) for sid, sw in swarms.items()
+                      for p in _all_parts(sw) if p.get("status") == "running" and p.get("run_id")]
+        for sid, name, rid in active:
+            try:
+                record = runs.get(rid)
+            except ValueError as error:
+                # A deleted run is not evidence of a worker crash.
+                record = {"status": "error", "error": str(error)}
+            except Exception:
+                log.warning("swarm: cannot reconcile run %s", rid, exc_info=True)
+                continue
+            with lock:
+                sw = swarms.get(sid)
+                p = sw and _part(sw, name)
+                if stop.is_set() or not p or p.get("run_id") != rid or p.get("status") != "running":
+                    continue  # A finish hook may have settled it during the lookup.
+                if record.get("status") == "cancelling":
+                    if p.get("assignment"):
+                        _discard_assignment(p)
                         dirty = True
+                elif record.get("status") != "running":
+                    _settle(sw, p, record)
+                    dirty = True
         if dirty:
             _publish()
 
-    def _dispatch(sw, p, is_coord):
+    def _reserve(sw, p):
         job = p.get("assignment")
         if job is None:
             through = p["pending"]
             job = p["assignment"] = {"through": through, "text": _wake_text(sw, p["name"], through),
                                      "request_id": uuid.uuid4().hex, "retries": 0}
             p["pending"] = 0  # subsequent mentions have their own queue
+            p.pop("pending_from", None)
         # Write intent before crossing into the run service. If the host dies
         # before recording the returned ID, resubmission finds that same run.
+        p["status"] = "starting"
         store.save()
         if store.persistence_error:
-            return False
+            p["status"] = "idle"
+            return None
+        return job
+
+    def _dispatch(sw, p, job):
         text = job["text"]
         if job["retries"]:
             text = ("[Swarm] Resume your interrupted assignment in this same session and workspace. "
@@ -544,64 +563,76 @@ def apply(ctx, config):
                                 timeout=settings["turn_timeout"], request_id=job["request_id"])
         except Exception as error:
             # A concurrent private turn can win the race with active_for().
-            if _busy(p["session"]):
-                return False
-            p["error"] = str(error)[:300]
-            log.warning("swarm: wake of %s failed: %s", p.get("name"), error)
-            _retry(sw, p, new_request=False)
-            return True
+            busy = _busy(p["session"])
+            with lock:
+                p["status"] = "idle"
+                if not busy and p.get("assignment") is job:
+                    p["error"] = str(error)[:300]
+                    log.warning("swarm: wake of %s failed: %s", p.get("name"), error)
+                    _retry(sw, p, new_request=False)
+            return
 
-        p.update(status="running", run_id=record["id"], started=record.get("created") or time.time(),
-                 finished=None, error="")
-        p["runs"] = (p.get("runs") or 0) + 1
-        if not is_coord:
-            sw["wakes"] = sw.get("wakes", 0) + 1
-        # start() can return a terminal record, including a synchronous worker
-        # startup failure whose run.finished hook already fired before this point.
-        if record.get("status") == "cancelling":
-            _discard_assignment(p)
-        elif record.get("status", "running") != "running":
-            _settle(sw, p, record)
-        return True
+        with lock:
+            cancelled = p.get("assignment") is not job
+            p.update(status="running", run_id=record["id"], started=record.get("created") or time.time(),
+                     finished=None, error="")
+            p["runs"] = (p.get("runs") or 0) + 1
+            if p is not sw["coordinator"]:
+                sw["wakes"] = sw.get("wakes", 0) + 1
+            # A synchronous failure may already have fired run.finished.
+            if record.get("status") == "cancelling":
+                _discard_assignment(p)
+            elif record.get("status", "running") != "running":
+                _settle(sw, p, record)
+        # Removed or cancelled during start. Keep tracking until finished.
+        if cancelled and record.get("status", "running") == "running":
+            try:
+                runs.cancel(record["id"])
+            except Exception:
+                log.warning("swarm: cannot cancel late start %s", record["id"], exc_info=True)
 
     def _pump():
         """Start queued wake-ups and due recoveries within the existing limits."""
         dirty = False
         with lock:
-            if stop.is_set():
-                return
-            for sw in list(swarms.values()):
-                if not sw.get("enabled") or sw.get("awaiting_user"):
+            candidates = [(sw, p) for sw in swarms.values() if sw.get("enabled")
+                          for p in [sw["coordinator"], *_active_members(sw)]
+                          if p.get("pending") or p.get("assignment")]
+        for sw, p in candidates:
+            with lock:
+                if stop.is_set():
+                    return
+                if not sw.get("enabled") or sw.get("awaiting_user") or p.get("removed"):
                     continue
-                parts = [sw["coordinator"]] + _active_members(sw)
-                running = sum(p.get("status") == "running" for p in parts)
-                for p in parts:
-                    job = p.get("assignment")
-                    if p.get("status") == "running":
-                        if p is sw["coordinator"] and _steer_coord(sw, p):
-                            dirty = True
+                if p.get("status") == "running":
+                    if p is sw["coordinator"] and _steer_coord(sw, p):
+                        dirty = True
+                    continue
+                job = p.get("assignment")
+                if p.get("status") == "starting" or not (p.get("pending") or job):
+                    continue
+                if job and job.get("retry_at", 0) > time.time():
+                    continue
+                if p is not sw["coordinator"]:
+                    starting = _starting_workers(sw)
+                    if sw.get("paused") or _running_workers(sw) + starting >= settings["max_concurrent"]:
                         continue
-                    if not (p.get("pending") or job):
+                    reserved = sum(_starting_workers(s) for s in swarms.values())
+                    if _running_workers_total() + reserved >= settings["global_max"]:
                         continue
-                    if job and job.get("retry_at", 0) > time.time():
-                        continue
-                    is_coord = p is sw["coordinator"]
-                    if not is_coord and sw.get("paused"):
-                        continue
-                    if not is_coord and (running >= settings["max_concurrent"]
-                                         or _running_total() >= settings["global_max"]):
-                        continue
-                    if not is_coord and sw.get("wakes", 0) >= settings["max_auto_wakes"]:
+                    if sw.get("wakes", 0) >= settings["max_auto_wakes"]:
                         _pause(sw, f"{settings['max_auto_wakes']} automatic wake-ups without "
                                    "coordinator or user input")
                         dirty = True
                         continue
-                    if _busy(p["session"]):
+                    if sw.get("wakes", 0) + starting >= settings["max_auto_wakes"]:
                         continue
-                    if _dispatch(sw, p, is_coord):
-                        dirty = True
-                        if not is_coord and p.get("status") == "running":
-                            running += 1
+                if _busy(p["session"]):
+                    continue
+                job = _reserve(sw, p)
+            if job is not None:
+                _dispatch(sw, p, job)
+                dirty = True
         if dirty:
             _publish()
 
@@ -626,7 +657,6 @@ def apply(ctx, config):
                             continue
                         if now - (sw.get("last_activity") or 0) < settings["idle_wake"]:
                             continue
-                        sw["idle_seq"] = sw.get("seq", 0)
                         note = _add_post(sw, "system", "@coordinator The board is quiet: no member is "
                                          "running and nobody is waiting on a mention. Review the "
                                          "results, assign the next step, or call swarm_await_user for user input.", kind="system")
@@ -675,13 +705,19 @@ def apply(ctx, config):
             except Exception:
                 via = None
         with lock:
-            item = _add_post(sw, name, text, reply_to, via=via if via and via != SOURCE else None)
             p = _part(sw, name)
-            p["cursor"] = max(p.get("cursor") or 0, item["id"])
+            prev_cursor = p.get("cursor") or 0
+            unread = sum(x["author"] != name and x["id"] > prev_cursor for x in sw["posts"])
+            item = _add_post(sw, name, text, reply_to, via=via if via and via != SOURCE else None)
+            if not unread:
+                p["cursor"] = item["id"]
             _deliver(sw, item)
         _publish()
         _pump()
-        return {"post": item, "woken": item["mentions"]}
+        result = {"post": item, "woken": item["mentions"], "unread_before": unread}
+        if unread:
+            result["unread_since"] = prev_cursor
+        return result
 
     def _unread(sw, name, since, limit):
         p = _part(sw, name)
@@ -697,10 +733,10 @@ def apply(ctx, config):
         with lock:
             items = _unread(sw, name, since, limit)
             p = _part(sw, name)
-            if items:
-                p["cursor"] = max(p.get("cursor") or 0, items[-1]["id"])
+            if items and items[-1]["id"] > (p.get("cursor") or 0):
+                p["cursor"] = items[-1]["id"]
+                store.save()
             more = sum(x["id"] > (items[-1]["id"] if items else (p.get("cursor") or 0)) for x in sw["posts"])
-            store.save()
         return {"posts": items, "more": more, "cursor": p.get("cursor") or 0}
 
     def wait(body, call=None):
@@ -715,8 +751,12 @@ def apply(ctx, config):
         end = time.time() + timeout
         with lock:
             p = _part(sw, name)
-            start = sw.get("seq", 0)
             while True:
+                start = p.get("cursor") or 0
+                if not any_post:
+                    # A wake or a previous mention-only wait may have delivered
+                    # mentions beyond the first unread ordinary post.
+                    start = max(start, p.get("mention_cursor", 0), (p.get("assignment") or {}).get("through", 0))
                 fresh = [x for x in sw["posts"] if x["id"] > start
                          and (any_post or name in x["mentions"])]
                 if fresh:
@@ -728,9 +768,17 @@ def apply(ctx, config):
                     break
                 changed.wait(min(left, 1.0))
             if fresh:
-                p["cursor"] = max(p.get("cursor") or 0, fresh[-1]["id"])
-                if name in fresh[-1]["mentions"] and (p.get("pending") or 0) <= fresh[-1]["id"]:
-                    p["pending"] = 0  # already delivered by the wait itself
+                last = fresh[-1]["id"]
+                mentioned = max((x["id"] for x in fresh if name in x["mentions"]), default=0)
+                if mentioned and (p.get("pending") or 0) <= mentioned:
+                    p["pending"] = 0
+                    p.pop("pending_from", None)
+                if any_post or all(x["author"] == name or name in x["mentions"] for x in sw["posts"]
+                                   if (p.get("cursor") or 0) < x["id"] < last):
+                    p["cursor"] = last
+                else:
+                    p["mention_cursor"] = last
+                store.save()
             awaiting = bool(sw.get("awaiting_user"))
         return {"posts": fresh, "timed_out": not fresh and time.time() >= end, "awaiting_user": awaiting}
 
@@ -740,6 +788,8 @@ def apply(ctx, config):
             return {"coordinator": _public_member(sw["coordinator"], brief=True),
                     "members": [_public_member(m) for m in _active_members(sw)],
                     "groups": _groups(sw), "paused": sw.get("paused")}
+
+    pending_add = {}  # coordinator session -> reserved member name -> groups
 
     def add(body, call=None):
         sw, _ = _swarm_of(_sid(body), coordinator=True)
@@ -758,23 +808,48 @@ def apply(ctx, config):
         model, effort = _model(body.get("model")), _effort(body.get("effort"))
         coord = sw["coordinator"]["session"]
         with lock:
-            if name in sw["members"] and not sw["members"][name].get("removed"):
+            # Reserve both sides of the member/group namespace during slow I/O.
+            in_flight = pending_add.setdefault(coord, {})
+            names = {m["name"] for m in _active_members(sw)} | in_flight.keys()
+            if name in names:
                 raise ValueError(f"member @{name} already exists")
-            names = {m["name"] for m in _active_members(sw)}
-            clash = [g for g in groups if g in names] + ([name] if name in _groups(sw) else [])
+            group_names = set(_groups(sw)).union(*in_flight.values())
+            clash = [g for g in groups if g in names or g == name]
+            if name in group_names:
+                clash.append(name)
             if clash:
                 raise ValueError(f"name/group clash: {', '.join(clash)}")
-        workspace = (sessions.get(coord, light=True) or {}).get("workspace") or None
+            in_flight[name] = groups
         tree = None
-        if body.get("worktree"):
-            if not workspace:
-                raise ValueError("worktree needs the coordinator session to have a workspace")
-            key = f"{coord[:8]}-{name}-{uuid.uuid4().hex[:4]}"
-            tree = _add_worktree(workspace, store.path.parent / "swarm-worktrees", key,
-                                 f"swarm/{key}")
         try:
+            workspace = (sessions.get(coord, light=True) or {}).get("workspace") or None
+            if body.get("worktree"):
+                if not workspace:
+                    raise ValueError("worktree needs the coordinator session to have a workspace")
+                key = f"{coord[:8]}-{name}-{uuid.uuid4().hex[:4]}"
+                tree = _add_worktree(workspace, store.path.parent / "swarm-worktrees", key,
+                                     f"swarm/{key}")
             child = sessions.create(parent_id=coord, title=f"@{name} \u00b7 {role_title}"[:120],
                                     workspace=tree[0] if tree else workspace)
+            member = {"name": name, "role": role_title, "brief": brief, "groups": groups,
+                      "session": child["id"], "created": time.time(), "status": "idle", "runs": 0,
+                      "cursor": 0, "pending": 0}
+            if tree:
+                member.update(worktree=tree[4], workdir=tree[0], branch=tree[1], repo=tree[2], base=tree[3])
+            values = {}
+            if model:
+                values.update(model)
+            if effort:
+                values["effort"] = effort
+            if values:
+                sessions.remember_for(child["id"], **values)
+                member.update(values)
+            with lock:
+                if not sw.get("enabled") or swarms.get(coord) is not sw:
+                    raise ValueError("swarm disabled during member creation")
+                sw["members"][name] = member
+                _add_post(sw, "system", f"@{name} joined as {role_title}"
+                          + (f" (groups: {', '.join('@' + g for g in groups)})" if groups else ""), kind="system")
         except Exception:
             if tree:
                 try:
@@ -783,23 +858,11 @@ def apply(ctx, config):
                 except Exception:
                     log.warning("swarm: could not clean up worktree %s", tree[0], exc_info=True)
             raise
-        member = {"name": name, "role": role_title, "brief": brief, "groups": groups,
-                  "session": child["id"], "created": time.time(), "status": "idle", "runs": 0,
-                  "cursor": 0, "pending": 0}
-        if tree:
-            member.update(worktree=tree[4], workdir=tree[0], branch=tree[1], repo=tree[2], base=tree[3])
-        values = {}
-        if model:
-            values.update(model)
-        if effort:
-            values["effort"] = effort
-        if values:
-            sessions.remember_for(child["id"], **values)
-            member.update(values)
-        with lock:
-            sw["members"][name] = member
-            _add_post(sw, "system", f"@{name} joined as {role_title}"
-                      + (f" (groups: {', '.join('@' + g for g in groups)})" if groups else ""), kind="system")
+        finally:
+            with lock:
+                del in_flight[name]
+                if not in_flight:
+                    del pending_add[coord]
         _publish()
         return {"member": _public_member(member)}
 
@@ -961,7 +1024,11 @@ def apply(ctx, config):
             _discard_assignment(p)
         _publish()
         if run_id:
-            runs.cancel(run_id)
+            try:
+                runs.cancel(run_id)
+            except Exception as error:
+                log.warning("swarm: cancel %s failed: %s", run_id, error)
+                raise RuntimeError(f"Could not cancel @{name} (run {run_id}): {error}") from error
         return {"cancelling": bool(run_id)}
 
     def resume(body):
@@ -1010,7 +1077,6 @@ def apply(ctx, config):
                     brief = brief if len(brief) <= 300 else brief[:300] + " ..."
                     post = _add_post(sw, "user", f"(private to {p['name']}) {brief}", kind="direct")
                     post["mentions"] = []
-                    store.save()
                     return True
         return False
 
@@ -1111,6 +1177,7 @@ def apply(ctx, config):
                                              if not m.get("removed")},
                                  "current": current, "view": view, "limits": dict(settings),
                                  "running": _running_total(),
+                                 "running_workers": _running_workers_total(),
                                  "persistence_error": store.persistence_error}
         except Exception as error:
             log.warning("swarm: snapshot failed: %s", error)

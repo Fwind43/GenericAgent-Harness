@@ -121,20 +121,21 @@
       ] }, n))
     ] });
   }
+  const mentionParts = (text) => text.split(/(^|[^\p{L}\p{N}_@])(@[a-zA-Z][a-zA-Z0-9_-]{0,31})/u);
   function markMentions(root) {
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
       acceptNode: (n) => {
         var _a;
-        return ((_a = n.parentElement) == null ? void 0 : _a.closest("code,pre,a,.gah-sw-at")) ? NodeFilter.FILTER_REJECT : /@[a-z0-9_-]/i.test(n.nodeValue || "") ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+        return ((_a = n.parentElement) == null ? void 0 : _a.closest("code,pre,a,.gah-sw-at")) ? NodeFilter.FILTER_REJECT : (n.nodeValue || "").includes("@") ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
       }
     });
     const nodes = [];
     while (walker.nextNode()) nodes.push(walker.currentNode);
     for (const node of nodes) {
       const frag = document.createDocumentFragment();
-      for (const part of (node.nodeValue || "").split(/(@[a-z0-9_-]+)/gi)) {
+      for (const [i, part] of mentionParts(node.data).entries()) {
         if (!part) continue;
-        if (part.startsWith("@")) {
+        if (i % 3 === 2) {
           const span = document.createElement("span");
           span.className = "gah-sw-at";
           span.textContent = part;
@@ -189,7 +190,7 @@
           /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-time", title: new Date(post.created * 1e3).toLocaleString(), children: fmtTime(post.created) }),
           onReply ? /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sw-reply", onClick: onReply, children: sdk.T("回复", "Reply") }) : null
         ] }),
-        md ? /* @__PURE__ */ jsxRuntime.jsx(PostText, { text: post.text, clamp: long && !open }) : /* @__PURE__ */ jsxRuntime.jsx("div", { className: `gah-sw-text${long && !open ? " clamp" : ""}`, children: post.text.split(/(@[a-z0-9_-]+)/gi).map((p, i) => p.startsWith("@") ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-at", children: p }, i) : p) }),
+        md ? /* @__PURE__ */ jsxRuntime.jsx(PostText, { text: post.text, clamp: long && !open }) : /* @__PURE__ */ jsxRuntime.jsx("div", { className: `gah-sw-text${long && !open ? " clamp" : ""}`, children: mentionParts(post.text).map((p, i) => i % 3 === 2 ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-at", children: p }, i) : p) }),
         long ? /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sw-more", onClick: () => setOpen(!open), children: open ? sdk.T("收起", "Less") : sdk.T("展开", "More") }) : null
       ] })
     ] });
@@ -203,27 +204,32 @@
     ];
   }
   const EMPTY_BOARD = /* @__PURE__ */ jsxRuntime.jsx(Empty, { title: sdk.T("留言板还是空的", "The board is empty"), hint: sdk.T("在主对话里把任务交给协调者，它会招募成员并在这里分工。\n也可以直接发帖，用 @名字 唤醒某个成员。", "Hand the task to the coordinator in the main chat; it recruits members and splits the work here.\nYou can also post directly; @name wakes a member.") });
+  const BOARD_PAGE_SIZE = 200;
   function usePosts(api, view) {
     const [older, setOlder] = react.useState([]);
     const [loading, setLoading] = react.useState(false);
     const { state } = sdk.useHost();
-    const posts = [...older.filter((p) => !view.posts.some((q) => q.id === p.id)), ...view.posts];
-    react.useEffect(() => {
-      setOlder([]);
-    }, [view.id]);
+    const [exhausted, setExhausted] = react.useState(false);
+    const posts = react.useMemo(() => {
+      if (!older.length) return view.posts;
+      const ids = new Set(view.posts.map((p) => p.id));
+      return [...older.filter((p) => !ids.has(p.id)), ...view.posts];
+    }, [older, view.posts]);
     const more = async () => {
-      if (!posts.length || loading) return;
+      if (!posts.length || loading || exhausted) return;
       setLoading(true);
       try {
         const res = await api.post("board", { session_id: state.session_id, before: posts[0].id });
-        setOlder((o) => [...res.posts || [], ...o]);
+        const page = res.posts || [];
+        if (page.length < BOARD_PAGE_SIZE) setExhausted(true);
+        if (page.length) setOlder((o) => [...page, ...o]);
       } catch (error) {
         api.notice(errText(error));
       } finally {
         setLoading(false);
       }
     };
-    return { posts, more, loading, hasMore: !!posts.length && posts[0].id > 1 };
+    return { posts, more, loading, hasMore: !exhausted && !!posts.length && posts[0].id > 1 };
   }
   function Compose({ view, busy, send, placeholder, multiline, chip }) {
     const [text, setText] = react.useState("");
@@ -324,17 +330,29 @@
       /* @__PURE__ */ jsxRuntime.jsx("button", { type: "submit", disabled: busy || !text.trim(), children: multiline ? sdk.T("发布", "Publish") : sdk.T("发送", "Post") })
     ] });
   }
+  function useFollowLatest(topic, last) {
+    const ref = react.useRef(null);
+    const follow = react.useRef(true);
+    const onScroll = () => {
+      const el = ref.current;
+      if (el) follow.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 80;
+    };
+    react.useLayoutEffect(() => {
+      follow.current = true;
+    }, [topic]);
+    react.useLayoutEffect(() => {
+      const el = ref.current;
+      if (el && follow.current) el.scrollTop = el.scrollHeight;
+    }, [topic, last]);
+    return { ref, onScroll };
+  }
   function Board({ api, view, run, busy }) {
     var _a;
     const { posts, more, loading, hasMore } = usePosts(api, view);
-    const list = react.useRef(null);
     const last = (_a = view.posts[view.posts.length - 1]) == null ? void 0 : _a.id;
-    react.useEffect(() => {
-      const el = list.current;
-      if (el) el.scrollTop = el.scrollHeight;
-    }, [last]);
+    const list = useFollowLatest(view.id, last);
     return /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
-      /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-board", ref: list, children: [
+      /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-board", ...list, children: [
         hasMore ? /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sw-more", disabled: loading, onClick: more, children: sdk.T("加载更早的帖子", "Load earlier posts") }) : null,
         posts.length ? posts.map((p) => /* @__PURE__ */ jsxRuntime.jsx(PostRow, { post: p }, p.id)) : EMPTY_BOARD
       ] }),
@@ -384,7 +402,6 @@
     const [sel, setSel] = react.useState(null);
     const [reply, setReply] = react.useState(null);
     const [waitNew, setWaitNew] = react.useState(null);
-    const floors = react.useRef(null);
     const current = typeof sel === "number" ? threads.find((t) => t.root.id === sel) : void 0;
     const shown = sel === "new" ? null : current || (sel === null ? threads[0] : void 0);
     react.useEffect(() => {
@@ -403,10 +420,7 @@
       }
     }, [waitNew, threads]);
     const lastFloor = (_a = shown == null ? void 0 : shown.posts[shown.posts.length - 1]) == null ? void 0 : _a.id;
-    react.useEffect(() => {
-      const el = floors.current;
-      if (el) el.scrollTop = el.scrollHeight;
-    }, [shown == null ? void 0 : shown.root.id, lastFloor]);
+    const floors = useFollowLatest(shown == null ? void 0 : shown.root.id, lastFloor);
     const maxId = posts.length ? posts[posts.length - 1].id : 0;
     const publish = async (text) => {
       const ok = await run("post", { text });
@@ -455,7 +469,7 @@
             ] })
           ] })
         ] }),
-        /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-floors", ref: floors, children: shown.posts.map((p, i) => /* @__PURE__ */ jsxRuntime.jsx(PostRow, { post: p, floor: i + 1, onReply: view.enabled ? () => setReply(p.id) : void 0 }, p.id)) }),
+        /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-floors", ...floors, children: shown.posts.map((p, i) => /* @__PURE__ */ jsxRuntime.jsx(PostRow, { post: p, floor: i + 1, onReply: view.enabled ? () => setReply(p.id) : void 0 }, p.id)) }),
         view.enabled ? /* @__PURE__ */ jsxRuntime.jsx(
           Compose,
           {
@@ -654,7 +668,7 @@
       modelsLoading.current = true;
       api.post("models", { session_id: sid }).then((res) => setModels((res || {}).models || [])).catch((error) => {
         api.notice(errText(error));
-        setModels([]);
+        setModels(null);
       }).finally(() => {
         modelsLoading.current = false;
       });
@@ -754,7 +768,7 @@
         ] }) : null,
         view.enabled && view.awaiting_user ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-note", children: sdk.T("自动唤醒已暂停。在协调者对话中回复，或在看板发帖即可继续。", "Automatic wake-ups are on hold. Reply in the coordinator chat or post on the board to continue.") }) : null,
         data.persistence_error ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-note err", children: data.persistence_error }) : null,
-        tab === "board" ? /* @__PURE__ */ jsxRuntime.jsx(Board, { api, view, run, busy }) : null,
+        tab === "board" ? /* @__PURE__ */ jsxRuntime.jsx(Board, { api, view, run, busy }, view.id) : null,
         tab === "members" ? /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-list", children: [
           /* @__PURE__ */ jsxRuntime.jsx(MemberRow, { m: { ...view.coordinator, name: COORD, role: sdk.T("协调者", "Coordinator") }, me: view.me, busy, act, enter, models, loadModels, save }),
           live.map((m) => /* @__PURE__ */ jsxRuntime.jsx(MemberRow, { m, me: view.me, busy, act, enter, models, loadModels, save }, m.name)),
@@ -772,19 +786,24 @@
   }
   function Slash({ api }) {
     const { data, sid, run } = useSwarm(api);
+    const latest = react.useRef({ data, sid, run });
+    react.useLayoutEffect(() => {
+      latest.current = { data, sid, run };
+    }, [data, sid, run]);
     react.useEffect(() => api.intercept((text) => {
+      const { data: data2, sid: sid2, run: run2 } = latest.current;
       const match = /^\/swarm(?:\s+([\s\S]*))?$/i.exec(text.trim());
-      if (!match || !sid || !data) return false;
+      if (!match || !sid2 || !data2) return false;
       const arg = (match[1] || "").trim();
       const low = arg.toLowerCase();
-      const view = data.view;
-      if (!arg || low === "on") void run("toggle", { enabled: true });
-      else if (low === "off" || low === sdk.T("关闭", "off")) void run("toggle", { enabled: false });
-      else if (low === "resume") void run("resume");
+      const view = data2.view;
+      if (!arg || low === "on") void run2("toggle", { enabled: true });
+      else if (low === "off" || low === sdk.T("关闭", "off")) void run2("toggle", { enabled: false });
+      else if (low === "resume") void run2("resume");
       else if (!view) throw new Error(sdk.T("当前会话不在蜂群中，先用 /swarm 开启", "This session is not in a swarm; start one with /swarm"));
-      else void run("post", { text: arg });
+      else void run2("post", { text: arg });
       return true;
-    }), [api, sid, data]);
+    }), [api]);
     return null;
   }
   const ROOM = (() => {
@@ -860,7 +879,7 @@
           ] }, m.name)) }),
           /* @__PURE__ */ jsxRuntime.jsxs("main", { className: `gah-sw-room-main ${mode}`, children: [
             data.persistence_error ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-note err", children: data.persistence_error }) : null,
-            mode === "forum" ? /* @__PURE__ */ jsxRuntime.jsx(Forum, { api, view, run, busy }) : /* @__PURE__ */ jsxRuntime.jsx(Board, { api, view, run, busy })
+            mode === "forum" ? /* @__PURE__ */ jsxRuntime.jsx(Forum, { api, view, run, busy }, view.id) : /* @__PURE__ */ jsxRuntime.jsx(Board, { api, view, run, busy }, view.id)
           ] })
         ] })
       ] });

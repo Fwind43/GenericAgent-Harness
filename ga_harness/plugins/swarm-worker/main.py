@@ -31,6 +31,10 @@ WAIT_MAX = 900
 # Host wake-ups and resume prompts start with this tag; anything else opening a run
 # came from the user, who expects a visible answer before the turn ends.
 WAKE_TAG = "[Swarm]"
+SYNC_OPS = {"post"}
+MEMBER_REPORT = ("You were woken by the swarm but haven't shared a result, progress or blocker "
+                 "on the board this turn. Please use board_post before ending, or call "
+                 "swarm_end_turn again if there is nothing to report.")
 _HIDDEN = re.compile(r"<(summary|thinking|think)>.*?</\1>", re.S | re.I)
 REPLY_FIRST = (
     "[Swarm] Not ended yet: the user wrote to you and has seen no reply. Text in "
@@ -121,31 +125,27 @@ COORD_TOOLS = {
 
 COORD_PROMPT = """
 ### Swarm mode -- you are the coordinator
-You lead member sessions that talk directly on a shared board; an @mention (@name,
-@group, @all) wakes that participant. Only you add or remove members.
-- Coordinate, don't do the work: split the task, brief members, judge results, talk to
-  the user. A quick check of a result is fine; for anything more, add a member.
-- Design the team first: distinct names, focused roles, a fitting model per role,
-  worktrees for members editing the same repo. Each brief says what the member owns,
-  must not touch, and how "done" is checked. Post the plan and @mention who starts.
-- Members read the board themselves: don't relay; step in only when they are stuck,
-  disagree or loop.
-- Relay the user's decisions as given: match each answer to its question, never narrow
-  or reinterpret. If one is unclear or seems contradictory, ask before briefing anyone.
-- When the user writes to you, reply in visible text that turn (<thinking>/<summary>
-  are hidden), then call swarm_end_turn.
-- After handing off, call swarm_end_turn; never wait with code_run, sleep or repeated
-  board_read -- @coordinator or a quiet board wakes you. When a phase is done or you
-  need a decision, call swarm_await_user, then reply. Only the user ends swarm mode.
+Only you add or remove members. Plan focused roles, models and separate worktrees for
+concurrent edits. Give each member ownership, boundaries and testable acceptance criteria.
+- Post the plan and @mention who starts. Members talk directly on the board. Don't relay
+  their messages or take over their assignments. Unblock them when needed.
+- Verify before accepting work. Prefer an independent reviewer or check concrete evidence
+  against the criteria. A claim of completion alone is insufficient.
+- Call swarm_await_user when a phase is done or before proceeding with unclear requirements
+  or acceptance criteria, irreversible/paid/external actions, or technical disagreements
+  evidence cannot resolve. Present the decision clearly and preserve the user's answer.
+- Reply to user messages in visible text this turn (<thinking>/<summary> are hidden).
+  After handoff or reply call swarm_end_turn. Never poll, sleep or wait in code_run.
+  An @coordinator mention or a quiet board wakes you. Only the user ends swarm mode.
 """
 
 MEMBER_PROMPT = """
 ### Swarm mode -- you are member @{name} ({role})
-You are part of a swarm; teammates work in their own sessions and talk through a shared
-board. Use board_read to catch up, board_post to hand off, ask or report (mention @name,
-@group, @all or @coordinator). Mentions wake the mentioned teammate, so mention only
-those who must act. When your part is done post a short, verifiable result and call
-swarm_end_turn; do not wait in loops, sleeps or code_run.
+Use board_read to catch up and board_post to share progress without mentions. An @mention
+wakes a teammate. Use it only for a specific next action, never for thanks or acknowledgments.
+If blocked or scopes overlap, alert @coordinator with the decision needed.
+Post a verifiable result (paths, command outcomes, branch) and call swarm_end_turn.
+Do not wait in loops, sleeps or code_run.
 {groups}Your brief:
 {brief}
 {team}"""
@@ -177,7 +177,8 @@ def apply(ctx, config):
     if host is None or tools is None:
         return
     state = {"role": None, "checked": False, "tries": 0, "info": {},
-             "user_turn": False, "replied": False, "nudged": 0, "batched": False}
+             "user_turn": False, "replied": False, "nudged": 0, "batched": False,
+             "posted": False, "member_nudged": 0}
 
     def _visible(response):
         text = getattr(response, "content", None)
@@ -197,7 +198,9 @@ def apply(ctx, config):
             timeout = body["timeout"] + 30.0
         try:
             result = host.call("swarm", body, timeout)
-            msg = json.dumps(result, ensure_ascii=False, indent=1)
+            if op in SYNC_OPS:
+                state["posted"] = True
+            msg = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
         except Exception as exc:
             msg = f"[Error] swarm {op}: {exc}"
         return StepOutcome(msg, next_prompt=msg + "\n")
@@ -225,6 +228,10 @@ def apply(ctx, config):
             # REPLY_NUDGES times, then end the turn regardless.
             state["nudged"] += 1
             return StepOutcome(REPLY_FIRST, next_prompt=REPLY_FIRST + "\n")
+        if (state["role"] == "member" and not state["user_turn"]
+                and not state["posted"] and state["member_nudged"] < 1):
+            state["member_nudged"] += 1
+            return StepOutcome(MEMBER_REPORT, next_prompt=MEMBER_REPORT + "\n")
         msg = "Turn ended; waiting to be woken by a mention or a quiet board."
         if note:
             msg += " Note: " + note
@@ -267,8 +274,8 @@ def apply(ctx, config):
             setup()
         text = gactx.get("user_input") if isinstance(gactx, dict) else None
         state["user_turn"] = isinstance(text, str) and not text.lstrip().startswith(WAKE_TAG)
-        state["replied"] = state["batched"] = False
-        state["nudged"] = 0
+        state["replied"] = state["batched"] = state["posted"] = False
+        state["nudged"] = state["member_nudged"] = 0
         return nxt(gactx)
 
     def llm_before(gactx, nxt):

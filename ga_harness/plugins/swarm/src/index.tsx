@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { useHost, T, defineReact, pages, type HostState, type PluginAPI } from '@gah/sdk';
 
@@ -118,17 +118,21 @@ function Graph({ view }: { view: View }) {
 }
 
 /** Wrap @mentions in rendered Markdown text nodes (outside code and links) so they keep the accent style. */
+// Keep the separator as a separate split part to avoid lookbehind in older WebViews.
+// Each match contributes [plain text, separator, handle].
+const mentionParts = (text: string) => text.split(/(^|[^\p{L}\p{N}_@])(@[a-zA-Z][a-zA-Z0-9_-]{0,31})/u);
+
 function markMentions(root: HTMLElement) {
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
-    acceptNode: n => (n.parentElement?.closest('code,pre,a,.gah-sw-at') ? NodeFilter.FILTER_REJECT : /@[a-z0-9_-]/i.test(n.nodeValue || '') ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP),
+    acceptNode: n => (n.parentElement?.closest('code,pre,a,.gah-sw-at') ? NodeFilter.FILTER_REJECT : (n.nodeValue || '').includes('@') ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP),
   });
   const nodes: Text[] = [];
   while (walker.nextNode()) nodes.push(walker.currentNode as Text);
   for (const node of nodes) {
     const frag = document.createDocumentFragment();
-    for (const part of (node.nodeValue || '').split(/(@[a-z0-9_-]+)/gi)) {
+    for (const [i, part] of mentionParts(node.data).entries()) {
       if (!part) continue;
-      if (part.startsWith('@')) {
+      if (i % 3 === 2) {
         const span = document.createElement('span');
         span.className = 'gah-sw-at'; span.textContent = part; frag.appendChild(span);
       } else frag.appendChild(document.createTextNode(part));
@@ -170,7 +174,7 @@ function PostRow({ post, floor, onReply }: { post: Post; floor?: number; onReply
         <span className="gah-sw-time" title={new Date(post.created * 1000).toLocaleString()}>{fmtTime(post.created)}</span>
         {onReply ? <button type="button" className="gah-sw-reply" onClick={onReply}>{T('\u56de\u590d', 'Reply')}</button> : null}
       </div>
-      {md ? <PostText text={post.text} clamp={long && !open} /> : <div className={`gah-sw-text${long && !open ? ' clamp' : ''}`}>{post.text.split(/(@[a-z0-9_-]+)/gi).map((p, i) => p.startsWith('@') ? <span key={i} className="gah-sw-at">{p}</span> : p)}</div>}
+      {md ? <PostText text={post.text} clamp={long && !open} /> : <div className={`gah-sw-text${long && !open ? ' clamp' : ''}`}>{mentionParts(post.text).map((p, i) => i % 3 === 2 ? <span key={i} className="gah-sw-at">{p}</span> : p)}</div>}
       {long ? <button type="button" className="gah-sw-more" onClick={() => setOpen(!open)}>{open ? T('\u6536\u8d77', 'Less') : T('\u5c55\u5f00', 'More')}</button> : null}
       </div>
     </div>
@@ -189,22 +193,30 @@ function mentionOptions(view: View): Mention[] {
 
 const EMPTY_BOARD = <Empty title={T('\u7559\u8a00\u677f\u8fd8\u662f\u7a7a\u7684', 'The board is empty')} hint={T('\u5728\u4e3b\u5bf9\u8bdd\u91cc\u628a\u4efb\u52a1\u4ea4\u7ed9\u534f\u8c03\u8005\uff0c\u5b83\u4f1a\u62db\u52df\u6210\u5458\u5e76\u5728\u8fd9\u91cc\u5206\u5de5\u3002\n\u4e5f\u53ef\u4ee5\u76f4\u63a5\u53d1\u5e16\uff0c\u7528 @\u540d\u5b57 \u5524\u9192\u67d0\u4e2a\u6210\u5458\u3002', 'Hand the task to the coordinator in the main chat; it recruits members and splits the work here.\nYou can also post directly; @name wakes a member.')} />;
 
+const BOARD_PAGE_SIZE = 200; // SNAPSHOT_POSTS in main.py
+
 function usePosts(api: PluginAPI, view: View) {
   const [older, setOlder] = useState<Post[]>([]);
   const [loading, setLoading] = useState(false);
   const { state } = useHost();
-  const posts = [...older.filter(p => !view.posts.some(q => q.id === p.id)), ...view.posts];
-  useEffect(() => { setOlder([]); }, [view.id]);
+  const [exhausted, setExhausted] = useState(false);
+  const posts = useMemo(() => {
+    if (!older.length) return view.posts;
+    const ids = new Set(view.posts.map(p => p.id));
+    return [...older.filter(p => !ids.has(p.id)), ...view.posts];
+  }, [older, view.posts]);
   const more = async () => {
-    if (!posts.length || loading) return;
+    if (!posts.length || loading || exhausted) return;
     setLoading(true);
     try {
       const res = await api.post<{ posts: Post[] }>('board', { session_id: state.session_id, before: posts[0].id });
-      setOlder(o => [...(res.posts || []), ...o]);
+      const page = res.posts || [];
+      if (page.length < BOARD_PAGE_SIZE) setExhausted(true);
+      if (page.length) setOlder(o => [...page, ...o]);
     } catch (error) { api.notice(errText(error)); }
     finally { setLoading(false); }
   };
-  return { posts, more, loading, hasMore: !!posts.length && posts[0].id > 1 };
+  return { posts, more, loading, hasMore: !exhausted && !!posts.length && posts[0].id > 1 };
 }
 
 // Composer with @-completion; multiline uses a textarea (Ctrl/Cmd+Enter sends).
@@ -274,14 +286,29 @@ function Compose({ view, busy, send, placeholder, multiline, chip }: {
   );
 }
 
+// Remember the position before new posts change scrollHeight.
+function useFollowLatest(topic: string | number | undefined, last: number | undefined) {
+  const ref = useRef<HTMLDivElement>(null);
+  const follow = useRef(true);
+  const onScroll = () => {
+    const el = ref.current;
+    if (el) follow.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 80;
+  };
+  useLayoutEffect(() => { follow.current = true; }, [topic]);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (el && follow.current) el.scrollTop = el.scrollHeight;
+  }, [topic, last]);
+  return { ref, onScroll };
+}
+
 function Board({ api, view, run, busy }: { api: PluginAPI; view: View; run: (p: string, b?: Record<string, unknown>) => Promise<boolean>; busy: boolean }) {
   const { posts, more, loading, hasMore } = usePosts(api, view);
-  const list = useRef<HTMLDivElement>(null);
   const last = view.posts[view.posts.length - 1]?.id;
-  useEffect(() => { const el = list.current; if (el) el.scrollTop = el.scrollHeight; }, [last]);
+  const list = useFollowLatest(view.id, last);
   return (
     <>
-      <div className="gah-sw-board" ref={list}>
+      <div className="gah-sw-board" {...list}>
         {hasMore ? <button type="button" className="gah-sw-more" disabled={loading} onClick={more}>{T('\u52a0\u8f7d\u66f4\u65e9\u7684\u5e16\u5b50', 'Load earlier posts')}</button> : null}
         {posts.length ? posts.map(p => <PostRow key={p.id} post={p} />) : EMPTY_BOARD}
       </div>
@@ -320,7 +347,6 @@ function Forum({ api, view, run, busy }: { api: PluginAPI; view: View; run: (p: 
   const [sel, setSel] = useState<number | 'new' | null>(null);
   const [reply, setReply] = useState<number | null>(null);
   const [waitNew, setWaitNew] = useState<number | null>(null);
-  const floors = useRef<HTMLDivElement>(null);
   const current = typeof sel === 'number' ? threads.find(t => t.root.id === sel) : undefined;
   const shown = sel === 'new' ? null : current || (sel === null ? threads[0] : undefined);
   useEffect(() => { setSel(null); setReply(null); }, [view.id]);
@@ -332,7 +358,7 @@ function Forum({ api, view, run, busy }: { api: PluginAPI; view: View; run: (p: 
     if (t) { setSel(t.root.id); setWaitNew(null); }
   }, [waitNew, threads]);
   const lastFloor = shown?.posts[shown.posts.length - 1]?.id;
-  useEffect(() => { const el = floors.current; if (el) el.scrollTop = el.scrollHeight; }, [shown?.root.id, lastFloor]);
+  const floors = useFollowLatest(shown?.root.id, lastFloor);
   const maxId = posts.length ? posts[posts.length - 1].id : 0;
   const publish = async (text: string) => {
     const ok = await run('post', { text });
@@ -376,7 +402,7 @@ function Forum({ api, view, run, busy }: { api: PluginAPI; view: View; run: (p: 
                 <span>{T('\u6700\u540e\u6d3b\u52a8 ', 'Last active ')}{fmtTime(shown.last)}</span>
               </div>
             </header>
-            <div className="gah-sw-floors" ref={floors}>
+            <div className="gah-sw-floors" {...floors}>
               {shown.posts.map((p, i) => <PostRow key={p.id} post={p} floor={i + 1} onReply={view.enabled ? () => setReply(p.id) : undefined} />)}
             </div>
             {view.enabled ? <Compose view={view} busy={busy} send={text => run('post', { text, reply_to: target })}
@@ -529,7 +555,7 @@ function Panel({ api }: { api: PluginAPI }) {
     modelsLoading.current = true;
     api.post('models', { session_id: sid })
       .then(res => setModels(((res || {}) as { models?: ModelRow[] }).models || []))
-      .catch(error => { api.notice(errText(error)); setModels([]); })
+      .catch(error => { api.notice(errText(error)); setModels(null); })
       .finally(() => { modelsLoading.current = false; });
   };
   const save = (m: Member, model: string, effort: string) => run('model', { name: m.name, model, effort });
@@ -607,7 +633,7 @@ function Panel({ api }: { api: PluginAPI }) {
           {view.enabled && view.paused && !view.awaiting_user ? <div className="gah-sw-note">{T('\u5df2\u6682\u505c\u81ea\u52a8\u5524\u9192\uff1a', 'Auto-wake paused: ')}{String(view.paused)}</div> : null}
           {view.enabled && view.awaiting_user ? <div className="gah-sw-note">{T('\u81ea\u52a8\u5524\u9192\u5df2\u6682\u505c\u3002\u5728\u534f\u8c03\u8005\u5bf9\u8bdd\u4e2d\u56de\u590d\uff0c\u6216\u5728\u770b\u677f\u53d1\u5e16\u5373\u53ef\u7ee7\u7eed\u3002', 'Automatic wake-ups are on hold. Reply in the coordinator chat or post on the board to continue.')}</div> : null}
           {data.persistence_error ? <div className="gah-sw-note err">{data.persistence_error}</div> : null}
-          {tab === 'board' ? <Board api={api} view={view} run={run} busy={busy} /> : null}
+          {tab === 'board' ? <Board key={view.id} api={api} view={view} run={run} busy={busy} /> : null}
           {tab === 'members' ? (
             <div className="gah-sw-list">
               <MemberRow m={{ ...view.coordinator, name: COORD, role: T('\u534f\u8c03\u8005', 'Coordinator') }} me={view.me} busy={busy} act={act} enter={enter} models={models} loadModels={loadModels} save={save} />
@@ -626,7 +652,10 @@ function Panel({ api }: { api: PluginAPI }) {
 // "/swarm" (on), "/swarm off", "/swarm resume", "/swarm <text>" (post to the board as @user).
 function Slash({ api }: { api: PluginAPI }) {
   const { data, sid, run } = useSwarm(api);
+  const latest = useRef({ data, sid, run });
+  useLayoutEffect(() => { latest.current = { data, sid, run }; }, [data, sid, run]);
   useEffect(() => api.intercept(text => {
+    const { data, sid, run } = latest.current;
     const match = /^\/swarm(?:\s+([\s\S]*))?$/i.exec(text.trim());
     if (!match || !sid || !data) return false;
     const arg = (match[1] || '').trim();
@@ -638,7 +667,7 @@ function Slash({ api }: { api: PluginAPI }) {
     else if (!view) throw new Error(T('\u5f53\u524d\u4f1a\u8bdd\u4e0d\u5728\u8702\u7fa4\u4e2d\uff0c\u5148\u7528 /swarm \u5f00\u542f', 'This session is not in a swarm; start one with /swarm'));
     else void run('post', { text: arg });
     return true;
-  }), [api, sid, data]);
+  }), [api]);
   return null;
 }
 
@@ -695,7 +724,7 @@ function Room({ api }: { api: PluginAPI }) {
           </aside>
           <main className={`gah-sw-room-main ${mode}`}>
             {data.persistence_error ? <div className="gah-sw-note err">{data.persistence_error}</div> : null}
-            {mode === 'forum' ? <Forum api={api} view={view} run={run} busy={busy} /> : <Board api={api} view={view} run={run} busy={busy} />}
+            {mode === 'forum' ? <Forum key={view.id} api={api} view={view} run={run} busy={busy} /> : <Board key={view.id} api={api} view={view} run={run} busy={busy} />}
           </main>
         </div>
       </>
