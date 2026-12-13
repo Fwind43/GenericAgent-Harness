@@ -207,3 +207,32 @@ html.gah-sw-room-mode, html.gah-sw-room-mode body { overflow: hidden; }
 .gah-sw-thread > .gah-sw-compose { margin-top: 0; padding: 10px 4px 4px; }
 .gah-sw-topic { border-radius: 8px; }
 .gah-sw-topic.on { box-shadow: inset 3px 0 0 var(--accent); }
+
+/* Swarm P1: the same compact task board and pins in the popover and room. */
+.gah-sw-pins{margin:0 4px 4px;padding:5px 8px;border:1px solid var(--border);border-radius:6px;flex:none}
+.gah-sw-pins summary,.gah-sw-task summary{cursor:pointer;font-size:12px;color:var(--muted)}
+.gah-sw-pin-list{max-height:22vh;overflow:auto}
+.gah-sw-pin{padding:6px 0;border-bottom:1px solid var(--border);overflow-wrap:anywhere}
+.gah-sw-pin-head,.gah-sw-cooldowns,.gah-sw-task-head,.gah-sw-task-meta,.gah-sw-task-filter{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.gah-sw-pin-head small,.gah-sw-task-meta{color:var(--muted);font-size:11px}
+.gah-sw-pin p,.gah-sw-task dd{margin:4px 0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px}
+.gah-sw-pins>.gah-sw-off,.gah-sw-pin-form{margin-top:6px}
+.gah-sw-pin-form,.gah-sw-pin-form label{display:grid;gap:4px;font-size:12px}
+.gah-sw-pin-form input,.gah-sw-pin-form textarea,.gah-sw-task-filter select{box-sizing:border-box;min-width:0;border:1px solid var(--border);border-radius:4px;background:var(--surface);color:inherit;font:inherit;padding:4px 6px}
+.gah-sw-cooldowns{justify-content:space-between;flex:none}
+.gah-sw-tasks{display:flex;flex-direction:column;min-height:0;gap:6px;padding:0 4px 4px}
+.gah-sw-task-filter{font-size:12px}
+.gah-sw-task-list{max-height:min(50dvh,420px);overflow:auto;min-height:0}
+.gah-sw-task-list h3{margin:6px 2px;font-size:12px;color:var(--muted)}
+.gah-sw-task{margin-bottom:5px;padding:6px 8px;border:1px solid var(--border);border-radius:6px;display:grid;gap:4px}
+.gah-sw-task-head{font-size:12px;overflow-wrap:anywhere}
+.gah-sw-task-head b{min-width:0;flex:1 1 110px}
+.gah-sw-task-head code,.gah-sw-task-badge{color:var(--muted);font-size:11px}
+.gah-sw-task-badge,.gah-sw-stall{background:color-mix(in srgb,var(--muted) 12%,transparent);padding:2px 5px;border-radius:4px}
+.gah-sw-task-badge.ready,.gah-sw-task-badge.in_review{color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,transparent)}
+.gah-sw-task-badge.blocked,.gah-sw-stall{color:#a06c10;background:color-mix(in srgb,#c98a1b 16%,transparent);font-size:11px}
+.gah-sw-task dl{margin:6px 0 0}
+.gah-sw-task dt{font-size:11px;font-weight:600}
+.gah-sw-room-main .gah-sw-tasks{flex:1}
+.gah-sw-room-main .gah-sw-task-list{max-height:none}
+.gah-sw-room-head{flex-wrap:wrap}

@@ -51,7 +51,7 @@ WORKER_CRASH_ERRORS = frozenset({
     "Run output could not be saved",
 })
 DEFAULTS = {"max_concurrent": 3, "global_max": 6, "idle_wake": 30,
-            "max_auto_wakes": 60, "turn_timeout": 3600}
+            "max_auto_wakes": 60, "turn_timeout": 3600, "stall_warn": 600}
 
 
 def _store_path(sessions):
@@ -139,6 +139,10 @@ def apply(ctx, config):
 
     # Old state has no saved assignment. Only new member wakes can be replayed.
     for sw in swarms.values():
+        sw.setdefault("tasks", {})
+        sw.setdefault("task_seq", max((int(k[1:]) for k in sw["tasks"]), default=0))
+        sw.setdefault("pins", {})
+        sw.setdefault("escalated_pairs", [])
         # Older coordinators marked a delivered phase as finished. Keep its board and
         # leave it quiet across restarts until the user chooses to continue.
         if sw.pop("finished", None) and sw.get("enabled"):
@@ -197,7 +201,10 @@ def apply(ctx, config):
     def _public_member(m, brief=False):
         row = {k: m.get(k) for k in ("name", "role", "session", "groups", "model", "model_key",
                                      "effort", "status", "branch", "worktree", "removed",
-                                     "runs", "started", "finished", "pending", "error")}
+                                     "runs", "started", "finished", "pending", "error",
+                                     "last_progress", "worktree_removed")}
+        row["stall"] = bool(m.get("status") == "running" and m.get("run_id")
+                            and m.get("stall_warned_run") == m["run_id"])
         if m.get("pending_settings"):
             row["pending_settings"] = dict(m["pending_settings"])
         if not brief:
@@ -353,17 +360,29 @@ def apply(ctx, config):
         return post
 
     def _pingpong(sw):
-        """Two members bouncing mentions back and forth with nobody else involved."""
-        tail = [p for p in sw["posts"] if p.get("kind") == "post"][-PINGPONG_WINDOW:]
-        if len(tail) < PINGPONG_WINDOW:
+        """Detect a closed exchange since the last task, decision or intervention."""
+        tail = []
+        for post in reversed(sw["posts"]):
+            if post["id"] <= sw.get("progress_seq", 0) or post["author"] in (COORD, "user"):
+                break
+            if post.get("kind") == "post" and post["author"] != "system":
+                tail.append(post)
+                if len(tail) == PINGPONG_WINDOW:
+                    break
+        if len(tail) != PINGPONG_WINDOW:
             return None
         authors = {p["author"] for p in tail}
-        if len(authors) != 2 or COORD in authors or "user" in authors:
-            return None
-        a, b = sorted(authors)
-        if all(p["mentions"] == [({a, b} - {p["author"]}).pop()] for p in tail):
-            return a, b
+        if len(authors) in (2, 3) and all(p["mentions"] for p in tail):
+            targets = {name for p in tail for name in p["mentions"]}
+            if targets == authors:
+                return sorted(authors)
         return None
+
+    def _resume(sw):
+        sw["wakes"] = 0
+        sw.pop("paused", None)
+        sw["escalated_pairs"].clear()
+        sw["progress_seq"] = sw["seq"]
 
     def _pause(sw, reason):
         if sw.get("paused"):
@@ -414,15 +433,25 @@ def apply(ctx, config):
         return True
 
     def _deliver(sw, post):
-        if post["author"] in (COORD, "user"):
-            sw["wakes"] = 0
-            sw.pop("paused", None)
+        author = post["author"]
+        cooled = sw["escalated_pairs"]
+        if author in (COORD, "user"):
+            _resume(sw)
+        elif author != "system":
+            loop = _pingpong(sw)
+            if loop and loop not in cooled:
+                cooled.append(loop)
+                people = ", ".join("@" + n for n in loop)
+                _notify(sw, [COORD], f"@coordinator Please resolve the repeated exchange between {people}. "
+                        "Their mutual wake-ups are on hold until you or the user post.")
+        # Retain mentions in history for explicit reads, but only enqueue permitted edges.
+        woken = []
         for name in post["mentions"]:
+            if any(author in group and name in group for group in cooled):
+                continue
             _queue(sw, name, post["id"])
-        if post["author"] not in (COORD, "user", "system"):
-            pair = _pingpong(sw)
-            if pair:
-                _pause(sw, f"@{pair[0]} and @{pair[1]} have exchanged {PINGPONG_WINDOW} posts in a row")
+            woken.append(name)
+        return woken
 
     def _wake_text(sw, name, upto):
         p = _part(sw, name)
@@ -452,6 +481,11 @@ def apply(ctx, config):
                     "and handle them together in one pass.")
         else:
             head = "[Swarm] You were mentioned on the board."
+        if any(x.get("task_event") for x in mentioned):
+            return (head + "\n" + "\n".join(lines) +
+                    "\nCheck task_list and board_pins. Use task_claim before starting ready work, "
+                    "task_update with evidence for in_review, or task_review for independent review. "
+                    "End your turn after synchronizing. Do not duplicate another owner's work.")
         return (head + "\n" + "\n".join(lines) +
                 "\nCatch up with board_read if needed, do your part, then board_post the result "
                 "(pass reply_to=<post id> to keep it in that thread; mention only who must act) and end your turn.")
@@ -574,7 +608,8 @@ def apply(ctx, config):
 
         with lock:
             cancelled = p.get("assignment") is not job
-            p.update(status="running", run_id=record["id"], started=record.get("created") or time.time(),
+            p.update(status="running", run_id=record["id"], last_progress=time.time(),
+                     started=record.get("created") or time.time(),
                      finished=None, error="")
             p["runs"] = (p.get("runs") or 0) + 1
             if p is not sw["coordinator"]:
@@ -636,6 +671,23 @@ def apply(ctx, config):
         if dirty:
             _publish()
 
+    def _warn_stalled(sw, members, now):
+        warned = False
+        for m in members:
+            run_id = m.get("run_id")
+            if m.get("status") != "running" or not run_id or m.get("stall_warned_run") == run_id:
+                continue
+            started = m.get("started") or now
+            if now - (m.get("last_progress") or started) <= settings["stall_warn"]:
+                continue
+            m["stall_warned_run"] = run_id
+            owned = [t["id"] for t in sw["tasks"].values() if t["owner"] == m["name"]
+                     and t["status"] not in ("done", "cancelled")]
+            _notify(sw, [COORD], f"@coordinator Possible stall: @{m['name']} running for {int(now - started)}s, "
+                    f"tasks: {', '.join(owned) or 'none'}. Check progress, cancel or reassign if needed.")
+            warned = True
+        return warned
+
     def _monitor():
         """Idle monitor: once nothing is running or queued, wake the coordinator once per
         board state so it can review, re-plan or hand the results to the user."""
@@ -646,9 +698,14 @@ def apply(ctx, config):
                 with lock:
                     now = time.time()
                     for sid, sw in swarms.items():
-                        if not sw.get("enabled") or sw.get("awaiting_user") or not _active_members(sw):
+                        if not sw.get("enabled"):
                             continue
-                        parts = [sw["coordinator"]] + _active_members(sw)
+                        members = _active_members(sw)
+                        if _warn_stalled(sw, members, now):
+                            wake = True
+                        if sw.get("awaiting_user") or not members:
+                            continue
+                        parts = [sw["coordinator"]] + members
                         if any(p.get("status") == "running" or p.get("pending") or p.get("assignment") for p in parts):
                             continue
                         if any(_busy(p["session"]) for p in parts):
@@ -679,6 +736,264 @@ def apply(ctx, config):
             raise RuntimeError("only the coordinator can do this")
         return sw, name
 
+    # ---- shared tasks and decisions (mutations run under lock) -------------
+    def _notify(sw, recipients, text, *, task=False):
+        # Never expand @mentions from a task title, evidence or review note.
+        targets = list(dict.fromkeys(n for n in recipients if _part(sw, n) and not _part(sw, n).get("removed")))
+        note = _add_post(sw, "system", text, kind="system")
+        note["mentions"] = targets
+        if task:
+            note["task_event"] = True
+        for target in targets:
+            _queue(sw, target, note["id"])
+
+    def _target(sw, body, key):
+        name = _text(body, key, required=False, limit=33).lower().removeprefix("@")
+        if not name:
+            return None
+        if key == "assignee" and name in _groups(sw):
+            return name
+        m = _part(sw, name)
+        if not m or m.get("removed"):
+            raise ValueError(f"unknown {key} @{name}")
+        return name
+
+    def _eligible(sw, task, name):
+        if name == COORD:
+            return True
+        target = task["assignee"]
+        return task["reviewer"] != name and (not target or target == name or target in (
+            _part(sw, name).get("groups") or []))
+
+    def _blockers(sw, task):
+        return [k for k in task["depends_on"] if sw["tasks"][k]["status"] != "done"]
+
+    def _announce_ready(sw, tasks):
+        groups = _groups(sw)
+        targets, lines = [], []
+        for task in tasks:
+            target = task["assignee"]
+            if target in groups:
+                names = [n for n in groups[target] if _eligible(sw, task, n)]
+                # Prefer an idle participant, also spreading a batch of newly ready tasks.
+                def priority(n):
+                    m = _part(sw, n)
+                    busy = m.get("status") in ("starting", "running", "recovering") or _busy(m["session"])
+                    return bool(busy), bool(m.get("pending") or n in targets)
+                target = min(names, key=priority, default=None)
+            if target and _part(sw, target) and not _part(sw, target).get("removed"):
+                targets.append(target)
+            else:
+                target = None
+            lines.append(task["id"] + (f" @{target}" if target else ""))
+        if tasks:
+            _notify(sw, targets, "Ready: " + ", ".join(lines) + ". Use task_list then task_claim before working.",
+                    task=True)
+
+    def _unlock(sw):
+        ready = []
+        for task in sw["tasks"].values():
+            if task["status"] == "open" and not _blockers(sw, task):
+                task.update(status="ready", updated=time.time())
+                ready.append(task)
+        _announce_ready(sw, ready)
+
+    def _create_task(sw, name, body):
+        seq = sw["task_seq"] + 1
+        key = f"T{seq}"
+        deps = body.get("depends_on", [])
+        if not isinstance(deps, list) or not all(isinstance(d, str) for d in deps):
+            raise ValueError("depends_on must be a list of task IDs")
+        deps = list(dict.fromkeys(d.strip().upper() for d in deps))
+        # Edges are immutable and can only point to existing tasks. Check the reachable
+        # subgraph too, in case a restored board already has a dangling edge or cycle.
+        visiting, visited = {key}, set()
+        stack = [(d, False) for d in deps]
+        while stack:
+            dep, leaving = stack.pop()
+            if leaving:
+                visiting.remove(dep)
+                visited.add(dep)
+            elif dep in visiting:
+                raise ValueError(f"dependency cycle at {dep}")
+            elif dep not in sw["tasks"]:
+                raise ValueError(f"unknown dependency {dep}")
+            elif dep not in visited:
+                visiting.add(dep)
+                stack.append((dep, True))
+                stack.extend((d, False) for d in sw["tasks"][dep]["depends_on"])
+        now = time.time()
+        task = {"id": key, "title": _text(body, "title", limit=200),
+                "description": _text(body, "description", False, 4000),
+                "acceptance": _text(body, "acceptance", False, 2000),
+                "assignee": _target(sw, body, "assignee"), "reviewer": _target(sw, body, "reviewer"),
+                "depends_on": deps, "owner": None, "deliverable": "", "evidence": "", "note": "",
+                "review_note": "", "review_rounds": 0, "created_by": name, "created": now, "updated": now}
+        if task["assignee"] and task["assignee"] == task["reviewer"] != COORD:
+            raise ValueError("assignee cannot be their own reviewer")
+        task["status"] = "open" if _blockers(sw, task) else "ready"
+        sw["task_seq"] = seq
+        sw["tasks"][key] = task
+        if task["status"] == "ready" and task["assignee"]:
+            _announce_ready(sw, [task])
+        return task
+
+    def _claim_task(sw, task, name):
+        blockers = _blockers(sw, task)
+        if blockers:
+            raise RuntimeError("blocked by " + ", ".join(blockers))
+        if task["status"] != "ready":
+            raise RuntimeError(f"{task['id']} conflict: {task['status']}, owner={task['owner']}")
+        if not _eligible(sw, task, name):
+            raise RuntimeError("not eligible: check assignee/group and independent reviewer")
+        task.update(owner=name, status="claimed")
+
+    def _update_task(sw, task, name, body):
+        if name not in (COORD, task["owner"]):
+            raise RuntimeError("only the owner or coordinator may update this task")
+        old = task["status"]
+        if old in ("done", "cancelled"):
+            raise RuntimeError(f"task already {old}")
+        # Validate the complete candidate before committing any changes.
+        updated = task.copy()
+        for key in ("deliverable", "evidence", "note", "acceptance"):
+            if key in body:
+                updated[key] = _text(body, key, False, 2000)
+        for key in ("reviewer", "assignee"):
+            if key in body:
+                updated[key] = _target(sw, body, key)
+        reviewer = updated["reviewer"]
+        if reviewer and reviewer != COORD and reviewer in (task["owner"], updated["assignee"]):
+            raise ValueError("owner or assignee cannot be their own reviewer")
+        status = body.get("status", old)
+        if status == "done":
+            if name != COORD or reviewer or task["reviewer"]:
+                raise RuntimeError("submit in_review with evidence and use task_review to mark done")
+            if _blockers(sw, task):
+                raise RuntimeError("blocked by " + ", ".join(_blockers(sw, task)))
+        elif status != old and status != "cancelled":
+            transitions = {"claimed": ("in_review", "blocked"), "blocked": ("claimed", "in_review"),
+                           "in_review": ("blocked",)}
+            if status not in transitions.get(old, ()):
+                raise ValueError(f"invalid transition {old} -> {status}; use task_claim or task_review")
+        if status == "in_review" and not (updated["deliverable"] or updated["evidence"]):
+            raise ValueError("in_review requires a deliverable or evidence")
+        reassigned = updated["assignee"] != task["assignee"]
+        review_changed = reviewer != task["reviewer"]
+        task.update(updated, status=status)
+        key = task["id"]
+        if status == "in_review" and (old != status or review_changed):
+            target = reviewer or COORD
+            _notify(sw, [target], f"@{target} {key} is in review. Check evidence and use task_review.", task=True)
+        elif status == "blocked" and old != status:
+            _notify(sw, [COORD], f"@coordinator {key} blocked by @{name}: {task['note'][:500]}", task=True)
+        elif status == "done":
+            _unlock(sw)
+        elif status == "ready" and reassigned and task["assignee"]:
+            _announce_ready(sw, [task])
+
+    def _review_task(sw, task, name, body):
+        if name == task["owner"] and name != COORD:
+            raise RuntimeError("owner cannot self-review")
+        if name not in (COORD, task["reviewer"]):
+            raise RuntimeError("only the reviewer or coordinator may review")
+        if task["status"] != "in_review":
+            raise RuntimeError("task must be in_review")
+        decision = _text(body, "decision")
+        if decision not in ("approve", "request_changes"):
+            raise ValueError("decision must be approve or request_changes")
+        note = _text(body, "note", decision == "request_changes", 2000)
+        task["review_note"] = note
+        if decision == "approve":
+            task["status"] = "done"
+            _unlock(sw)
+            return
+        task["status"] = "claimed"
+        task["review_rounds"] += 1
+        owner = task["owner"]
+        targets = [owner]
+        text = f"@{owner} {task['id']} changes requested (round {task['review_rounds']}): {note[:500]}"
+        if task["review_rounds"] >= 3:
+            targets.append(COORD)
+            text += " @coordinator please arbitrate repeated changes."
+        _notify(sw, targets, text, task=True)
+
+    def tasks(body, call=None):
+        op = body["op"]
+        with lock:
+            sw, name = _swarm_of(_sid(body))
+            if op == "task_list":
+                filters = {k: _text(body, k, False).lower().removeprefix("@")
+                           for k in ("status", "owner", "assignee")}
+                return {"tasks": [t.copy() for t in sw["tasks"].values()
+                                  if all(not v or t[k] == v for k, v in filters.items())]}
+            if op == "task_create":
+                task = _create_task(sw, name, body)
+            else:
+                key = _text(body, "id" if "id" in body else "task_id").upper()
+                task = sw["tasks"].get(key)
+                if not task:
+                    raise ValueError(f"unknown task {key}")
+                if op == "task_claim":
+                    _claim_task(sw, task, name)
+                elif op == "task_update":
+                    _update_task(sw, task, name, body)
+                else:
+                    _review_task(sw, task, name, body)
+            task["updated"] = _part(sw, name)["last_progress"] = time.time()
+            sw["progress_seq"] = sw["seq"]
+            result = task.copy()
+        _publish()
+        _pump()
+        return {"task": result}
+
+    def pins(body, call=None):
+        with lock:
+            sw, _ = _swarm_of(_sid(body))
+            return {"pins": list(sw["pins"].values())}
+
+    def pin(body, call=None, *, user=False):
+        key = _text(body, "key", limit=32).lower()
+        if not NAME_RE.fullmatch(key):
+            raise ValueError("invalid pin key; use a short slug such as api-contract")
+        action = body.get("action", "set")
+        with lock:
+            sw, name = _swarm_of(_sid(body))
+            author = "user" if user else name
+            items = sw["pins"]
+            if action == "delete":
+                if key not in items:
+                    raise ValueError("unknown pin")
+                if not user and name not in (COORD, items[key]["author"]):
+                    raise RuntimeError("only the author or coordinator may delete a pin")
+                del items[key]
+                result = {"deleted": key}
+            elif action == "set":
+                if key not in items and len(items) >= 30:
+                    raise ValueError("maximum 30 pins")
+                items[key] = {"key": key, "title": _text(body, "title", False, 200) or key,
+                              "content": _text(body, "content", limit=2000), "author": author,
+                              "updated": time.time()}
+                result = {"pin": items[key]}
+            else:
+                raise ValueError("action must be set or delete")
+            if not user:
+                _part(sw, name)["last_progress"] = time.time()
+            sw["progress_seq"] = sw["seq"]
+        _publish()
+        return result
+
+    def _context(sw, name):
+        counts, mine = {}, []
+        for t in sw["tasks"].values():
+            status = t["status"]
+            counts[status] = counts.get(status, 0) + 1
+            if (t["owner"] == name or (status == "in_review" and (t["reviewer"] or COORD) == name)
+                    or (status == "ready" and _eligible(sw, t, name))):
+                mine.append({k: t[k] for k in ("id", "title", "status", "owner", "assignee", "reviewer")})
+        return {"pins": [{**p, "content": p["content"][:300]} for p in sw["pins"].values()],
+                "my_tasks": mine, "task_counts": counts}
+
     def role(body, call=None):
         sid = _sid(body)
         with lock:
@@ -687,11 +1002,11 @@ def apply(ctx, config):
                 return {"role": "none"}
             if name == COORD:
                 return {"role": "coordinator", "name": COORD, "awaiting_user": bool(sw.get("awaiting_user")),
-                        "paused": sw.get("paused"), "members": _roster(sw)}
+                        "paused": sw.get("paused"), "members": _roster(sw), **_context(sw, name)}
             m = sw["members"][name]
             return {"role": "member", "name": name, "member_role": m.get("role", ""),
                     "brief": m.get("brief", ""), "groups": m.get("groups") or [],
-                    "members": _roster(sw)}
+                    "members": _roster(sw), **_context(sw, name)}
 
     def post(body, call=None):
         sw, name = _swarm_of(_sid(body))
@@ -711,10 +1026,11 @@ def apply(ctx, config):
             item = _add_post(sw, name, text, reply_to, via=via if via and via != SOURCE else None)
             if not unread:
                 p["cursor"] = item["id"]
-            _deliver(sw, item)
+            p["last_progress"] = item["created"]
+            woken = _deliver(sw, item)
         _publish()
         _pump()
-        result = {"post": item, "woken": item["mentions"], "unread_before": unread}
+        result = {"post": item, "woken": woken, "unread_before": unread}
         if unread:
             result["unread_since"] = prev_cursor
         return result
@@ -866,27 +1182,80 @@ def apply(ctx, config):
         _publish()
         return {"member": _public_member(member)}
 
+    def worktrees(body, call=None):
+        with lock:
+            sw, _ = _swarm_of(_sid(body), coordinator=True)
+            trees = [m.copy() for m in sw["members"].values() if m.get("worktree")]
+        rows = []
+        for m in trees:
+            row = {k: m.get(k) for k in ("name", "branch", "worktree")}
+            row.update(removed=bool(m.get("removed")), worktree_removed=bool(m.get("worktree_removed")),
+                       dirty=None, ahead_commits=None)
+            try:
+                ref = f"{m['base']}..refs/heads/{m['branch']}"
+                row["ahead_commits"] = int(_git(m["repo"], "rev-list", "--count", ref))
+                if not row["worktree_removed"]:
+                    row["dirty"] = bool(_git(m["worktree"], "status", "--porcelain"))
+            except Exception as error:
+                row["error"] = str(error)
+            rows.append(row)
+        return {"worktrees": rows}
+
     def remove(body, call=None):
         sw, _ = _swarm_of(_sid(body), coordinator=True)
-        return _remove(sw, _text(body, "name", limit=32).lower().lstrip("@"))
+        return _remove(sw, body)
 
-    def _remove(sw, name):
+    pending_cleanup = set()  # Reserve under lock while Git works outside it.
+
+    def _remove(sw, body):
+        name = _text(body, "name", limit=32).lower().lstrip("@")
+        cleanup = body.get("remove_worktree", False)
+        if not isinstance(cleanup, bool):
+            raise ValueError("remove_worktree must be a boolean")
+        run_id = None
         with lock:
             m = sw["members"].get(name)
-            if m is None or m.get("removed"):
+            if m is None or (m.get("removed") and not (cleanup and m.get("worktree"))):
                 raise ValueError(f"no member @{name}")
-            run_id = m.get("run_id") if m.get("status") == "running" else None
-            m.update(removed=True, pending=0)
-            _discard_assignment(m)
-            _add_post(sw, "system", f"@{name} left the swarm", kind="system")
-            store.save()
+            if not m.get("removed"):
+                run_id = m.get("run_id") if m.get("status") == "running" else None
+                m.update(removed=True, pending=0)
+                _discard_assignment(m)
+                _add_post(sw, "system", f"@{name} left the swarm", kind="system")
+                store.save()
+            path = m.get("worktree") if cleanup else None
+            if path:
+                if m.get("worktree_removed"):
+                    return {"removed": name, "cancelling": False, "worktree_removed": True}
+                if path in pending_cleanup:
+                    raise RuntimeError(f"worktree cleanup in progress for @{name}")
+                pending_cleanup.add(path)
         if run_id:
             try:
                 runs.cancel(run_id)
             except Exception as error:
                 log.warning("swarm: cancel %s failed: %s", run_id, error)
+        result = {"removed": name, "cancelling": bool(run_id)}
+        if cleanup and m.get("worktree") and not m.get("worktree_removed"):
+            try:
+                tree = Path(m["worktree"]).resolve()
+                if tree.parent != (store.path.parent / "swarm-worktrees").resolve():
+                    raise ValueError("not a managed swarm worktree")
+                if _git(tree, "symbolic-ref", "HEAD") != "refs/heads/" + m["branch"]:
+                    raise ValueError("member branch has changed")
+                # Let Git refuse dirty/locked worktrees. Never drop the integration branch.
+                _git(m["repo"], "worktree", "remove", str(tree), timeout=120)
+                with lock:
+                    m["worktree_removed"] = True
+            except Exception as error:
+                log.warning("swarm: could not remove worktree %s: %s", m["worktree"], error)
+                result["worktree_error"] = str(error)
+            finally:
+                with lock:
+                    pending_cleanup.discard(str(Path(m["worktree"]).resolve()))
+            result["worktree_removed"] = bool(m.get("worktree_removed"))
         _publish()
-        return {"removed": name, "cancelling": bool(run_id)}
+        return result
 
     def set_model(body, call=None):
         sw, _ = _swarm_of(_sid(body), coordinator=True)
@@ -937,7 +1306,9 @@ def apply(ctx, config):
         return {"awaiting_user": True}
 
     OPS = {"role": role, "post": post, "read": read, "wait": wait, "members": members,
-           "add": add, "remove": remove, "models": models, "set_model": set_model,
+           "add": add, "remove": remove, "worktrees": worktrees, "models": models, "set_model": set_model,
+           "task_create": tasks, "task_list": tasks, "task_claim": tasks,
+           "task_update": tasks, "task_review": tasks, "pin": pin, "pins": pins,
            "await_user": await_user}
 
     def rpc(body, call=None):
@@ -963,7 +1334,8 @@ def apply(ctx, config):
                     sw = swarms[sid] = {"id": sid, "created": time.time(), "enabled": True,
                                         "coordinator": {"name": COORD, "session": sid, "status": "idle",
                                                         "cursor": 0, "pending": 0, "runs": 0},
-                                        "members": {}, "posts": [], "seq": 0, "wakes": 0}
+                                        "members": {}, "posts": [], "seq": 0, "wakes": 0,
+                                        "tasks": {}, "task_seq": 0, "pins": {}, "escalated_pairs": []}
                 elif not sw.get("enabled"):
                     sw["enabled"] = True
                     sw.pop("paused", None)
@@ -1000,7 +1372,7 @@ def apply(ctx, config):
 
     def web_remove(body):
         sw, _ = _swarm_of(_sid(body))
-        return _remove(sw, _text(body, "name", limit=32).lower())
+        return _remove(sw, body)
 
     def web_model(body):
         sw, _ = _swarm_of(_sid(body))
@@ -1034,8 +1406,7 @@ def apply(ctx, config):
     def resume(body):
         sw, _ = _swarm_of(_sid(body))
         with lock:
-            sw.pop("paused", None)
-            sw["wakes"] = 0
+            _resume(sw)
         _publish()
         _pump()
         return {"resumed": True}
@@ -1089,8 +1460,8 @@ def apply(ctx, config):
                 sw = swarms.get(data.get("session_id"))
                 resumed = sw and sw.get("enabled") and sw.pop("awaiting_user", False)
                 if resumed:
-                    sw.pop("paused", None)
-                    sw.update(wakes=0, last_activity=time.time())
+                    _resume(sw)
+                    sw["last_activity"] = time.time()
                 traced = _trace_direct(data)
             if resumed or traced:
                 _publish()
@@ -1169,6 +1540,8 @@ def apply(ctx, config):
                             "coordinator": _public_member(sw["coordinator"], brief=True),
                             "members": [_public_member(m) for m in sw["members"].values()],
                             "groups": _groups(sw), "posts": sw["posts"][-SNAPSHOT_POSTS:],
+                            "tasks": list(sw["tasks"].values()), "pins": list(sw["pins"].values()),
+                            "escalated": list(sw["escalated_pairs"]),
                             "total_posts": sw.get("seq", 0), "edges": _edges(sw),
                             "wakes": sw.get("wakes", 0)}
                 data["swarm"] = {"enabled": sorted(k for k, v in swarms.items() if v.get("enabled")),
@@ -1220,6 +1593,7 @@ def apply(ctx, config):
                                 style=style if style.is_file() else None, order=37,
                                 routes={("POST", "toggle"): _route(toggle),
                                         ("POST", "post"): _route(user_post),
+                                        ("POST", "pin"): _route(lambda body: pin(body, user=True)),
                                         ("POST", "remove"): _route(web_remove),
                                         ("POST", "model"): _route(web_model),
                                         ("POST", "models"): _route(web_models),

@@ -744,3 +744,323 @@ def test_attention_reports_whether_the_swarm_waits_on_the_user(load, world):
     assert [(r["needs_user"], r["kind"]) for r in attention()] == [(True, "ask")]
     world.route("post", {"session_id": "coord", "text": "Please revise"})
     assert [(r["needs_user"], r["kind"]) for r in attention()] == [(False, "active")]
+
+
+# P1 contracts exercise the same host RPC and worker tools as live sessions.
+def p1_team(load, world, **settings):
+    settings.setdefault("max_concurrent", 6)
+    ctx = load(**settings)
+    world.route("toggle", {"session_id": "coord", "enabled": True})
+    members = {}
+    for name, groups in (("a", ["dev"]), ("b", ["dev"]), ("qa", ["review"]), ("other", [])):
+        members[name] = world.call({"op": "add", "name": name, "role": name, "groups": groups},
+                                   "coord")["member"]["session"]
+    return ctx, members
+
+
+def p1_view(ctx, sid="coord"):
+    return ctx.hooks["web.snapshot"]({"session_id": sid}, lambda data: data)["swarm"]["view"]
+
+
+def test_task_creation_validation_and_filters(load, world):
+    _, members = p1_team(load, world)
+    first = world.call({"op": "task_create", "title": "Implement", "assignee": "@dev",
+                        "reviewer": "qa", "acceptance": "Tests pass"}, "coord")["task"]
+    assert (first["id"], first["status"], first["owner"]) == ("T1", "ready", None)
+    dependent = world.call({"op": "task_create", "title": "Document", "depends_on": ["t1", "T1"],
+                            "assignee": "other"}, members["a"])["task"]
+    assert dependent["status"] == "open" and dependent["depends_on"] == ["T1"]
+    for deps, message in ((["T3"], "cycle"), (["T999"], "unknown dependency"), ("T1", "list")):
+        with pytest.raises(ValueError, match=message):
+            world.call({"op": "task_create", "title": "Bad dependency", "depends_on": deps}, "coord")
+    with pytest.raises(ValueError, match="own reviewer"):
+        world.call({"op": "task_create", "title": "Bad reviewer", "assignee": "a", "reviewer": "a"}, "coord")
+    with pytest.raises(RuntimeError, match="blocked by T1"):
+        world.call({"op": "task_claim", "id": "T2"}, members["other"])
+    assert [t["id"] for t in world.call({"op": "task_list", "status": "ready", "assignee": "@dev"},
+                                       "coord")["tasks"]] == ["T1"]
+    third = world.call({"op": "task_create", "title": "After validation"}, "coord")["task"]
+    assert third["id"] == "T3"  # invalid requests do not consume task IDs
+
+
+def test_task_claim_is_atomic_and_enforces_group_and_reviewer(load, world):
+    _, members = p1_team(load, world)
+    world.call({"op": "task_create", "title": "One owner", "assignee": "dev", "reviewer": "qa"}, "coord")
+    for name in ("qa", "other"):
+        with pytest.raises(RuntimeError, match="eligible"):
+            world.call({"op": "task_claim", "id": "T1"}, members[name])
+    barrier = threading.Barrier(2)
+
+    def claim(name):
+        barrier.wait(timeout=3)
+        try:
+            return world.call({"op": "task_claim", "id": "T1"}, members[name])["task"]["owner"]
+        except RuntimeError as error:
+            return str(error)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(claim, ("a", "b")))
+    winners = [r for r in results if r in ("a", "b")]
+    assert len(winners) == 1
+    assert sum("claimed" in r for r in results) == 1
+    tasks = world.call({"op": "task_list", "owner": winners[0]}, "coord")["tasks"]
+    assert [(t["id"], t["owner"], t["status"]) for t in tasks] == [("T1", winners[0], "claimed")]
+
+
+def test_dag_approval_unlocks_single_and_one_group_member(load, world):
+    _, members = p1_team(load, world)
+    world.call({"op": "task_create", "title": "Prerequisite", "assignee": "other", "reviewer": "qa"}, "coord")
+    world.call({"op": "task_create", "title": "Single", "assignee": "a", "depends_on": ["T1"]}, "coord")
+    world.call({"op": "task_create", "title": "Group", "assignee": "dev", "depends_on": ["T1"]}, "coord")
+    assert not started_for(world, members["a"]) and not started_for(world, members["b"])
+    world.call({"op": "task_claim", "id": "T1"}, members["other"])
+    world.call({"op": "task_update", "id": "T1", "status": "in_review", "evidence": "pytest passes"},
+               members["other"])
+    world.call({"op": "task_review", "id": "T1", "decision": "approve"}, members["qa"])
+    assert wait_for(lambda: started_for(world, members["a"]) and started_for(world, members["b"]))
+    tasks = world.call({"op": "task_list"}, "coord")["tasks"]
+    assert [t["status"] for t in tasks] == ["done", "ready", "ready"]
+    assert all(t["owner"] is None for t in tasks[1:])
+    ready = [p for p in world.call({"op": "read", "since": 0}, "coord")["posts"]
+             if "T2" in p["text"] and "T3" in p["text"]]
+    assert len(ready) == 1 and set(ready[0]["mentions"]) == {"a", "b"}
+    assert "task_claim" in started_for(world, members["b"])[0][1]
+
+
+def test_group_ready_prefers_one_idle_member_and_keeps_owner_unclaimed(load, world):
+    _, members = p1_team(load, world)
+    world.call({"op": "post", "text": "@a busy assignment"}, "coord")
+    assert wait_for(lambda: started_for(world, members["a"]))
+    task = world.call({"op": "task_create", "title": "Group ready", "assignee": "@dev"}, "coord")["task"]
+    assert wait_for(lambda: started_for(world, members["b"]))
+    assert len(started_for(world, members["a"])) == len(started_for(world, members["b"])) == 1
+    assert task["owner"] is None
+    posts = world.call({"op": "read", "since": 0}, "coord")["posts"]
+    ready = next(p for p in posts if "T1" in p["text"])
+    assert ready["mentions"] == ["b"]
+
+
+def test_independent_review_revisions_escalation_and_evidence(load, world):
+    ctx, members = p1_team(load, world)
+    world.call({"op": "task_create", "title": "Implement", "assignee": "a", "reviewer": "qa"}, "coord")
+    world.call({"op": "task_claim", "id": "T1"}, members["a"])
+    for body, message in (({"status": "done"}, "in_review"), ({"status": "in_review"}, "evidence"),
+                          ({"reviewer": "a"}, "own reviewer")):
+        with pytest.raises((ValueError, RuntimeError), match=message):
+            world.call(dict(body, op="task_update", id="T1"), members["a"])
+    with pytest.raises(RuntimeError, match="owner or coordinator"):
+        world.call({"op": "task_update", "id": "T1", "status": "cancelled"}, members["b"])
+    for round_number in range(1, 4):
+        world.call({"op": "task_update", "id": "T1", "status": "in_review", "deliverable": "patch.diff"},
+                   members["a"])
+        with pytest.raises(RuntimeError, match="self-review"):
+            world.call({"op": "task_review", "id": "T1", "decision": "approve"}, members["a"])
+        with pytest.raises(RuntimeError, match="reviewer or coordinator"):
+            world.call({"op": "task_review", "id": "T1", "decision": "approve"}, members["b"])
+        with pytest.raises(ValueError):
+            world.call({"op": "task_review", "id": "T1", "decision": "request_changes"}, members["qa"])
+        result = world.call({"op": "task_review", "id": "T1", "decision": "request_changes",
+                             "note": f"Fix round {round_number}"}, members["qa"])["task"]
+        assert (result["status"], result["review_rounds"], result["review_note"]) == (
+            "claimed", round_number, f"Fix round {round_number}")
+        post = world.call({"op": "read", "since": 0}, "coord")["posts"][-1]
+        assert "a" in post["mentions"]
+        assert ("coordinator" in post["mentions"]) == (round_number == 3)
+    assert wait_for(lambda: started_for(world, members["a"]))
+    # Finish the current assignment so the queued review feedback produces a new wake.
+    first_run = started_for(world, members["a"])[0][3]
+    finish_run(ctx, world, members["a"], first_run)
+    assert wait_for(lambda: len(started_for(world, members["a"])) == 2)
+    assert "Fix round 3" in started_for(world, members["a"])[-1][1]
+    world.call({"op": "task_update", "id": "T1", "status": "in_review", "evidence": "All revisions tested"},
+               members["a"])
+    result = world.call({"op": "task_review", "id": "T1", "decision": "approve"}, members["qa"])["task"]
+    assert result["status"] == "done"
+    with pytest.raises(RuntimeError, match="already done"):
+        world.call({"op": "task_update", "id": "T1", "evidence": "overwrite"}, members["a"])
+
+
+def test_blocked_task_notifies_coordinator_and_coordinator_can_finish_unreviewed(load, world):
+    _, members = p1_team(load, world)
+    world.call({"op": "task_create", "title": "Blocked", "assignee": "a"}, "coord")
+    world.call({"op": "task_claim", "id": "T1"}, members["a"])
+    world.call({"op": "task_update", "id": "T1", "status": "blocked", "note": "Missing API contract"}, members["a"])
+    post = world.call({"op": "read", "since": 0}, "coord")["posts"][-1]
+    assert post["mentions"] == ["coordinator"] and "Missing API contract" in post["text"]
+    world.call({"op": "task_update", "id": "T1", "status": "claimed"}, members["a"])
+    assert world.call({"op": "task_update", "id": "T1", "status": "done"}, "coord")["task"]["status"] == "done"
+
+
+def test_pins_roles_prompt_and_snapshot_context(load, world, worker_mod, monkeypatch):
+    ctx, members = p1_team(load, world)
+    content = ("Use the public API. " * 30).strip()
+    world.call({"op": "pin", "key": "api-contract", "title": "Public API", "content": content}, members["a"])
+    assert world.call({"op": "pins"}, "coord")["pins"][0]["content"] == content
+    world.call({"op": "task_create", "title": "Ship contract", "assignee": "a", "reviewer": "qa"}, "coord")
+    info = world.call({"op": "role"}, members["a"])
+    assert info["pins"][0]["content"] == content[:300]
+    assert info["task_counts"] == {"ready": 1} and info["my_tasks"][0]["id"] == "T1"
+    world.call({"op": "task_claim", "id": "T1"}, members["a"])
+    world.call({"op": "task_update", "id": "T1", "status": "in_review", "evidence": "tests pass"}, members["a"])
+    assert world.call({"op": "role"}, members["qa"])["my_tasks"][0]["id"] == "T1"
+    world.call({"op": "task_create", "title": "Plan release"}, "coord")
+    for sid in (members["a"], members["qa"], "coord"):
+        hooks = {}
+        tools, _ = _worker(worker_mod, world, sid, monkeypatch, hooks=hooks)
+        prompt = hooks["ga.system_prompt"]("base", lambda text: text + " downstream")
+        assert prompt.startswith("base downstream")
+        assert all(text in prompt for text in ("Pinned Decisions", "Public API", "api-contract", "T2", "Plan release"))
+        assert ("T1 [in_review] Ship contract" in prompt) == (sid != "coord")
+        assert json.loads(tools["board_pins"](None, {}, None).msg)["pins"][0]["content"] == content
+    view = p1_view(ctx)
+    assert view["tasks"][0]["status"] == "in_review" and view["pins"][0]["content"] == content
+    assert view["escalated"] == []
+    with pytest.raises(RuntimeError, match="author or coordinator"):
+        world.call({"op": "pin", "action": "delete", "key": "api-contract"}, members["b"])
+    assert world.route("pin", {"session_id": "coord", "action": "delete", "key": "api-contract"})[0] == 200
+    assert world.call({"op": "pins"}, "coord") == {"pins": []}
+    with pytest.raises(ValueError):
+        world.call({"op": "pin", "key": "../invalid", "content": "bad"}, "coord")
+
+
+@pytest.mark.parametrize("participants", [("a", "b"), ("a", "b", "qa")])
+@pytest.mark.parametrize("intervention", ["coordinator", "user", "resume"])
+def test_pingpong_only_cools_participants_and_intervention_resumes(load, world, participants, intervention):
+    ctx, members = p1_team(load, world, max_auto_wakes=1000)
+    for i in range(10):
+        author = participants[i % len(participants)]
+        target = participants[(i + 1) % len(participants)]
+        result = world.call({"op": "post", "text": f"@{target} still discussing {i}"}, members[author])
+    assert result["woken"] == []
+    view = p1_view(ctx)
+    assert not view.get("paused") and view["escalated"] == [sorted(participants)]
+    warnings = [p for p in view["posts"] if p["kind"] == "system" and "repeated exchange" in p["text"]]
+    assert len(warnings) == 1 and warnings[0]["mentions"] == ["coordinator"]
+    result = world.call({"op": "post", "text": "@other independent work"}, members["a"])
+    assert result["woken"] == ["other"]
+    assert wait_for(lambda: started_for(world, members["other"]))
+    if intervention == "user":
+        assert world.route("post", {"session_id": "coord", "text": "Resolve conflict"})[0] == 200
+    elif intervention == "resume":
+        assert world.route("resume", {"session_id": "coord"})[0] == 200
+    else:
+        world.call({"op": "post", "text": "Resolve conflict"}, "coord")
+    assert p1_view(ctx)["escalated"] == []
+    assert world.call({"op": "post", "text": "@b proceed"}, members["a"])["woken"] == ["b"]
+
+
+def test_stall_watchdog_warns_once_per_run_and_tracks_task_progress(load, world, swarm_mod, monkeypatch):
+    ctx, members = p1_team(load, world, stall_warn=600)
+    world.call({"op": "task_create", "title": "Long task", "assignee": "a"}, "coord")
+    world.call({"op": "task_claim", "id": "T1"}, members["a"])
+    assert wait_for(lambda: started_for(world, members["a"]))
+    clock = time.time()
+    # Keep test-runner timeouts real while advancing only the plugin's clock.
+    monkeypatch.setattr(swarm_mod, "time", SimpleNamespace(time=lambda: clock))
+    clock += 599
+    time.sleep(2.2)
+    assert not any("Possible stall" in p["text"] for p in p1_view(ctx)["posts"])
+    clock += 2
+    assert wait_for(lambda: any("Possible stall" in p["text"] for p in p1_view(ctx)["posts"]))
+    member = next(m for m in p1_view(ctx)["members"] if m["name"] == "a")
+    assert member["stall"]
+    clock += 600
+    time.sleep(2.2)
+    warnings = [p for p in p1_view(ctx)["posts"] if "Possible stall" in p["text"]]
+    assert len(warnings) == 1 and "T1" in warnings[0]["text"] and warnings[0]["mentions"] == ["coordinator"]
+    first = started_for(world, members["a"])[0][3]
+    finish_run(ctx, world, members["a"], first)
+    world.call({"op": "post", "text": "@a continue"}, "coord")
+    assert wait_for(lambda: len(started_for(world, members["a"])) == 2)
+    world.call({"op": "task_update", "id": "T1", "note": "Making progress"}, members["a"])
+    clock += 599
+    time.sleep(2.2)
+    assert len([p for p in p1_view(ctx)["posts"] if "Possible stall" in p["text"]]) == 1
+    clock += 2
+    assert wait_for(lambda: len([p for p in p1_view(ctx)["posts"] if "Possible stall" in p["text"]]) == 2)
+
+
+def test_worktree_inventory_cleanup_preserves_branch_and_refuses_dirty(load, world, swarm_mod, tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git = lambda *args: swarm_mod._git(repo, *args)
+    git("init")
+    git("config", "user.name", "Swarm Test")
+    git("config", "user.email", "swarm-test@example.invalid")
+    (repo / "tracked.txt").write_text("initial\n", encoding="utf8")
+    git("add", "tracked.txt")
+    git("commit", "-m", "initial")
+    head = git("rev-parse", "HEAD")
+    world.sessions["coord"]["workspace"] = str(repo)
+    ctx = load()
+    world.route("toggle", {"session_id": "coord", "enabled": True})
+    rows = []
+    for name in ("clean", "dirty"):
+        member = world.call({"op": "add", "name": name, "role": name, "worktree": True}, "coord")["member"]
+        rows.append(member)
+    inventory = world.call({"op": "worktrees"}, "coord")["worktrees"]
+    assert len(inventory) == 2 and all(row["ahead_commits"] == 0 and row["dirty"] is False for row in inventory)
+    clean, dirty = rows
+    tree = Path(clean["worktree"])
+    (tree / "tracked.txt").write_text("deliverable\n", encoding="utf8")
+    swarm_mod._git(tree, "commit", "-am", "deliver")
+    delivered = swarm_mod._git(tree, "rev-parse", "HEAD")
+    (Path(dirty["worktree"]) / "untracked.txt").write_text("keep\n", encoding="utf8")
+    inventory = world.call({"op": "worktrees"}, "coord")["worktrees"]
+    assert {r["name"]: (r["dirty"], r["ahead_commits"]) for r in inventory} == {
+        "clean": (False, 1), "dirty": (True, 0)}
+    result = world.call({"op": "remove", "name": "clean", "remove_worktree": True}, "coord")
+    assert result["worktree_removed"] and not tree.exists()
+    assert git("rev-parse", clean["branch"]) == delivered != head
+    assert world.call({"op": "remove", "name": "clean", "remove_worktree": True}, "coord")["worktree_removed"]
+    result = world.route("remove", {"session_id": "coord", "name": "dirty", "remove_worktree": True})[1]
+    assert not result["worktree_removed"] and result["worktree_error"]
+    assert (Path(dirty["worktree"]) / "untracked.txt").read_text("utf8") == "keep\n"
+    assert git("rev-parse", dirty["branch"]) == head
+    assert all(m["removed"] for m in p1_view(ctx)["members"])
+    (Path(dirty["worktree"]) / "untracked.txt").unlink()
+    assert world.call({"op": "remove", "name": "dirty", "remove_worktree": True}, "coord")["worktree_removed"]
+    inventory = world.call({"op": "worktrees"}, "coord")["worktrees"]
+    assert all(r["worktree_removed"] for r in inventory)
+
+
+def test_legacy_swarm_loads_without_p1_fields_and_persists_new_context(load, world):
+    ctx, members = p1_team(load, world)
+    ctx.close()
+    path = world.tmp_path / "swarm.json"
+    data = json.loads(path.read_text("utf8"))
+    saved = data["swarms"]["coord"]
+    for key in ("tasks", "task_seq", "pins", "escalated_pairs", "progress_seq"):
+        saved.pop(key, None)
+    path.write_text(json.dumps(data), encoding="utf8")
+    ctx = load()
+    info = world.call({"op": "role"}, members["a"])
+    assert info["role"] == "member" and info["pins"] == info["my_tasks"] == []
+    assert world.call({"op": "task_list"}, "coord") == {"tasks": []}
+    assert p1_view(ctx)["escalated"] == []
+    assert world.call({"op": "task_create", "title": "First P1 task"}, "coord")["task"]["id"] == "T1"
+    world.call({"op": "pin", "key": "goal", "content": "Ship safely"}, "coord")
+    ctx.close()
+    load()
+    assert world.call({"op": "pins"}, "coord")["pins"][0]["content"] == "Ship safely"
+    assert world.call({"op": "task_list"}, "coord")["tasks"][0]["title"] == "First P1 task"
+
+
+def test_worker_task_tools_satisfy_member_sync_guard(load, world, worker_mod, monkeypatch):
+    _, members = p1_team(load, world)
+    expected = {"post", "task_create", "task_claim", "task_update", "task_review", "pin"}
+    assert expected <= worker_mod.SYNC_OPS
+    hooks = {}
+    tools, _ = _worker(worker_mod, world, members["a"], monkeypatch, hooks=hooks)
+    assert {"task_create", "task_list", "task_claim", "task_update", "task_review", "board_pin", "board_pins"} <= tools.keys()
+    for tool, body in (("task_create", {"title": "Own work", "assignee": "a"}),
+                       ("task_claim", {"id": "T1"}),
+                       ("task_update", {"id": "T1", "evidence": "progress"}),
+                       ("board_pin", {"key": "goal", "content": "Shared goal"})):
+        hooks["ga.agent_before"]({"user_input": "[Swarm] Work on task"}, lambda data: data)
+        outcome = tools[tool](None, body, None)
+        assert not outcome.msg.startswith("[Error]"), outcome.msg
+        assert tools["swarm_end_turn"](None, {}, None).next_prompt is None
+    hooks["ga.agent_before"]({"user_input": "[Swarm] Read only"}, lambda data: data)
+    tools["task_list"](None, {}, None)
+    assert tools["swarm_end_turn"](None, {}, None).next_prompt

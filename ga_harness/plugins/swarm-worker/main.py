@@ -31,9 +31,9 @@ WAIT_MAX = 900
 # Host wake-ups and resume prompts start with this tag; anything else opening a run
 # came from the user, who expects a visible answer before the turn ends.
 WAKE_TAG = "[Swarm]"
-SYNC_OPS = {"post"}
+SYNC_OPS = {"post", "task_create", "task_claim", "task_update", "task_review", "pin"}
 MEMBER_REPORT = ("You were woken by the swarm but haven't shared a result, progress or blocker "
-                 "on the board this turn. Please use board_post before ending, or call "
+                 "on the board this turn. Please use board_post or update the task board before ending, or call "
                  "swarm_end_turn again if there is nothing to report.")
 _HIDDEN = re.compile(r"<(summary|thinking|think)>.*?</\1>", re.S | re.I)
 REPLY_FIRST = (
@@ -62,7 +62,38 @@ TEXT = {"text": {"type": "string", "description":
                  "mentioned participants are woken to read it."}}
 SINCE = {"since": {"type": "integer", "description": "Only posts with id greater than this (default: your read cursor)."}}
 
+TASK_ID = {"id": {"type": "string", "description": "Task ID, e.g. T1."}}
+TASK_FIELDS = {
+    "assignee": {"type": "string", "description": "Member or group allowed to claim (blank = anyone)."},
+    "reviewer": {"type": "string", "description": "Independent member, defaults to coordinator."},
+    "acceptance": {"type": "string", "description": "Testable acceptance criteria."},
+}
+
 BOARD_TOOLS = {
+    "task_create": (_tool("task_create",
+        "Create shared work. When dependencies finish, the assignee or one group member is notified.",
+        {**TASK_FIELDS, "title": {"type": "string"}, "description": {"type": "string"},
+         "depends_on": {"type": "array", "items": {"type": "string"}, "description": "Prerequisite task IDs."}},
+        ["title"]), "task_create"),
+    "task_list": (_tool("task_list", "List tasks with optional filters, including evidence and review feedback.",
+        {k: {"type": "string"} for k in ("status", "owner", "assignee")}), "task_list"),
+    "task_claim": (_tool("task_claim", "Atomically claim a ready task. Start only if successful.",
+        TASK_ID, ["id"]), "task_claim"),
+    "task_update": (_tool("task_update",
+        "Owner or coordinator: record progress, explain a blocker in note, or submit in_review with "
+        "deliverable or evidence. Only the coordinator can directly close work without a reviewer.",
+        {**TASK_ID, **TASK_FIELDS, "deliverable": {"type": "string"}, "evidence": {"type": "string"},
+         "note": {"type": "string"}, "status": {"type": "string",
+         "enum": ["claimed", "blocked", "in_review", "cancelled", "done"]}}, ["id"]), "task_update"),
+    "task_review": (_tool("task_review",
+        "Reviewer or coordinator: independently check acceptance and evidence. Explain requested changes in note.",
+        {**TASK_ID, "decision": {"type": "string", "enum": ["approve", "request_changes"]},
+         "note": {"type": "string"}}, ["id", "decision"]), "task_review"),
+    "board_pin": (_tool("board_pin", "Set a shared decision by slug key or delete your own pin.",
+        {"action": {"type": "string", "enum": ["set", "delete"]}, "key": {"type": "string"},
+         "title": {"type": "string"}, "content": {"type": "string", "description": "Required for set."}},
+        ["action", "key"]), "pin"),
+    "board_pins": (_tool("board_pins", "Read all current pinned decisions in full."), "pins"),
     "board_post": (_tool("board_post",
         "Post a message to the swarm's shared board. Every participant can read it; @mentions "
         "wake the mentioned participants. Use it to hand off work, ask a teammate, report results.",
@@ -107,7 +138,10 @@ COORD_TOOLS = {
         ["name", "role"]), "add"),
     "swarm_remove_member": (_tool("swarm_remove_member",
         "Remove a member (its running turn is cancelled; its session and posts are kept).",
-        {"name": {"type": "string"}}, ["name"]), "remove"),
+        {"name": {"type": "string"}, "remove_worktree": {"type": "boolean", "description":
+         "Also remove a clean worktree, keeping the branch (default false)."}}, ["name"]), "remove"),
+    "swarm_worktrees": (_tool("swarm_worktrees",
+        "Check member branches, worktrees, dirty state and commits ahead of each base."), "worktrees"),
     "swarm_set_member_model": (_tool("swarm_set_member_model",
         "Change a member's model and/or reasoning effort. Pass only what changes; an empty string "
         "resets it to the default. A running member switches from its next turn.",
@@ -125,6 +159,8 @@ COORD_TOOLS = {
 
 COORD_PROMPT = """
 ### Swarm mode -- you are the coordinator
+Use task_create for dependencies, group assignments and independent reviewers. Pin decisions
+with board_pin. Check task_list and arbitrate escalations. Check swarm_worktrees before merging.
 Only you add or remove members. Plan focused roles, models and separate worktrees for
 concurrent edits. Give each member ownership, boundaries and testable acceptance criteria.
 - Post the plan and @mention who starts. Members talk directly on the board. Don't relay
@@ -146,9 +182,26 @@ wakes a teammate. Use it only for a specific next action, never for thanks or ac
 If blocked or scopes overlap, alert @coordinator with the decision needed.
 Post a verifiable result (paths, command outcomes, branch) and call swarm_end_turn.
 Do not wait in loops, sleeps or code_run.
+Check task_list and board_pins for current details. Claim ready work with task_claim before
+starting. Submit task_update(in_review) with evidence or report blocked with a note. As reviewer,
+check the evidence independently and call task_review. Avoid redundant mentions for task events.
 {groups}Your brief:
 {brief}
 {team}"""
+
+
+def _board_context(info):
+    lines = []
+    if info.get("pins"):
+        lines.append("Pinned Decisions (summaries, see board_pins):")
+        for pin in info["pins"]:
+            lines.append(f"- {pin['key']} / {pin['title']}: {pin['content']}")
+    if info.get("task_counts"):
+        lines.append("Task board: " + ", ".join(f"{k}={v}" for k, v in info["task_counts"].items()))
+        for task in info.get("my_tasks", []):
+            lines.append(f"- {task['id']} [{task['status']}] {task['title']} "
+                         f"(owner: {task['owner'] or '-'}, review: {task['reviewer'] or 'coordinator'})")
+    return "\n".join(lines) + "\n" if lines else ""
 
 
 def _team(info):
@@ -306,14 +359,14 @@ def apply(ctx, config):
             out = text + "\n" + COORD_PROMPT
             if info.get("members"):
                 out += "\nCurrent members: " + json.dumps(info["members"], ensure_ascii=False) + "\n"
-            return out
+            return out + _board_context(info)
         if state["role"] == "member":
             groups = info.get("groups") or []
             return text + "\n" + MEMBER_PROMPT.format(
                 name=info.get("name", "?"), role=info.get("member_role", ""),
                 groups=("Your groups: " + ", ".join("@" + g for g in groups) + "\n") if groups else "",
                 brief=(info.get("brief") or "(none)").strip(),
-                team=_team(info))
+                team=_team(info)) + _board_context(info)
         return text
 
     ctx.on("ga.agent_before", before)

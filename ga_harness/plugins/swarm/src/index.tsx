@@ -4,7 +4,7 @@ import { useHost, T, defineReact, pages, type HostState, type PluginAPI } from '
 
 type Member = {
   name: string; role?: string; session?: string; groups?: string[]; model?: string | null; model_key?: string | null;
-  effort?: string | null; status?: string; branch?: string | null; worktree?: string | null; removed?: boolean;
+  effort?: string | null; status?: string; branch?: string | null; worktree?: string | null; removed?: boolean; stall?: boolean; worktree_removed?: boolean;
   runs?: number; started?: number | null; finished?: number | null; pending?: number; error?: string | null;
   brief?: string; elapsed?: number; recovery?: { attempt: number; limit: number };
   pending_settings?: { model?: string | null; model_key?: string | null; effort?: string | null } | null;
@@ -13,9 +13,19 @@ type ModelRow = { key?: string | null; name: string; model?: string | null };
 const EFFORTS = ['low', 'medium', 'high'];
 type Post = { id: number; author: string; text: string; created: number; mentions: string[]; kind: string; reply_to?: number; via?: string };
 type Edge = { from: string; to: string; count: number };
+const TASK_STATES = ['open', 'ready', 'claimed', 'in_review', 'blocked', 'done', 'cancelled'] as const;
+type TaskStatus = typeof TASK_STATES[number];
+type Task = {
+  id: string; title: string; status: TaskStatus; depends_on: string[]; owner?: string | null;
+  assignee?: string | null; reviewer?: string | null; review_rounds: number; description?: string;
+  acceptance?: string; note?: string; review_note?: string; deliverable?: string; evidence?: string;
+};
+type Pin = { key: string; title: string; content: string; author: string };
+type SwarmAction = (path: string, body?: Record<string, unknown>) => Promise<boolean>;
 type View = {
   id: string; me: string; enabled: boolean; awaiting_user: boolean; paused?: unknown; coordinator: Member;
   members: Member[]; groups: Record<string, string[]>; posts: Post[]; total_posts: number; edges: Edge[]; wakes: number;
+  tasks?: Task[]; pins?: Pin[]; escalated?: string[][];
 };
 type Swarm = {
   enabled: string[]; members: Record<string, { swarm: string; name: string }>; current?: string;
@@ -467,6 +477,7 @@ function MemberRow({ m, me, busy, act, enter, models, loadModels, save }: {
           <span className="gah-sw-detail">{detail}</span>
         </button>
         <span className="gah-sw-st">{statusLabel(st)}{m.recovery ? ` ${m.recovery.attempt}/${m.recovery.limit}` : ''}{st === 'running' && m.elapsed != null ? ` ${fmtSecs(m.elapsed)}` : ''}{m.pending ? ` +${m.pending}` : ''}</span>
+        {m.stall ? <span className="gah-sw-stall" title={T('\u8fd0\u884c\u4e2d\u957f\u65f6\u95f4\u65e0\u8fdb\u5c55', 'Running without recent progress')}>{T('\u5361\u987f', 'Stalled')}</span> : null}
         {m.session && m.name !== me ? <button type="button" className="gah-sw-act" title={T('\u6253\u5f00\u8be5\u6210\u5458\u4f1a\u8bdd\uff08\u79c1\u804a\u4e0d\u4f1a\u53d1\u5230\u7559\u8a00\u677f\uff09', 'Open member session (private chat stays off the board)')} onClick={() => enter(m)}>{'\u2197'}</button> : null}
         {st === 'running' || st === 'recovering' ? <button type="button" className="gah-sw-act" disabled={busy} title={stopLabel} aria-label={stopLabel} onClick={() => act('cancel', m)}>{'\u25a0'}</button> : null}
         {!m.removed && m.name !== COORD ? <button type="button" className="gah-sw-act" disabled={busy} title={T('\u79fb\u51fa\u8702\u7fa4', 'Remove from swarm')} onClick={() => act('remove', m)}>{'\u00d7'}</button> : null}
@@ -486,10 +497,100 @@ function MemberRow({ m, me, busy, act, enter, models, loadModels, save }: {
   );
 }
 
+function Pins({ view, run, busy }: { view: View; run: SwarmAction; busy: boolean }) {
+  const pins = view.pins ?? [];
+  const empty = { key: '', title: '', content: '' };
+  const [draft, setDraft] = useState<typeof empty | null>(null);
+  const save = async (e: FormEvent) => {
+    e.preventDefault();
+    if (draft && !busy && await run('pin', { action: 'set', ...draft })) setDraft(null);
+  };
+  return (
+    <details className="gah-sw-pins">
+      <summary>{T('\u7f6e\u9876\u4e8b\u5b9e', 'Pinned facts')} <span className="gah-sw-tab-n">{pins.length}</span></summary>
+      <div className="gah-sw-pin-list">
+        {pins.map(p => <article key={p.key} className="gah-sw-pin">
+          <div className="gah-sw-pin-head"><b>{p.title}</b><small>{p.key} \u00b7 @{p.author}</small>
+            <button type="button" className="gah-sw-off" disabled={busy} onClick={() => setDraft({ key: p.key, title: p.title, content: p.content })}>{T('\u7f16\u8f91', 'Edit')}</button>
+            <button type="button" className="gah-sw-off" disabled={busy} onClick={() => {
+              if (window.confirm(T(`\u53d6\u6d88\u7f6e\u9876 ${p.title}\uff1f`, `Unpin ${p.title}?`))) void run('pin', { action: 'delete', key: p.key });
+            }}>{T('\u53d6\u6d88\u7f6e\u9876', 'Unpin')}</button>
+          </div>
+          <p>{p.content}</p>
+        </article>)}
+      </div>
+      {draft ? <form className="gah-sw-pin-form" onSubmit={save}>
+        <label>{T('\u77ed\u6807\u8bc6', 'Key')}<input value={draft.key} required pattern="[a-zA-Z][a-zA-Z0-9_\-]{0,31}" maxLength={32} placeholder="api-contract" onChange={e => setDraft({ ...draft, key: e.target.value })} /></label>
+        <label>{T('\u6807\u9898', 'Title')}<input value={draft.title} maxLength={200} onChange={e => setDraft({ ...draft, title: e.target.value })} /></label>
+        <label>{T('\u5185\u5bb9', 'Content')}<textarea value={draft.content} required maxLength={2000} rows={3} onChange={e => setDraft({ ...draft, content: e.target.value })} /></label>
+        <div><button className="gah-sw-on" disabled={busy}>{T('\u4fdd\u5b58', 'Save')}</button> <button type="button" className="gah-sw-off" onClick={() => setDraft(null)}>{T('\u53d6\u6d88', 'Cancel')}</button></div>
+      </form> : <button type="button" className="gah-sw-off" disabled={busy} onClick={() => setDraft(empty)}>{T('\u65b0\u589e\u7f6e\u9876', 'Add pin')}</button>}
+    </details>
+  );
+}
+
+function Cooldowns({ view, run, busy }: { view: View; run: SwarmAction; busy: boolean }) {
+  if (!view.escalated?.length) return null;
+  return <div className="gah-sw-note gah-sw-cooldowns">
+    <span>{T('\u5c40\u90e8\u5524\u9192\u51b7\u5374\uff1a', 'Wake-ups on hold: ')}{view.escalated.map(group => group.map(n => `@${n}`).join(' / ')).join(' \u00b7 ')}</span>
+    <button type="button" className="gah-sw-off" disabled={busy || view.awaiting_user || !view.enabled} onClick={() => run('resume')}>{T('\u89e3\u9664\u51b7\u5374', 'Clear cooldowns')}</button>
+  </div>;
+}
+
+function Tasks({ view }: { view: View }) {
+  const [filter, setFilter] = useState<TaskStatus | 'all'>('all');
+  const labels: Record<TaskStatus, string> = {
+    open: T('\u7b49\u5f85\u4f9d\u8d56', 'Waiting on dependencies'), ready: T('\u5f85\u8ba4\u9886', 'Ready'),
+    claimed: T('\u8fdb\u884c\u4e2d', 'Claimed'), in_review: T('\u9a8c\u6536\u4e2d', 'In review'),
+    blocked: T('\u53d7\u963b', 'Blocked'), done: T('\u5df2\u5b8c\u6210', 'Done'), cancelled: T('\u5df2\u53d6\u6d88', 'Cancelled'),
+  };
+  const tasks = view.tasks ?? [];
+  const taskById = new Map(tasks.map(task => [task.id, task]));
+  const groups = TASK_STATES.filter(status => filter === 'all' || filter === status)
+    .map(status => ({ status, items: tasks.filter(task => task.status === status) })).filter(group => group.items.length);
+  return <div className="gah-sw-tasks">
+    <label className="gah-sw-task-filter">{T('\u72b6\u6001', 'Status')}
+      <select value={filter} onChange={e => setFilter(e.target.value as typeof filter)}>
+        <option value="all">{T('\u5168\u90e8', 'All')} ({tasks.length})</option>
+        {TASK_STATES.map(status => <option key={status} value={status}>{labels[status]}</option>)}
+      </select>
+    </label>
+    <div className="gah-sw-task-list">
+      {!groups.length ? <Empty compact title={T('\u6ca1\u6709\u5339\u914d\u7684\u4efb\u52a1', 'No matching tasks')} /> : null}
+      {groups.map(({ status, items }) => <section key={status}>
+        <h3>{labels[status]} <span className="gah-sw-tab-n">{items.length}</span></h3>
+        {items.map(task => {
+          const details = [
+            [T('\u8bf4\u660e', 'Description'), task.description], [T('\u9a8c\u6536\u6807\u51c6', 'Acceptance'), task.acceptance],
+            [T('\u4ea7\u51fa\u7269', 'Deliverable'), task.deliverable], [T('\u9a8c\u8bc1\u8bc1\u636e', 'Evidence'), task.evidence],
+            [T('\u8fdb\u5c55\u5907\u6ce8', 'Progress note'), task.note], [T('\u9a8c\u6536\u610f\u89c1', 'Review note'), task.review_note],
+          ].filter(([, value]) => value);
+          return <article key={task.id} className="gah-sw-task">
+            <div className="gah-sw-task-head"><code>{task.id}</code><b>{task.title}</b><span className={`gah-sw-task-badge ${status}`}>{labels[status]}</span></div>
+            <div className="gah-sw-task-meta">
+              <span>{T('\u8d1f\u8d23\u4eba', 'Owner')}: {task.owner ? `@${task.owner}` : '\u2013'}</span>
+              <span>{T('\u9a8c\u6536\u4eba', 'Reviewer')}: {task.reviewer ? `@${task.reviewer}` : '\u2013'}</span>
+              {task.assignee ? <span>{T('\u6307\u6d3e', 'Assigned')}: @{task.assignee}</span> : null}
+              <span>{T('\u6253\u56de', 'Changes requested')}: {task.review_rounds}</span>
+            </div>
+            {task.depends_on.length ? <div className="gah-sw-task-meta">
+              <span>{T('\u4f9d\u8d56', 'Depends on')}:</span>
+              {task.depends_on.map(id => <code key={id} className="gah-sw-task-badge" title={taskById.get(id)?.title}>{id}{taskById.get(id)?.status === 'done' ? ' \u2713' : ''}</code>)}
+            </div> : null}
+            {details.length ? <details><summary>{T('\u4efb\u52a1\u8be6\u60c5', 'Task details')}</summary><dl>
+              {details.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
+            </dl></details> : null}
+          </article>;
+        })}
+      </section>)}
+    </div>
+  </div>;
+}
+
 function Panel({ api }: { api: PluginAPI }) {
   const { data, sid, busy, run } = useSwarm(api);
   const [open, setOpen] = useState(false);
-  const [tab, setTab] = useState<'board' | 'members' | 'graph'>('board');
+  const [tab, setTab] = useState<'board' | 'tasks' | 'members' | 'graph'>('board');
   const box = useRef<HTMLDivElement>(null);
   const pop = useRef<HTMLDivElement>(null);
   const kebab = useRef<HTMLDivElement>(null);
@@ -574,7 +675,10 @@ function Panel({ api }: { api: PluginAPI }) {
   const running = live.filter(m => m.status === 'running').length + (view.coordinator?.status === 'running' ? 1 : 0);
   const act = async (path: string, m: Member) => {
     if (path === 'remove' && !window.confirm(T(`\u786e\u5b9a\u628a @${m.name} \u79fb\u51fa\u8702\u7fa4\uff1f`, `Remove @${m.name} from the swarm?`))) return;
-    await run(path, { name: m.name });
+    const removeWorktree = path === 'remove' && !!m.worktree && !m.worktree_removed && window.confirm(
+      T('\u540c\u65f6\u56de\u6536\u5e72\u51c0\u7684\u5de5\u4f5c\u6811\u5e76\u4fdd\u7559\u5206\u652f\uff1f\u9009\u62e9\u53d6\u6d88\u4f1a\u4fdd\u7559\u5de5\u4f5c\u6811\u3002', 'Also remove the clean worktree and keep its branch? Cancel to keep the worktree.'),
+    );
+    await run(path, { name: m.name, ...(path === 'remove' ? { remove_worktree: removeWorktree } : {}) });
   };
   const enter = async (m: Member) => {
     if (!m.session) return;
@@ -601,10 +705,10 @@ function Panel({ api }: { api: PluginAPI }) {
         <div className="gah-sw" ref={pop} role="dialog" aria-label={T('\u8702\u7fa4', 'Swarm')}>
           <div className="gah-sw-bar">
             <div className="gah-sw-tabs" role="tablist">
-              {(['board', 'members', 'graph'] as const).map(k => (
+              {(['board', 'tasks', 'members', 'graph'] as const).map(k => (
                 <button key={k} type="button" role="tab" aria-selected={tab === k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>
-                  {k === 'board' ? T('\u7559\u8a00\u677f', 'Board') : k === 'members' ? T('\u6210\u5458', 'Members') : T('\u5173\u7cfb', 'Graph')}
-                  <span className="gah-sw-tab-n">{k === 'board' ? view.total_posts : k === 'members' ? live.length + 1 : view.edges.length}</span>
+                  {k === 'board' ? T('\u7559\u8a00\u677f', 'Board') : k === 'tasks' ? T('\u4efb\u52a1', 'Tasks') : k === 'members' ? T('\u6210\u5458', 'Members') : T('\u5173\u7cfb', 'Graph')}
+                  <span className="gah-sw-tab-n">{k === 'board' ? view.total_posts : k === 'tasks' ? (view.tasks?.length ?? 0) : k === 'members' ? live.length + 1 : view.edges.length}</span>
                 </button>
               ))}
             </div>
@@ -633,6 +737,9 @@ function Panel({ api }: { api: PluginAPI }) {
           {view.enabled && view.paused && !view.awaiting_user ? <div className="gah-sw-note">{T('\u5df2\u6682\u505c\u81ea\u52a8\u5524\u9192\uff1a', 'Auto-wake paused: ')}{String(view.paused)}</div> : null}
           {view.enabled && view.awaiting_user ? <div className="gah-sw-note">{T('\u81ea\u52a8\u5524\u9192\u5df2\u6682\u505c\u3002\u5728\u534f\u8c03\u8005\u5bf9\u8bdd\u4e2d\u56de\u590d\uff0c\u6216\u5728\u770b\u677f\u53d1\u5e16\u5373\u53ef\u7ee7\u7eed\u3002', 'Automatic wake-ups are on hold. Reply in the coordinator chat or post on the board to continue.')}</div> : null}
           {data.persistence_error ? <div className="gah-sw-note err">{data.persistence_error}</div> : null}
+          <Cooldowns view={view} run={run} busy={busy} />
+          {tab === 'board' || tab === 'tasks' ? <Pins key={`pins:${view.id}`} view={view} run={run} busy={busy} /> : null}
+          {tab === 'tasks' ? <Tasks key={`tasks:${view.id}`} view={view} /> : null}
           {tab === 'board' ? <Board key={view.id} api={api} view={view} run={run} busy={busy} /> : null}
           {tab === 'members' ? (
             <div className="gah-sw-list">
@@ -690,8 +797,12 @@ function Room({ api }: { api: PluginAPI }) {
       .then(st => api.setState(st, true)).catch(error => api.notice(errText(error)));
   }, [api, sid]);
   const view = data?.view;
-  const [mode, setMode] = useState<'forum' | 'chat'>(() => { try { return localStorage.getItem('gah-sw-room-mode') === 'chat' ? 'chat' : 'forum'; } catch { return 'forum'; } });
-  const pickMode = (m: 'forum' | 'chat') => { setMode(m); try { localStorage.setItem('gah-sw-room-mode', m); } catch { /* ignore */ } };
+  type RoomMode = 'forum' | 'chat' | 'tasks';
+  const [mode, setMode] = useState<RoomMode>(() => {
+    try { const saved = localStorage.getItem('gah-sw-room-mode'); return saved === 'chat' || saved === 'tasks' ? saved : 'forum'; }
+    catch { return 'forum'; }
+  });
+  const pickMode = (m: RoomMode) => { setMode(m); try { localStorage.setItem('gah-sw-room-mode', m); } catch { /* ignore */ } };
   useEffect(() => { document.title = `${T('\u8702\u7fa4\u7fa4\u804a', 'Swarm chat')}${view ? ` \u00b7 ${view.members.filter(m => !m.removed).length + 1}` : ''}`; }, [view]);
   let body;
   if (!data || !sid) body = <div className="gah-sw-room-empty">{T('\u52a0\u8f7d\u4e2d\u2026', 'Loading\u2026')}</div>;
@@ -708,6 +819,7 @@ function Room({ api }: { api: PluginAPI }) {
           <span className="gah-sw-modes" role="tablist">
             <button type="button" role="tab" aria-selected={mode === 'forum'} className={mode === 'forum' ? 'on' : undefined} onClick={() => pickMode('forum')}>{T('\u8bba\u575b', 'Forum')}</button>
             <button type="button" role="tab" aria-selected={mode === 'chat'} className={mode === 'chat' ? 'on' : undefined} onClick={() => pickMode('chat')}>{T('\u7fa4\u804a', 'Chat')}</button>
+            <button type="button" role="tab" aria-selected={mode === 'tasks'} className={mode === 'tasks' ? 'on' : undefined} onClick={() => pickMode('tasks')}>{T('\u4efb\u52a1', 'Tasks')}</button>
           </span>
           {view.enabled && view.paused && !view.awaiting_user ? <button type="button" className="gah-sw-on" disabled={busy} onClick={() => run('resume')}>{T('\u7ee7\u7eed', 'Resume')}</button> : null}
         </header>
@@ -718,13 +830,15 @@ function Room({ api }: { api: PluginAPI }) {
                 <span className={`gah-sw-dot ${m.status || 'idle'}`} />
                 <span className="gah-sw-room-name">@{m.name}{m.name === view.me ? <i>{T('\uff08\u6211\uff09', ' (me)')}</i> : null}</span>
                 <span className="gah-sw-room-role">{m.role || ''}</span>
-                <span className="gah-sw-room-st">{statusLabel(m.status)}</span>
+                <span className="gah-sw-room-st">{m.stall ? <span className="gah-sw-stall">{T('\u5361\u987f', 'Stalled')}</span> : statusLabel(m.status)}</span>
               </div>
             ))}
           </aside>
           <main className={`gah-sw-room-main ${mode}`}>
             {data.persistence_error ? <div className="gah-sw-note err">{data.persistence_error}</div> : null}
-            {mode === 'forum' ? <Forum key={view.id} api={api} view={view} run={run} busy={busy} /> : <Board key={view.id} api={api} view={view} run={run} busy={busy} />}
+            <Cooldowns view={view} run={run} busy={busy} />
+            <Pins key={`pins:${view.id}`} view={view} run={run} busy={busy} />
+            {mode === 'tasks' ? <Tasks key={`tasks:${view.id}`} view={view} /> : mode === 'forum' ? <Forum key={view.id} api={api} view={view} run={run} busy={busy} /> : <Board key={view.id} api={api} view={view} run={run} busy={busy} />}
           </main>
         </div>
       </>
