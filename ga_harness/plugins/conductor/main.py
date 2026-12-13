@@ -19,6 +19,7 @@ RPC service. Instructions to running children reuse ``ga-steer``.
 
 State is written through to ``conductor.json`` beside the session database.
 """
+import hashlib
 import json
 import logging
 import os
@@ -293,6 +294,9 @@ class Store:
                     for key in ("questions", "deliveries", "auto"):
                         self.data[key] = {k: v for k, v in dict(loaded.get(key) or {}).items()
                                           if isinstance(v, dict)}
+                    for question in self.data["questions"].values():
+                        if question.get("status") == "open":
+                            question["status"] = "pending"
                     self.data["enabled"] = dict(loaded.get("enabled") or {})
                     self.data["active"] = {k: True for k, v in dict(loaded.get("active") or {}).items() if v}
                     self.data["reflect"] = {k: True for k, v in dict(loaded.get("reflect") or {}).items() if v}
@@ -695,6 +699,7 @@ def apply(ctx, config):
                        "reflect_active": on and bool(reflections.listing(sid))}
             if enabled.get(sid):
                 return {"role": "parent", **_counts(sid), "policy": policies.get(sid),
+                        "question_counts": _question_counts(q for q in questions.values() if q["parent"] == sid),
                         "active": bool(active.get(sid)), **reflect}
             if active.get(sid):
                 return {"role": "none", "active": True, "progress": _counts(sid)["progress"], **reflect}
@@ -1299,7 +1304,32 @@ def apply(ctx, config):
             raise RuntimeError("could not save question")
         changed.notify_all()
 
-    def question_create(body):
+    def _question_counts(rows):
+        counts = {"pending": 0, "answered": 0, "resolved": 0}
+        for q in rows:
+            counts[q["status"]] += 1
+        return counts
+
+    def question_op(body):
+        action = body.get("action")
+        if "answer" in body or "status" in body:
+            raise ValueError("question answers and status changes are not RPC parameters")
+        if action == "ask":
+            return question_ask(body)
+        if action == "resolve":
+            return question_resolve(body)
+        if action != "list":
+            raise ValueError("invalid question action")
+        parent = _sid(body)
+        with lock:
+            if "question_id" in body:
+                rows = [_owned_question(body)]
+            else:
+                rows = [q for q in questions.values() if q["parent"] == parent and q["status"] != "resolved"]
+                rows.sort(key=lambda q: (q["status"] != "pending", -q["updated"], q["id"]))
+            return {"questions": [_question_view(q) for q in rows]}
+
+    def question_ask(body):
         parent = _sid(body)
         question = _text(body, "question")
         options = body.get("options", [])
@@ -1316,42 +1346,62 @@ def apply(ctx, config):
             if fields["task_id"]:
                 _owned(parent, fields["task_id"])
             for q in questions.values():
-                if (q["parent"] == parent and q["status"] == "open"
+                if (q["parent"] == parent and q["status"] == "pending"
                         and all(q.get(k) == v for k, v in fields.items())):
                     return {"question": _question_view(q), "created": False}
             now = time.time()
-            q = dict(fields, id="q" + uuid.uuid4().hex, parent=parent, status="open",
+            q = dict(fields, id="q" + uuid.uuid4().hex, parent=parent, status="pending",
                      created=now, updated=now, answer="", resolution="")
             _save_question(q)
         _broadcast()
         return {"question": _question_view(q), "created": True}
 
-    def _question_rows(parent, status):
-        if status not in ("open", "answered", "resolved", "all"):
-            raise ValueError("invalid question status")
-        with lock:
-            rows = [_question_view(q) for q in questions.values()
-                    if (parent is None or q["parent"] == parent)
-                    and (status == "all" or q["status"] == status)]
-        return sorted(rows, key=lambda q: (q["status"] != "open", -q["updated"], q["id"]))
-
-    def questions_op(body):
-        # The worker can never select the cross-session view.
-        return {"questions": _question_rows(_sid(body), body.get("status", "all"))}
+    def _question_summary(visible):
+        # Invalidate the board on archive and mode changes even if pending is unchanged.
+        by_session = {}
+        revision = hashlib.blake2s(digest_size=12)
+        for q in questions.values():
+            parent = q["parent"]
+            if visible is not None and parent not in visible:
+                continue
+            if q["status"] == "pending":
+                by_session[parent] = by_session.get(parent, 0) + 1
+            revision.update(f"{q['id']}:{q['status']}:{q['updated']}:{bool(enabled.get(parent))};".encode())
+        return {"pending": sum(by_session.values()), "by_session": by_session,
+                "revision": revision.hexdigest()}
 
     def web_questions(body):
         parent = _sid(body) if "session_id" in body else None
-        rows = _question_rows(parent, body.get("status", "all"))
+        status = body.get("status", "pending")
+        if status not in ("pending", "answered", "resolved"):
+            raise ValueError("invalid question status")
+        offset, limit = body.get("offset", 0), body.get("limit", 12)
+        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("expected a non-negative offset and a limit from 1 to 100")
         # Never acquire the sessions lock while holding the conductor lock.
-        listing = getattr(sessions, "listing", None)
-        if rows and callable(listing):
-            chats = {s["id"]: s for s in listing()}
-            rows = [q for q in rows if q["parent"] in chats]
-            for q in rows:
-                chat = chats[q["parent"]]
-                q.update(session_title=chat.get("title", ""), project_id=chat.get("project_id", ""),
-                         workspace=chat.get("workspace", ""))
-        return {"questions": rows}
+        chats = {s["id"]: s for s in sessions.listing()}
+        with lock:
+            scope = [q for q in questions.values() if q["parent"] in chats
+                     and (parent is None or q["parent"] == parent)]
+            counts = _question_counts(scope)
+            rows = sorted((q for q in scope if q["status"] == status),
+                          key=lambda q: (-q["updated"], q["id"]))
+            items = [dict(_question_view(q), disabled=not bool(enabled.get(q["parent"])))
+                     for q in rows[offset:offset + limit]]
+        projects = {}
+        if any(chats[q["parent"]].get("project_id") for q in items):
+            try:
+                workspaces = ctx.get("workspaces")
+            except KeyError:
+                workspaces = None
+            if workspaces is not None:
+                projects = {p["id"]: p["name"] for p in workspaces.projects()}
+        for q in items:
+            chat = chats[q["parent"]]
+            pid = chat.get("project_id") or ""
+            q.update(session_title=chat.get("title") or "", project_id=pid,
+                     project_name=projects.get(pid, ""), workspace=chat.get("workspace") or "")
+        return {"items": items, "total": len(rows), "counts": counts}
 
     def question_resolve(body):
         resolution = _text(body, "resolution", False)
@@ -1360,6 +1410,8 @@ def apply(ctx, config):
             q = _owned_question(body)
             if q["status"] == "resolved":
                 return {"question": _question_view(q)}
+            if q["status"] == "pending" and not resolution:
+                raise ValueError("resolution is required to withdraw a pending question")
             now = time.time()
             q = dict(q, status="resolved", updated=now, resolved_at=now, resolution=resolution)
             _save_question(q)
@@ -1368,11 +1420,13 @@ def apply(ctx, config):
 
     def question_answer(body):
         # Human input only: this handler must NOT be in OPS.
-        answer = _text(body, "answer")
+        answer = _text(body, "answer", limit=4000)
+        if not sessions.exists(_sid(body)):
+            raise ValueError("session not found")
         with lock:
             _require_parent(body)
             q = _owned_question(body)
-            if q["status"] != "open":
+            if q["status"] != "pending":
                 if q["answer"] == answer:
                     return {"question": _question_view(q)}
                 raise RuntimeError("question is already answered or resolved")
@@ -1392,7 +1446,7 @@ def apply(ctx, config):
         return {"question": _question_view(q)}
 
     OPS = {"reflect": reflect, "set_default": set_default, "set_limit": set_limit, "models": models_op, "set_policy": set_policy, "dispatch": dispatch, "collect": collect, "tasks": tasks_op, "inspect": inspect,
-           "question_create": question_create, "questions": questions_op, "question_resolve": question_resolve,
+           "question": question_op,
            "instruct": instruct, "cancel": cancel, "review": review, "resolve": resolve,
            "finish": finish, "checkpoint": checkpoint}
     # Operations that count as progress for active mode (reads and settings do not).
@@ -1622,6 +1676,12 @@ def apply(ctx, config):
                     q = questions.get(item["question_id"])
                     if q and q["parent"] == parent:
                         questions[q["id"]] = dict(q, notified_run_id=run_id, notified_at=time.time())
+                        # The answer is user input carried by a conductor run.
+                        # Only resume a blocked plan once the run was accepted.
+                        plan = progress.get(parent)
+                        if plan and plan["status"] == "blocked":
+                            plan.update(status="active", reason="")
+                            auto.setdefault(parent, {})["idle"] = 0
                 deliveries.pop(key, None)
                 store.save()
                 _schedule_wake(parent, 0.05)
@@ -1968,6 +2028,7 @@ def apply(ctx, config):
     def snapshot(data, nxt=None):
         try:
             current = data.get("session_id")
+            visible = {s["id"] for s in data["sessions"]} if "sessions" in data else None
             with lock:
                 data["conductor"] = {
                     "enabled": sorted(enabled),
@@ -1978,7 +2039,7 @@ def apply(ctx, config):
                     # ride along on every broadcast without ever being rendered.
                     "tasks": [_public(t, brief=True) for t in _children(current)
                               if enabled.get(current) or not t["resolved"]],
-                    "questions": _question_rows(current, "all") if current else [],
+                    "question_summary": _question_summary(visible),
                     "children": {t["child"]: {"task_id": t["id"], "parent": t["parent"]}
                                  for t in sorted(tasks.values(), key=lambda t: t["created"])
                                  if current in (t["parent"], t["child"])},
@@ -2094,7 +2155,6 @@ def apply(ctx, config):
                                         ("POST", "task"): _route(detail, guard=False),
                                         ("POST", "questions"): _route(web_questions, guard=False),
                                         ("POST", "question_answer"): _route(question_answer),
-                                        ("POST", "question_resolve"): _route(question_resolve),
                                         ("POST", "cancel"): _route(cancel),
                                         ("POST", "resolve"): _route(resolve)}))
     def close():
