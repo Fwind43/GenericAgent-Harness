@@ -150,10 +150,19 @@ def harness(conductor, tmp_path, monkeypatch):
         services[name] = callback
         return lambda: None
 
+    routes = {}
+
+    def register_web(name, **kwargs):
+        routes.update(kwargs["routes"])
+        return lambda: None
+
+    def post(name, **body):
+        return routes["POST", name]({"body": body})
+
     services.update({
         "web.host": SimpleNamespace(
             frontend=SimpleNamespace(snapshot=lambda: {}, broadcast=lambda *args: None),
-            register=lambda *args, **kwargs: lambda: None,
+            register=register_web,
         ),
         "runs": SimpleNamespace(
             register_rpc=register_rpc,
@@ -179,7 +188,7 @@ def harness(conductor, tmp_path, monkeypatch):
             "run": {"status": status, "source": source or conductor.SOURCE},
         })
 
-    yield SimpleNamespace(call=call, finish=finish, store=store, timers=timers,
+    yield SimpleNamespace(call=call, post=post, finish=finish, store=store, timers=timers,
                           services=services, callbacks=callbacks, cleanup=cleanup, ctx=ctx)
     for close in reversed(cleanup):
         if callable(close):
@@ -402,6 +411,161 @@ def fire_next(harness):
             timer.callback(*timer.args, **timer.kwargs)
             return
     pytest.fail('expected a scheduled delivery')
+
+
+def test_question_is_nonblocking_persistent_and_idempotent(harness):
+    fields = dict(question="Which format?", options=["CSV", "JSON"], title="Export",
+                  context="For the archive", recommendation="CSV")
+    first = harness.call("question_create", **fields)
+    q = first["question"]
+    assert first["created"] and q["status"] == "open" and q["session_id"] == "parent"
+    assert harness.call("question_create", **fields) == {"created": False, "question": q}
+    q["options"].clear()
+    assert harness.call("questions", status="open")["questions"][0]["options"] == fields["options"]
+    assert not harness.timers and not harness.store.data["deliveries"]
+    assert harness.services["conductor.pending_since"]("parent") is None
+    harness.finish()
+    assert any(t.name == "conductor-continue" for t in harness.timers)
+    assert harness.store.data["progress"]["parent"]["status"] != "blocked"
+    closed = harness.call("question_resolve", question_id=q["id"], resolution="No longer needed")
+    assert closed["question"]["status"] == "resolved"
+    assert not harness.call("questions", status="open")["questions"]
+    assert harness.post("question_answer", session_id="parent", question_id=q["id"], answer="CSV")[0] == 409
+    saved = type(harness.store)(harness.store.path).data["questions"]
+    assert saved[q["id"]]["resolution"] == "No longer needed"
+
+
+def test_question_scope_and_web_listing(harness):
+    harness.store.data["enabled"]["other"] = True
+    harness.store.data["tasks"]["task-0"] = task_record()
+    q = harness.call("question_create", question="Parent only", task_id="task-0")["question"]
+    ref = dict(question_id=q["id"])
+    with pytest.raises(ValueError, match="unknown conductor operation"):
+        harness.call("question_answer", answer="fake", **ref)
+    with pytest.raises(RuntimeError, match="mode is off"):
+        harness.call("question_create", session_id="child-0", question="Child")
+    with pytest.raises(ValueError, match="task not found"):
+        harness.call("question_create", session_id="other", question="Foreign", task_id="task-0")
+    with pytest.raises(ValueError, match="question not found"):
+        harness.call("question_resolve", session_id="other", **ref)
+    assert harness.post("question_answer", session_id="other", answer="fake", **ref)[0] == 400
+    assert harness.post("question_answer", session_id="child-0", answer="fake", **ref)[0] == 409
+    assert not harness.call("questions", session_id="other")["questions"]
+    other = harness.call("question_create", session_id="other", question="Other")["question"]
+    snapshot = harness.callbacks["web.snapshot"]
+    assert snapshot({"session_id": "parent"})["conductor"]["questions"] == [q]
+    assert snapshot({})["conductor"]["questions"] == []
+    assert snapshot({"session_id": "child-0"})["conductor"]["questions"] == []
+    chats = [{"id": "parent", "title": "Home", "project_id": "p", "workspace": "work"}, {"id": "other"}]
+    harness.services["sessions"].listing = lambda: chats
+    code, body = harness.post("questions", status="open")
+    assert code == 200 and body["ok"] and {r["id"] for r in body["questions"]} == {q["id"], other["id"]}
+    assert harness.post("questions", session_id="other")[1]["questions"][0]["id"] == other["id"]
+    chats.pop()  # a soft-deleted session is absent from the web inbox
+    assert harness.post("questions")[1]["questions"] == [dict(q, session_title="Home", project_id="p", workspace="work")]
+
+
+def test_question_invalid_input_and_save_failure_leave_no_partial_state(harness, monkeypatch):
+    for fields in ({"question": " "}, {"question": "?", "options": "yes"}, {"question": "?", "options": [1]}):
+        with pytest.raises(ValueError):
+            harness.call("question_create", **fields)
+    assert harness.post("questions", status="bogus")[0] == 400
+    q = harness.call("question_create", question="Proceed?")["question"]
+    ref = dict(session_id="parent", question_id=q["id"])
+    assert harness.post("question_answer", answer=" ", **ref)[0] == 400
+    monkeypatch.setattr(harness.store, "save", lambda: False)
+    with pytest.raises(RuntimeError, match="could not save"):
+        harness.call("question_create", question="Another?")
+    assert harness.post("question_answer", answer="yes", **ref)[0] == 409
+    assert harness.post("question_resolve", **ref)[0] == 409
+    assert harness.call("questions")["questions"] == [q]
+    assert not harness.store.data["deliveries"] and not harness.timers
+
+
+def test_question_answer_waits_for_idle_and_earlier_user_queue(harness, conductor):
+    q = harness.call("question_create", question="Which format?")["question"]
+    ref = dict(session_id="parent", question_id=q["id"])
+    calls = []
+    harness.services["web.host"].frontend.submit = lambda text, **kw: (calls.append((text, kw)) or (202, {"run_id": "r"}))
+    harness.services["runs"].active_for = lambda sid: "busy"
+    code, result = harness.post("question_answer", answer="CSV", **ref)
+    assert code == 200 and result["question"]["status"] == "answered"
+    assert harness.post("question_answer", answer="CSV", **ref) == (code, result)
+    assert harness.post("question_answer", answer="JSON", **ref)[0] == 409
+    assert len(harness.store.data["deliveries"]) == 1
+    since = harness.services["conductor.pending_since"]
+    when = result["question"]["answered_at"]
+    assert since("parent") == when
+    fire_next(harness)
+    harness.services["runs"].active_for = lambda sid: None
+    harness.services["run_queue.peek"] = lambda sid: when - 1
+    harness.finish()
+    assert not any(t.name == "conductor-continue" for t in harness.timers)
+    fire_next(harness)
+    assert not calls and since("parent") == when
+    harness.services["run_queue.peek"] = lambda sid: when + 1
+    fire_next(harness)
+    (text, kw), = calls
+    assert conductor.SYSTEM_NOTICE in text and q["question"] in text and 'User answer: "CSV"' in text
+    assert kw["session_id"] == "parent" and kw["source"] == conductor.SOURCE == "conductor"
+    assert kw["metadata"]["conductor"] == {"kind": "question_answer", "question_id": q["id"], "task_id": ""}
+    assert since("parent") is None
+    assert harness.post("question_answer", answer="CSV", **ref)[0] == 200
+    assert not harness.store.data["deliveries"]
+    code, result = harness.post("question_resolve", resolution="Exported", **ref)
+    assert code == 200 and result["question"]["status"] == "resolved"
+    assert result["question"]["notified_run_id"] == "r" and result["question"]["answer"] == "CSV"
+
+
+def test_question_answer_separates_earlier_and_later_child_results(harness, conductor, monkeypatch):
+    monkeypatch.setattr(conductor.time, "time", lambda: 100.0)
+    earlier, later = pending_task(harness), pending_task(harness, 1)
+    later["finished"] = 101
+    q = harness.call("question_create", question="Proceed?", task_id=later["id"])["question"]
+    assert harness.post("question_answer", session_id="parent", question_id=q["id"], answer="OK")[0] == 200
+    calls = []
+
+    def submit(text, **kw):
+        calls.append(kw["metadata"]["conductor"])
+        return 202, {"run_id": str(len(calls))}
+
+    harness.services["web.host"].frontend.submit = submit
+    for expected in (1, 100, 101):
+        assert harness.services["conductor.pending_since"]("parent") == expected
+        assert not later["acked"]
+        fire_next(harness)
+    assert earlier["notified_run_id"] == "1" and later["notified_run_id"] == "3"
+    assert calls[1]["question_id"] == q["id"] and calls[1]["task_id"] == later["id"]
+    assert harness.call("questions")["questions"][0]["notified_run_id"] == "2"
+
+
+def test_question_answer_retries_same_request_after_restart(harness, conductor, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(conductor.time, "time", lambda: clock[0])
+    q = harness.call("question_create", question="Proceed?")["question"]
+    assert harness.post("question_answer", session_id="parent", question_id=q["id"], answer="yes")[0] == 200
+    calls = []
+
+    def submit(text, **kw):
+        calls.append((text, kw))
+        return (202, {}) if len(calls) == 1 else (202, {"run_id": "accepted"})
+
+    harness.services["web.host"].frontend.submit = submit
+    fire_next(harness)
+    restored = type(harness.store)(harness.store.path)
+    assert restored.data["deliveries"][calls[0][1]["request_id"]]["attempts"] == 1
+    assert "notified_run_id" not in restored.data["questions"][q["id"]]
+    for close in reversed(harness.cleanup):
+        close()
+    harness.cleanup.clear()
+    harness.timers.clear()
+    monkeypatch.setattr(conductor, "Store", lambda path: restored)
+    clock[0] += 1000
+    conductor.apply(harness.ctx, {})
+    fire_next(harness)
+    assert len(calls) == 2 and calls[0] == calls[1]
+    saved = type(restored)(restored.path).data
+    assert not saved["deliveries"] and saved["questions"][q["id"]]["notified_run_id"] == "accepted"
 
 
 def test_delivery_retries_beyond_old_limit_and_acks_after_submit(harness, conductor, monkeypatch):
@@ -1670,6 +1834,8 @@ def test_wake_and_continuation_texts_declare_system_notification(conductor, harn
     assert conductor.SYSTEM_NOTICE in active_text
     assert "NOT written by the user" in active_text
     assert active_kw["metadata"]["conductor"] == {"kind": "active", "mode": "conductor"}
+    assert "non-blocking question" in active_text
+    assert "ask_user" not in active_text
 
     # 3. Review reminder (conductor mode on, active mode off)
     harness.store.data["active"]["parent"] = False
@@ -1683,6 +1849,7 @@ def test_wake_and_continuation_texts_declare_system_notification(conductor, harn
     assert conductor.SYSTEM_NOTICE in review_text
     assert "NOT written by the user" in review_text
     assert review_kw["metadata"]["conductor"] == {"kind": "review", "mode": "conductor"}
+    assert "ask_user" not in review_text and "ask_user" not in wake_text
 
     # 4. Autopilot continuation (non-conductor session with autopilot on)
     sid = "autopilot-notice-chat"
@@ -1700,6 +1867,7 @@ def test_wake_and_continuation_texts_declare_system_notification(conductor, harn
     assert conductor.SYSTEM_NOTICE in ap_text
     assert "NOT written by the user" in ap_text
     assert ap_kw["metadata"]["conductor"] == {"kind": "active", "mode": "autopilot"}
+    assert "ask_user" in ap_text
 
 
 def test_reflect_claim_declares_system_notification_and_preserves_first_line(tmp_path):
