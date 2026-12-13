@@ -857,6 +857,66 @@ def test_history_pages_only_on_demand_and_keeps_position(conductor_app, browser,
         page.close()
 
 
+@pytest.mark.parametrize("process", [False, True])
+def test_history_window_unmounts_and_returns_to_latest(conductor_app, browser, process):
+    fe, _, base = conductor_app
+    messages = conductor_history(35)  # six pages, three times the initial window's capacity after one prepend
+    if not process:
+        for n in range(0, len(messages), 2):
+            messages[n] = {"role": "user", "status": "done", "text": f"question {n}"}
+    fe.sessions.save(messages)
+    fe.messages = messages
+    page = browser.new_page(viewport={"width": 1100, "height": 560})
+    page.set_default_timeout(5000)
+    errors = []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    try:
+        page.goto(base)
+        page.wait_for_selector("#scroll .msg")
+        if process:
+            open_process(page)
+        box = page.locator("#gah-view-conductor" if process else "#scroll")
+        rows = box.locator(".gah-history-row")
+        pw.expect(rows).to_have_count(12)
+        pw.expect(rows.first).to_have_attribute("data-message-index", "60")
+        for start in range(48, -1, -12):
+            box.evaluate("el => el.scrollTop = 32")
+            pw.expect(rows.first).to_have_attribute("data-message-index", str(start))
+            pw.expect(rows).to_have_count(min(36, len(messages) - start))
+            # Wait for the prepend to restore the previously visible row before scrolling again.
+            page.wait_for_function("el => el.scrollTop > 96", arg=box.element_handle())
+        pw.expect(box.locator(".gah-load-earlier")).to_have_count(0)
+        pw.expect(box.locator('[data-message-index="71"]')).to_have_count(0)
+        # Switching tabs must preserve this view's window and reading position.
+        position = box.evaluate("el => el.scrollTop")
+        first_index = rows.first.get_attribute("data-message-index")
+        page.locator("#gah-view-tab-chat" if process else "#gah-view-tab-conductor").click()
+        other = page.locator("#scroll" if process else "#gah-view-conductor")
+        pw.expect(other).to_be_visible()
+        other.evaluate("el => el.scrollTop = el.scrollHeight")
+        page.locator("#gah-view-tab-conductor" if process else "#gah-view-tab-chat").click()
+        pw.expect(box).to_be_visible()
+        page.wait_for_function("({el, top}) => Math.abs(el.scrollTop - top) < 2",
+                               arg={"el": box.element_handle(), "top": position})
+        pw.expect(rows.first).to_have_attribute("data-message-index", first_index)
+        box.evaluate("el => el.scrollTop = el.scrollHeight")
+        pw.expect(rows.last).to_have_attribute("data-message-index", "71")
+        pw.expect(rows.last).to_be_in_viewport()
+        pw.expect(rows).to_have_count(36)
+        pw.expect(box.locator('[data-message-index="0"]')).to_have_count(0)
+        if process:
+            pw.expect(rows.last.locator(".gah-proc-head")).to_contain_text("36")
+        else:
+            page.locator(".gah-msg-nav-node").nth(3).evaluate("el => el.click()")
+            target = box.locator('[data-message-index="6"]')
+            pw.expect(target).to_contain_text("question 6")
+            pw.expect(target).to_be_in_viewport()
+            pw.expect(rows).to_have_count(36)
+        assert not errors, errors
+    finally:
+        page.close()
+
+
 def test_conductor_process_shows_last_run_after_switching_view(conductor_app, browser):
     fe, _, base = conductor_app
     fe.messages = conductor_history()

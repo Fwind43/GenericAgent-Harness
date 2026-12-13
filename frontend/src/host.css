@@ -23,6 +23,9 @@ header h1{font-size:15px;font-weight:600;margin:0}
 select{font:inherit;font-size:13px;color:var(--text);background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:3px 8px}
 main{flex:1;overflow-y:auto;scrollbar-width:thin;scrollbar-color:var(--border) transparent}
 #thread{max-width:820px;margin:0 auto;padding:24px 20px 12px}
+/* Include child margins in each measured history row, even across virtual page boundaries. */
+.gah-history-row{display:flow-root}
+.gah-history-spacer{flex:none;pointer-events:none}
 .gah-session-loading{flex:1;min-height:0;overflow:hidden;padding:32px 20px}
 .gah-session-loading-label{width:100%;flex:none;max-width:780px;margin:0 auto;display:flex;align-items:center;gap:10px;color:var(--muted);font-size:13px}
 .gah-session-loading:has(.gah-session-preview){display:flex;flex-direction:column;gap:16px;padding-block:14px}

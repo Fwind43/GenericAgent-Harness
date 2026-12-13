@@ -188,13 +188,16 @@ function Worldline({ api }: { api: PluginAPI }) {
       observer.disconnect();
       // The host only renders the latest window of messages, so DOM position != message index.
       const busy = state.running || pending.has(sid);
-      const nodes = Array.from(thread.children).filter(node => node.classList.contains('msg'));
-      const offset = Math.max(0, state.messages.length - nodes.length);
-      // The turn an assistant reply belongs to may start above the rendered window.
-      let lastUser = -1;
-      for (let i = offset - 1; i >= 0; i--) if (state.messages[i]?.role === 'user') { lastUser = i; break; }
+      const nodes = thread.querySelectorAll<HTMLElement>(':scope > .msg, :scope > .gah-history-row > .msg');
+      const offset = Math.max(0, state.messages.length - nodes.length); // Older hosts without row indices.
+      let lastUser = -1, previous = -1;
       nodes.forEach((node, position) => {
-        const index = offset + position;
+        const index = Number(node.parentElement?.dataset.messageIndex ?? offset + position);
+        // The turn can start before the window or in a hidden wake-up between rows.
+        for (let i = index - 1; i > previous; i--) {
+          if (state.messages[i]?.role === 'user') { lastUser = i; break; }
+        }
+        previous = index;
         node.querySelector(':scope > .gah-wl-bar')?.remove();
         node.querySelector('.gah-wl-branch')?.remove();
         const message = state.messages[index];

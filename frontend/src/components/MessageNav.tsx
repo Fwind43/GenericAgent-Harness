@@ -34,25 +34,23 @@ const answerOf = (m?: Message) => {
   return a;
 };
 
-export const MessageNav = memo(function MessageNav({ messages, scroll, offset = 0 }: { messages: Message[]; scroll: RefObject<HTMLElement | null>; offset?: number }) {
+export const MessageNav = memo(function MessageNav({ messages, scroll, first, jump }: {
+  messages: Message[]; scroll: RefObject<HTMLElement | null>; first: number; jump: (index: number) => void;
+}) {
   const describe = useMessageNotice();
-  // ``pos`` is the message's element position inside #thread: hidden wake-ups render no
-  // element, so it is not ``index - offset`` once one of them precedes the message.
+  // The outline covers all questions, including pages that haven't been mounted yet.
   const nodes = useMemo(() => {
-    const out: { index: number; pos: number; question: string; answer: string }[] = [];
-    let pos = 0;
-    for (let index = offset; index < messages.length; index++) {
-      const m = messages[index];
-      if (isHiddenMessage(m)) continue;
-      if (m.role === 'user') out.push({
-        index, pos,
+    const out: { index: number; question: string; answer: string }[] = [];
+    messages.forEach((m, index) => {
+      if (m.role !== 'user' || isHiddenMessage(m)) return;
+      out.push({
+        index,
         question: describe(m)?.label ?? (isConductorWake(m) ? conductorWakeLabel(m) : questionOf(m) || T('(空消息)', '(empty message)')),
         answer: answerOf(messages[index + 1]),
       });
-      pos++;
-    }
+    });
     return out;
-  }, [messages, offset, describe]);
+  }, [messages, describe]);
   const [active, setActive] = useState(-1), [open, setOpen] = useState(false);
   const panel = useRef<HTMLDivElement | null>(null), closer = useRef<number | undefined>(undefined);
   const show = () => { window.clearTimeout(closer.current); setOpen(true); };
@@ -68,16 +66,20 @@ export const MessageNav = memo(function MessageNav({ messages, scroll, offset = 
     if (!node) return;
     const top = node.offsetTop, height = node.clientHeight;
     setBox(prev => prev && prev.top === top && prev.height === height ? prev : { top, height });
-    const items = node.querySelector('#thread')?.children;
-    if (!items) return;
     const line = node.scrollTop + node.clientHeight / 3;
-    let current = -1;
-    for (const n of nodes) {
-      const el = items[n.pos] as HTMLElement | undefined;
-      if (el && posOf(node, el) <= line) current = n.index; else if (el) break;
+    let index = first - 1;
+    for (const row of node.querySelectorAll<HTMLElement>('#thread > .gah-history-row')) {
+      if (posOf(node, row) > line) break;
+      index = Number(row.dataset.messageIndex);
     }
-    setActive(current < 0 && nodes.length ? nodes[0].index : current);
-  }, [scroll, nodes.length, messages.length, offset]);
+    // A long answer may be visible while its question is outside the mounted window.
+    let lo = 0, hi = nodes.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (nodes[mid].index <= index) lo = mid + 1; else hi = mid;
+    }
+    setActive(nodes[Math.max(0, lo - 1)]?.index ?? -1);
+  }, [scroll, nodes, first]);
   useEffect(() => {
     const node = scroll.current;
     measure();
@@ -91,10 +93,6 @@ export const MessageNav = memo(function MessageNav({ messages, scroll, offset = 
     return () => { ro.disconnect(); node.removeEventListener('scroll', onScroll); cancelAnimationFrame(frame); };
   }, [measure]);
   if (nodes.length < 2 || !box) return null;
-  const jump = (pos: number) => {
-    const node = scroll.current, el = node?.querySelector('#thread')?.children[pos] as HTMLElement | undefined;
-    if (node && el) node.scrollTo({ top: posOf(node, el) - 16, behavior: 'smooth' });
-  };
   const label = (i: number, q: string) => T('跳到第 ', 'Jump to message ') + (i + 1) + T(' 条：', ': ') + q;
   return <nav className={'gah-msg-nav' + (open ? ' open' : '')} aria-label={T('消息导航', 'Message navigation')}
     style={{ top: box.top + box.height / 2 }} onMouseEnter={show} onMouseLeave={() => hide()}
@@ -104,14 +102,14 @@ export const MessageNav = memo(function MessageNav({ messages, scroll, offset = 
       {nodes.map((n, i) => <button key={n.index} type="button" tabIndex={open ? -1 : 0}
         className={'gah-msg-nav-node' + (n.index === active ? ' active' : '')}
         aria-label={label(i, n.question)} aria-current={n.index === active ? 'true' : undefined}
-        onClick={() => jump(n.pos)}><span /></button>)}
+        onClick={() => jump(n.index)}><span /></button>)}
     </div>
     {open && <div className="gah-msg-nav-panel" ref={panel}>
       {nodes.map((n, i) => <button key={n.index} type="button"
         className={'gah-msg-nav-item' + (n.index === active ? ' active' : '')}
         aria-label={label(i, n.question)} aria-current={n.index === active ? 'true' : undefined}
         title={n.answer ? n.question + '\n\n' + n.answer : n.question}
-        onClick={() => { jump(n.pos); }}>
+        onClick={() => jump(n.index)}>
         <span className="t">{n.question}</span><span className="tick" />
       </button>)}
     </div>}

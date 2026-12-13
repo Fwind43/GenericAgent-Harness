@@ -158,7 +158,7 @@ def _origin(message, row=None):
     return key, born
 
 
-def variants(store, sid, messages):
+def variants(store, sid, messages, *, sessions=None):
     """For each user message: every variant at that point, in the order they were first sent.
 
     ``order`` holds a branch id per variant (``None`` for the live one) and ``current`` is the
@@ -168,6 +168,10 @@ def variants(store, sid, messages):
     rows = store.rows(sid)
     if not rows:
         return {}
+    # The web snapshot can carry clipped previews. Only chats with archives need
+    # the original texts used by both legacy branch hashes.
+    if sessions is not None and any(m.get("page_stub") for m in messages):
+        messages = sessions.get(sid, tail=0)["messages"]
     # Only fork points with an archive can have variants. Do not hash every growing
     # transcript prefix on every snapshot (quadratic work for long conversations).
     by_index = {}
@@ -244,7 +248,7 @@ def apply(ctx, config):
         sid = data.get("session_id")
         if sid:
             try:
-                data["worldline"] = variants(store, sid, data.get("messages") or [])
+                data["worldline"] = variants(store, sid, data.get("messages") or [], sessions=sessions)
             except Exception:
                 data["worldline"] = {}
         return nxt(data)

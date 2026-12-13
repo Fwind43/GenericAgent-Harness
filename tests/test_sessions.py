@@ -235,3 +235,43 @@ def test_light_reads_use_covering_index(tmp_path, monkeypatch):
     assert len(plans) == 3  # viewer validation, current projection, explicit lookup
     assert all("COVERING INDEX session_lookup" in plan for plan in plans)
     assert "messages" in store.get(sid)  # full reads keep the transcript
+
+
+def test_snapshot_reads_previews_and_repairs_missing_or_stale_rows(tmp_path):
+    from ga_harness.message_summary import SnapshotTail, page_stub
+
+    store = Sessions(agent(), tmp_path / "sessions.db")
+    sid = store.current()["id"]
+    messages = [{"role": "user", "text": "abc" * 400},
+                {"role": "assistant", "text": "answer" * 500, "status": "done",
+                 "turns": [{"llm": {"seconds": 2}, "usage": {"output": 20},
+                            "tools": [{"seconds": 1, "data": "tool result" * 5000}]}]},
+                {"role": "user", "text": "latest"}]
+    store.save(messages)
+    tail = SnapshotTail(1)
+    expected = [page_stub(m) for m in messages[:-1]] + messages[-1:]
+    assert store.current(tail=tail)["messages"] == expected
+    assert store.get(sid, tail=1)["messages"][1]["text"] == messages[1]["text"]
+    with store._db() as db:
+        # Simulate both a pre-preview database and an older writer reusing an index.
+        db.execute("DELETE FROM session_previews WHERE session_id=? AND idx=1", (sid,))
+        db.execute("UPDATE session_previews SET digest=X'00', preview='{}' WHERE session_id=? AND idx=0", (sid,))
+    assert store.get(sid, tail=tail)["messages"] == expected
+    with store._db() as db:
+        queries = []
+        db.set_trace_callback(queries.append)
+        try:
+            assert store._snapshot(db, sid, 1) == expected
+        finally:
+            db.set_trace_callback(None)
+        assert not any("COALESCE(head" in q or "INSERT" in q for q in queries)
+        scan = next(q for q in queries if "JOIN session_previews" in q)
+        assert any("COVERING INDEX session_message_digest" in r[3] for r in db.execute("EXPLAIN QUERY PLAN " + scan))
+    with pytest.raises(ValueError, match="partial"):
+        store.save(expected)
+    assert store.current()["messages"] == messages
+    branch = [{"role": "user", "text": "abc" * 400 + "!"}, messages[-1]]
+    store.save(branch)
+    assert store.current(tail=tail)["messages"] == [page_stub(branch[0]), branch[1]]
+    with store._db() as db:
+        assert db.execute("SELECT count(*) FROM session_previews WHERE session_id=?", (sid,)).fetchone()[0] == 2

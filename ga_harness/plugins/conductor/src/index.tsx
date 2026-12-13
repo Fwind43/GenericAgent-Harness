@@ -1,5 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { useHost, useMessageWindow, useMessageNotice, T, defineReact, pages, ProcessLog, ViewPanel, type HostState, type Message, type PluginAPI } from '@gah/sdk';
+import { createRef, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useHost, useMessageWindow, useMessageNotice, T, defineReact, pages, ProcessLog, ViewPanel, type HostState, type Message, type MessageWindowPosition, type PluginAPI } from '@gah/sdk';
 
 type ReceiptState = 'pending' | 'received' | 'unused' | 'unconfirmed';
 function receiptLabel(state: ReceiptState) {
@@ -555,12 +555,13 @@ function scrollParent(el: HTMLElement | null) {
   return null;
 }
 
-function ProcessHistory({ sid, messages }: { sid: string; messages: Message[] }) {
+function ProcessHistory({ sid, messages, position }: {
+  sid: string; messages: Message[]; position: RefObject<MessageWindowPosition | null>;
+}) {
   const notice = useMessageNotice();
-  const root = useRef<HTMLDivElement>(null), stick = useRef(true);
-  const { first, earlier } = useMessageWindow(sid, messages, root, stick);
-  const items = messages.slice(first).map((message, i) => ({ message, index: first + i })).filter(({ message }) =>
-    message.role === 'user' ? !!(message.text || message.partial) : message.role === 'assistant' && !!(message.turns?.length || message.partial));
+  const root = useRef<HTMLDivElement>(null), stick = useRef(position.current?.stick ?? true);
+  const { first, end, earlier, before, after } = useMessageWindow(sid, messages, root, stick, position);
+  const items = messages.slice(first, end).map((message, i) => ({ message, index: first + i }));
   const runs = items.filter(({ message }) => message.role === 'assistant');
   const tail = runs.at(-1)?.message, steps = tail?.turns?.length ?? 0;
   const pin = () => {
@@ -586,20 +587,23 @@ function ProcessHistory({ sid, messages }: { sid: string; messages: Message[] })
   let run = messages.slice(0, first).filter(m => m.role === 'assistant' && (m.stats?.steps ?? m.turns?.length)).length;
   return <div className="gah-proc" ref={root}>
     {earlier}
+    {before}
     {items.map(({ message, index }) => {
-      if (message.role !== 'assistant') {
-        const text = message.text ?? '';
-        return <details key={index} className="gah-proc-event">
+      const text = message.text ?? '';
+      const event = message.role === 'user' && (text || message.partial);
+      const process = message.role === 'assistant' && (message.turns?.length || message.partial);
+      if (process) run++;
+      return <div key={index} className="gah-history-row" data-message-index={index}>
+        {event ? <details className="gah-proc-event">
           <summary><span className="gah-proc-event-tag">{notice(message)?.label ?? eventLabel(message)}</span><span className="gah-proc-event-text">{text.replace(/\s+/g, ' ').trim().slice(0, 240)}</span></summary>
           <div className="gah-proc-event-body">{text}</div>
-        </details>;
-      }
-      run += 1;
-      return <section key={index} className="gah-proc-run">
-        <div className="gah-proc-head">{message.status === 'running' ? T('\u540e\u53f0\u5de5\u4f5c\u4e2d', 'Working') : `${T('\u7b2c ', 'Run ')}${run}${T(' \u8f6e', '')}`} · {message.turns?.length ?? 0}{T(' \u6b65', ' steps')}</div>
-        <ProcessLog message={message} />
-      </section>;
+        </details> : process ? <section className="gah-proc-run">
+          <div className="gah-proc-head">{message.status === 'running' ? T('\u540e\u53f0\u5de5\u4f5c\u4e2d', 'Working') : `${T('\u7b2c ', 'Run ')}${run}${T(' \u8f6e', '')}`} · {message.turns?.length ?? 0}{T(' \u6b65', ' steps')}</div>
+          <ProcessLog message={message} />
+        </section> : null}
+      </div>;
     })}
+    {after}
   </div>;
 }
 
@@ -607,9 +611,10 @@ function ConductorProcessView({ api }: { api: PluginAPI }) {
   const { state } = useHost();
   const conductor = (state as unknown as { conductor?: Conductor }).conductor;
   const sid = state.session_id;
+  const position = useMemo(() => createRef<MessageWindowPosition>(), [sid]);
   if (!sid || !conductor?.enabled?.includes(sid)) return null;
   return <ViewPanel api={api} label={T('指挥家执行过程', 'Conductor execution process')} order={5} className="gah-proc-view">
-    <ProcessHistory key={sid} sid={sid} messages={state.messages ?? []} />
+    <ProcessHistory key={sid} sid={sid} messages={state.messages ?? []} position={position} />
   </ViewPanel>;
 }
 

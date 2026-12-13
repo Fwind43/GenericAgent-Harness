@@ -201,21 +201,23 @@
       const sid = state.session_id;
       if (!thread || !sid) return;
       const paint = () => {
-        var _a3;
         observer.disconnect();
         const busy = state.running || pending.has(sid);
-        const nodes = Array.from(thread.children).filter((node) => node.classList.contains("msg"));
+        const nodes = thread.querySelectorAll(":scope > .msg, :scope > .gah-history-row > .msg");
         const offset = Math.max(0, state.messages.length - nodes.length);
-        let lastUser = -1;
-        for (let i = offset - 1; i >= 0; i--) if (((_a3 = state.messages[i]) == null ? void 0 : _a3.role) === "user") {
-          lastUser = i;
-          break;
-        }
+        let lastUser = -1, previous = -1;
         nodes.forEach((node, position) => {
-          var _a4, _b2, _c;
-          const index = offset + position;
-          (_a4 = node.querySelector(":scope > .gah-wl-bar")) == null ? void 0 : _a4.remove();
-          (_b2 = node.querySelector(".gah-wl-branch")) == null ? void 0 : _b2.remove();
+          var _a3, _b2, _c, _d, _e;
+          const index = Number(((_a3 = node.parentElement) == null ? void 0 : _a3.dataset.messageIndex) ?? offset + position);
+          for (let i = index - 1; i > previous; i--) {
+            if (((_b2 = state.messages[i]) == null ? void 0 : _b2.role) === "user") {
+              lastUser = i;
+              break;
+            }
+          }
+          previous = index;
+          (_c = node.querySelector(":scope > .gah-wl-bar")) == null ? void 0 : _c.remove();
+          (_d = node.querySelector(".gah-wl-branch")) == null ? void 0 : _d.remove();
           const message = state.messages[index];
           const mine = !!editing && editing.sid === sid && editing.index === index && (message == null ? void 0 : message.role) === "user";
           const open = node.querySelector(":scope > .gah-wl-edit");
@@ -227,7 +229,7 @@
           if (!mine && open) open.remove();
           node.classList.toggle("gah-wl-editing", mine);
           if (mine && editing) {
-            if (open) (_c = open.gahSync) == null ? void 0 : _c.call(open, busy);
+            if (open) (_e = open.gahSync) == null ? void 0 : _e.call(open, busy);
             else node.append(editor(api, editing, busy));
           }
           if ((message == null ? void 0 : message.role) === "assistant" && lastUser >= 0 && !state.running) {

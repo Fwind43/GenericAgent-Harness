@@ -54,6 +54,8 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 from ga_harness import model_keys, paths, presets, uploads
+from ga_harness.message_summary import (OUTLINE_TEXT, SnapshotTail, clip_outline as _clip_outline,
+                                        page_stub as _page_stub, text_digest as _text_digest)
 from ga_harness.sessions import EFFORTS, apply_effort
 from ga_harness.startup import progress
 
@@ -198,12 +200,6 @@ def _slim_message(message, *, keep_text=False):
     return out
 
 
-def _text_digest(message):
-    text = message.get("text")
-    if isinstance(text, str):
-        return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
-
-
 def _page_message(message, *, keep_text=False):
     """Hash the original text, even if the wire copy elides a duplicate reply."""
     slim = _slim_message(message, keep_text=keep_text)
@@ -223,15 +219,11 @@ def _slim_messages(messages, *, keep_text=False):
 # In addition to the item cap (MESSAGES_FULL_TAIL), snapshots enforce a per-message and total
 # byte budget so a burst of huge replies cannot stall remote /api/state or select transfers.
 MESSAGES_FULL_TAIL = 12
+SNAPSHOT_TAIL = SnapshotTail(MESSAGES_FULL_TAIL)
 MESSAGES_FULL_BYTES = 256 * 1024
 MESSAGE_FULL_MAX_BYTES = 128 * 1024
-OUTLINE_TEXT = 200
 MESSAGES_PAGE_MAX = 200
 MESSAGES_FULL_TEXT_MAX = 10
-
-
-def _clip_outline(text):
-    return text[:OUTLINE_TEXT] if isinstance(text, str) and len(text) > OUTLINE_TEXT else text
 
 
 def _json_bytes(obj):
@@ -273,54 +265,6 @@ def _outline_message(message):
         out["turns"] = [_outline_turn(t) for t in message["turns"]]
     if message.get("role") == "assistant":
         out["text"] = _clip_outline(message.get("text"))
-    return out
-
-
-def _page_stub(message):
-    """Keep absolute message positions and totals without transferring historical turns."""
-    if not isinstance(message, dict) or message.get("status") == "running":
-        return message
-    out = {k: message[k] for k in ("role", "run_id", "created_at", "status", "source", "model")
-           if k in message}
-    out.update(partial=True, page_stub=True)
-    for key in ("text", "error"):
-        if key in message:
-            out[key] = _clip_outline(message[key])
-    # A head still has the complete text. Use it to identify user messages whose
-    # previews may be identical, including old transcripts without created_at.
-    if (digest := _text_digest(message)) is not None:
-        out["text_digest"] = digest
-    if message.get("role") != "assistant":
-        return out
-    stats = dict(steps=0, llm=0, tools=0, ttft=0, ttft_n=0,
-                 gen_out=0, gen_sec=0, input=0, output=0, cached=0, usage_seen=False)
-    turns = message.get("turns") or []
-    stats["steps"] = len(turns)
-    turn_usage = False
-    for turn in turns:
-        if not isinstance(turn, dict):
-            continue
-        stats["tools"] += sum(tool.get("seconds") or 0 for tool in turn.get("tools", []) if isinstance(tool, dict))
-        timing = turn.get("llm") or {}
-        seconds, first = timing.get("seconds") or 0, timing.get("ttft")
-        stats["llm"] += seconds
-        if isinstance(first, (int, float)):
-            stats["ttft"] += first
-            stats["ttft_n"] += 1
-        usage = turn.get("usage")
-        if isinstance(usage, dict):
-            turn_usage = stats["usage_seen"] = True
-            for target, source in (("input", "input"), ("output", "output"), ("cached", "cache_read")):
-                stats[target] += usage.get(source) or 0
-            generated = seconds - (first if isinstance(first, (int, float)) else 0)
-            if seconds > 0 and generated > 0:
-                stats["gen_out"] += usage.get("output") or 0
-                stats["gen_sec"] += generated
-    if not turn_usage and isinstance(message.get("usage"), dict):
-        stats["usage_seen"] = True
-        for target, source in (("input", "input"), ("output", "output"), ("cached", "cache_read")):
-            stats[target] += message["usage"].get(source) or 0
-    out["stats"] = stats
     return out
 
 
@@ -762,9 +706,9 @@ class WebFrontend:
         self.runs = ctx.get("runs")
         self.models = ctx.get("models")
         self.plugins = ctx.get("plugin.manager")
-        self.MESSAGES_FULL_TAIL = MESSAGES_FULL_TAIL
+        self.SNAPSHOT_TAIL = SNAPSHOT_TAIL
         self.messages = (
-            self.sessions.current(tail=MESSAGES_FULL_TAIL if self.runs else None)["messages"]
+            self.sessions.current(tail=SNAPSHOT_TAIL if self.runs else None)["messages"]
             if self.sessions else []
         )
         self.persistence_error = None
@@ -878,7 +822,7 @@ class WebFrontend:
                             and "messages" in row and "state" in row):
                         selected = row
                     else:
-                        selected = self.sessions.current(tail=MESSAGES_FULL_TAIL)
+                        selected = self.sessions.current(tail=SNAPSHOT_TAIL)
                     messages, selected_state = selected["messages"], selected["state"]
                 private_messages = True
                 data.update(session_id=selected["id"], messages=messages,
@@ -985,7 +929,7 @@ class WebFrontend:
                     body.get("action"), body.get("id"), body.get("title"),
                     workspace=body.get("workspace"), project_id=body.get("project_id"),
                     parent_id=body.get("parent_id"),
-                    tail=MESSAGES_FULL_TAIL if self.runs else None)
+                    tail=SNAPSHOT_TAIL if self.runs else None)
                 self.messages = selected["messages"]
                 self.persistence_error = None
                 snap = self.snapshot(selected)

@@ -3,7 +3,8 @@ import { T } from './i18n';
 import { host } from './store';
 import type { Message } from './types';
 
-const PAGE = 12;
+const PAGE = 12, WINDOW = PAGE * 3, ESTIMATE = 160;
+const ROW = '.gah-history-row[data-message-index]';
 
 function scrollBox(root: HTMLElement | null) {
   for (let node = root; node; node = node.parentElement) {
@@ -12,87 +13,181 @@ function scrollBox(root: HTMLElement | null) {
   return null;
 }
 
-/** Chat and process history share the page cache, but scroll independently. */
+type Window = { sid: string | undefined; low: number; first: number; end: number };
+type Anchor = { index: number; top: number };
+export type MessageWindowPosition = {
+  win: Window; anchor: Anchor | null; heights: Map<number, number>; stick: boolean;
+};
+
+/** Shared message cache, independent measured windows for chat and process history. */
 export function useMessageWindow(
   sid: string | undefined, messages: Message[], root: RefObject<HTMLElement | null>, stick: RefObject<boolean>,
+  position?: RefObject<MessageWindowPosition | null>,
 ) {
-  // Pin the first absolute index so incoming messages don't evict rows being read.
   const tail = Math.max(0, messages.length - PAGE);
-  const [win, setWin] = useState<{ sid: typeof sid; first: number }>();
+  const saved = position?.current?.win.sid === sid ? position?.current : null;
+  const [win, setWin] = useState<Window | undefined>(saved?.win);
   const [loading, setLoading] = useState(false);
-  const first = win && win.sid === sid ? Math.min(win.first, tail) : tail;
+  const current = win?.sid === sid ? win : undefined;
+  const low = current ? Math.min(current.low, tail) : tail;
+  const small = messages.length - low <= WINDOW;
+  const first = small ? low : Math.max(low, Math.min(current?.first ?? tail, messages.length - WINDOW));
+  const end = small ? messages.length : Math.min(messages.length, first + WINDOW);
+  const heights = useRef(saved?.heights ?? new Map<number, number>());
   const pending = useRef<AbortController | null>(null);
-  const anchor = useRef<{ height: number; top: number } | null>(null);
+  const anchor = useRef<Anchor | null>(saved?.anchor ?? null);
+  const previousSid = useRef(sid);
+  if (previousSid.current !== sid) {
+    previousSid.current = sid;
+    heights.current.clear();
+    anchor.current = null;
+  }
+  const size = (index: number) => heights.current.get(index) ?? ESTIMATE;
+  let beforeHeight = 0, afterHeight = 0;
+  for (let i = low; i < first; i++) beforeHeight += size(i);
+  for (let i = end; i < messages.length; i++) afterHeight += size(i);
+
+  const saveAnchor = useCallback(() => {
+    const box = scrollBox(root.current);
+    if (!box?.clientHeight) return;
+    const top = box.getBoundingClientRect().top;
+    const row = Array.from(root.current?.querySelectorAll<HTMLElement>(ROW) ?? []).find(el => {
+      const rect = el.getBoundingClientRect();
+      return rect.height > 0 && rect.bottom > top;
+    });
+    anchor.current = row ? { index: Number(row.dataset.messageIndex), top: row.getBoundingClientRect().top - top } : null;
+  }, [root]);
+
+  const measure = useCallback(() => {
+    const box = scrollBox(root.current);
+    if (!box?.clientHeight) return;
+    for (const row of root.current?.querySelectorAll<HTMLElement>(ROW) ?? []) {
+      heights.current.set(Number(row.dataset.messageIndex), row.getBoundingClientRect().height);
+    }
+    if (stick.current) box.scrollTop = box.scrollHeight;
+    else if (anchor.current) {
+      const row = root.current?.querySelector<HTMLElement>(`${ROW}[data-message-index="${anchor.current.index}"]`);
+      if (row) box.scrollTop += row.getBoundingClientRect().top - box.getBoundingClientRect().top - anchor.current.top;
+    }
+    saveAnchor();
+  }, [root, stick, saveAnchor]);
 
   useLayoutEffect(() => {
-    if (!messages.length) setWin(undefined);
-    else if (!win || win.sid !== sid || win.first !== first) setWin({ sid, first });
-  }, [sid, messages.length, first, win]);
+    if (!messages.length) { heights.current.clear(); setWin(undefined); }
+    else if (!win || win.sid !== sid || win.low !== low || win.first !== first || win.end !== end) {
+      setWin({ sid, low, first, end });
+    }
+  }, [sid, messages.length, low, first, end, win]);
 
   useLayoutEffect(() => {
     setLoading(false);
-    return () => {
-      pending.current?.abort();
-      pending.current = null;
-      anchor.current = null;
-    };
+    return () => { pending.current?.abort(); pending.current = null; };
   }, [sid]);
 
   const loadEarlier = useCallback(async () => {
-    if (!first || pending.current || host.getSnapshot().switchingSession) return;
+    if (!low || pending.current || host.getSnapshot().switchingSession) return;
     const task = pending.current = new AbortController();
     setLoading(true);
-    const start = Math.max(0, first - PAGE);
-    const ok = await host.loadMessages(start, first);
+    const start = Math.max(0, low - PAGE);
+    const ok = await host.loadMessages(start, low);
     if (task.signal.aborted) return;
     pending.current = null;
     setLoading(false);
     const { state, switchingSession } = host.getSnapshot();
-    if (!ok || switchingSession || state.session_id !== sid || state.messages.length < first) return;
-    // Measure after the request: the reader may have moved while the page was in flight.
-    const box = scrollBox(root.current);
-    if (box?.clientHeight) {
-      stick.current = false;
-      anchor.current = { height: box.scrollHeight, top: box.scrollTop };
-    }
-    setWin({ sid, first: start });
-  }, [first, root, sid, stick]);
+    if (!ok || switchingSession || state.session_id !== sid || state.messages.length < low) return;
+    // The reader may have scrolled while the page request was in flight.
+    saveAnchor();
+    stick.current = false;
+    setWin({ sid, low: start, first: start, end: Math.min(state.messages.length, start + WINDOW) });
+  }, [low, sid, stick, saveAnchor]);
 
+  const jump = useCallback(async (index: number) => {
+    if (host.getSnapshot().switchingSession) return;
+    pending.current?.abort();
+    const task = pending.current = new AbortController();
+    const start = Math.max(0, index - PAGE), stop = Math.min(messages.length, start + WINDOW);
+    setLoading(true);
+    const ok = await host.loadMessages(start, stop);
+    if (task.signal.aborted) return;
+    pending.current = null;
+    setLoading(false);
+    if (!ok || host.getSnapshot().state.session_id !== sid || host.getSnapshot().switchingSession) return;
+    stick.current = false;
+    anchor.current = { index, top: 16 };
+    setWin({ sid, low: Math.min(low, start), first: start, end: stop });
+  }, [messages.length, sid, low, stick]);
+
+  // ViewPanel unmounts inactive children. Keep only the reader's position in the parent.
   useLayoutEffect(() => {
-    const saved = anchor.current;
-    if (!saved) return;
-    anchor.current = null;
-    const box = scrollBox(root.current);
-    if (box) box.scrollTop = saved.top + box.scrollHeight - saved.height;
-  }, [win, root]);
-
-  useEffect(() => {
-    const box = scrollBox(root.current);
-    if (!box || !first) return;
-    let previous = box.scrollTop;
-    const onScroll = () => {
-      const top = box.scrollTop;
-      if (box.clientHeight && top < previous && top <= 96) void loadEarlier();
-      previous = top;
+    if (!position) return;
+    return () => {
+      position.current = { win: { sid, low, first, end }, anchor: anchor.current, heights: heights.current, stick: stick.current };
     };
-    box.addEventListener('scroll', onScroll, { passive: true });
-    return () => box.removeEventListener('scroll', onScroll);
-  }, [first, loadEarlier, root]);
+  }, [position, sid, low, first, end, stick]);
 
-  // A large recent reply can also exceed the server's inline byte budget.
+  useLayoutEffect(measure, [measure, messages, first, end, low, win]);
+
   useEffect(() => {
-    for (let end = messages.length; end > first;) {
-      if (!messages[end - 1]?.partial) { end--; continue; }
-      let start = end - 1;
-      while (start > first && end - start < PAGE && messages[start - 1]?.partial) start--;
-      void host.loadMessages(start, end);
-      end = start;
-    }
-  }, [first, messages]);
+    const box = scrollBox(root.current);
+    if (!box) return;
+    // Explicit anchors also cover resizing and content that expands above the viewport.
+    const oldAnchor = box.style.overflowAnchor;
+    box.style.overflowAnchor = 'none';
+    let frame = 0, previous = box.scrollTop;
+    const update = () => {
+      frame = 0;
+      if (!box.clientHeight || host.getSnapshot().switchingSession) return;
+      const spacer = root.current?.querySelector<HTMLElement>('[data-history-before]');
+      if (!spacer) return;
+      const origin = spacer.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop;
+      const y = Math.max(0, box.scrollTop - origin);
+      let index = low, height = 0;
+      while (index < messages.length && height + (heights.current.get(index) ?? ESTIMATE) <= y) {
+        height += heights.current.get(index) ?? ESTIMATE;
+        index++;
+      }
+      const start = Math.max(low, Math.min(index - PAGE, messages.length - WINDOW));
+      if (start !== first) {
+        saveAnchor();
+        setWin({ sid, low, first: start, end: Math.min(messages.length, start + WINDOW) });
+      }
+    };
+    const schedule = () => { if (!frame) frame = requestAnimationFrame(update); };
+    const onScroll = () => {
+      if (!box.clientHeight) return;
+      saveAnchor();
+      if (box.scrollTop < previous && box.scrollTop <= 96) void loadEarlier();
+      previous = box.scrollTop;
+      schedule();
+    };
+    const observer = new ResizeObserver(() => { measure(); schedule(); });
+    observer.observe(box);
+    for (const row of root.current?.querySelectorAll<HTMLElement>(ROW) ?? []) observer.observe(row);
+    box.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      observer.disconnect();
+      box.removeEventListener('scroll', onScroll);
+      cancelAnimationFrame(frame);
+      box.style.overflowAnchor = oldAnchor;
+    };
+  }, [sid, low, first, end, messages.length, root, measure, saveAnchor, loadEarlier]);
 
-  const count = Math.min(first, PAGE);
-  const earlier = first > 0 && <button type="button" className="gah-load-earlier" disabled={loading} onClick={loadEarlier}>
-    {loading ? T('正在加载…', 'Loading…') : T(`显示更早的 ${count} 条消息（还有 ${first} 条）`, `Show ${count} earlier messages (${first} hidden)`)}
+  // Only mounted rows need their full bodies, including recent replies over the inline budget.
+  useEffect(() => {
+    for (let stop = end; stop > first;) {
+      if (!messages[stop - 1]?.partial) { stop--; continue; }
+      let start = stop - 1;
+      while (start > first && stop - start < PAGE && messages[start - 1]?.partial) start--;
+      void host.loadMessages(start, stop);
+      stop = start;
+    }
+  }, [first, end, messages]);
+
+  const count = Math.min(low, PAGE);
+  const earlier = low > 0 && <button type="button" className="gah-load-earlier" disabled={loading} onClick={loadEarlier}>
+    {loading ? T('正在加载…', 'Loading…') : T(`显示更早的 ${count} 条消息（还有 ${low} 条）`, `Show ${count} earlier messages (${low} hidden)`)}
   </button>;
-  return { first, earlier };
+  const before = <div className="gah-history-spacer" data-history-before="" aria-hidden="true" style={{ height: beforeHeight }} />;
+  const after = <div className="gah-history-spacer" aria-hidden="true" style={{ height: afterHeight }} />;
+  return { first, end, earlier, before, after, jump };
 }

@@ -14,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from . import model_keys, startup
+from .message_summary import SnapshotTail, page_stub
 
 log = logging.getLogger(__name__)
 
@@ -259,6 +260,9 @@ class Sessions:
             if "head" not in msg_columns:
                 db.execute("ALTER TABLE session_messages ADD COLUMN head TEXT")
             db.execute("CREATE INDEX IF NOT EXISTS session_message_digest ON session_messages (session_id, idx, digest)")
+            # Keep history previews on separate pages from large tool results and full texts.
+            db.execute("CREATE TABLE IF NOT EXISTS session_previews (session_id TEXT NOT NULL, idx INTEGER NOT NULL,"
+                       " digest BLOB NOT NULL, preview TEXT NOT NULL, PRIMARY KEY (session_id, idx)) WITHOUT ROWID")
             db.execute("CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, title TEXT NOT NULL, updated REAL NOT NULL, messages TEXT NOT NULL, state TEXT NOT NULL, deleted INTEGER NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             columns = {r[1] for r in db.execute("PRAGMA table_info(sessions)")}
@@ -295,7 +299,7 @@ class Sessions:
             self._recover(db)
         self._compact()
         self._ready = True
-        restore(self.agent, self.current()["state"])
+        restore(self.agent, self.state_of(self.current(light=True)["id"]))
 
     # Encodings of a "running" status: json.dumps' default separators, plus compact JSON.
     _RUNNING_TOKENS = ('"status": "running"', '"status":"running"')
@@ -481,8 +485,44 @@ class Sessions:
                     )
         return "[" + ",".join(r[0] for r in rows) + "]"
 
+    @staticmethod
+    def _preview(message):
+        return json.dumps(page_stub(message), ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+
+    _UPSERT_PREVIEW = "INSERT OR REPLACE INTO session_previews (session_id,idx,digest,preview) VALUES (?,?,?,?)"
+
+    @classmethod
+    def _snapshot(cls, db, sid, keep):
+        # This index covers the history scan. Check digests too: older applications
+        # sharing a database can rewrite a branch without updating its previews.
+        last = db.execute("SELECT MAX(idx) FROM session_messages WHERE session_id=?", (sid,)).fetchone()[0]
+        if last is None:
+            return []
+        cut = max(0, last + 1 - max(0, keep))
+        parts, missing = [], []
+        for idx, digest, preview in db.execute(
+            "SELECT m.idx,m.digest,p.preview FROM session_messages AS m INDEXED BY session_message_digest "
+            "LEFT JOIN session_previews AS p ON p.session_id=m.session_id AND p.idx=m.idx AND p.digest=m.digest "
+            "WHERE m.session_id=? AND m.idx<? ORDER BY m.idx", (sid, cut)
+        ):
+            if preview is None:
+                # Backfill only this conversation, once, without decoding old tool output.
+                raw = db.execute("SELECT COALESCE(head,body) FROM session_messages WHERE session_id=? AND idx=?",
+                                 (sid, idx)).fetchone()[0]
+                preview = cls._preview(json.loads(raw))
+                missing.append((sid, idx, digest, preview))
+            parts.append(preview)
+        if missing:
+            db.executemany(cls._UPSERT_PREVIEW, missing)
+        parts.extend(row[0] for row in db.execute(
+            "SELECT body FROM session_messages WHERE session_id=? AND idx>=? ORDER BY idx", (sid, cut)
+        ))
+        return json.loads("[" + ",".join(parts) + "]")
+
     @classmethod
     def _load(cls, db, sid, legacy=None, *, tail=None):
+        if isinstance(tail, SnapshotTail) and legacy == "":
+            return cls._snapshot(db, sid, tail.size)
         return json.loads(cls._joined(db, sid, legacy, tail=tail))
 
     @classmethod
@@ -511,8 +551,13 @@ class Sessions:
                 "INSERT OR REPLACE INTO session_messages (session_id,idx,digest,body,head) VALUES (?,?,?,?,?)",
                 rows,
             )
+            db.executemany(cls._UPSERT_PREVIEW, (
+                (sid, i, digest, cls._preview(messages[i] if messages is not None else json.loads(head or body)))
+                for _, i, digest, body, head in rows
+            ))
         if old and max(old) >= len(bodies):
             db.execute("DELETE FROM session_messages WHERE session_id=? AND idx>=?", (sid, len(bodies)))
+            db.execute("DELETE FROM session_previews WHERE session_id=? AND idx>=?", (sid, len(bodies)))
         db.execute("UPDATE sessions SET messages='' WHERE id=? AND messages<>''", (sid,))
         if messages is not None:
             live = int(has_running(messages))

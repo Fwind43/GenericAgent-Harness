@@ -116,7 +116,7 @@ export function App() {
   // Only gates hint vs. stats bar: recompute when the transcript changes, not on every keystroke.
   const hasStats = useMemo(() => sessionStats(state.messages ?? []).length > 0, [state.messages]);
   // Render only the newest messages; switching to a long session otherwise mounts every turn at once.
-  const { first, earlier } = useMessageWindow(state.session_id, state.messages, scroll, stick);
+  const { first, end, earlier, before, after, jump } = useMessageWindow(state.session_id, state.messages, scroll, stick);
   // Repeated failures in a row collapse into the last one; a run is keyed by where it starts.
   const runs = useMemo(() => failureRuns(state.messages ?? [], isHiddenMessage), [state.messages]);
   const [openRuns, setOpenRuns] = useState<string[]>([]);
@@ -374,9 +374,22 @@ export function App() {
         sessions={state.sessions} />}
       <main id="scroll" ref={scroll} className={switching ? undefined : 'gah-session-ready'} hidden={!!page || view !== CHAT_VIEW || switching} inert={switching} aria-busy={switching} onScroll={() => { const node = scroll.current; if (node && !host.getSnapshot().switchingSession) stick.current = node.scrollHeight - node.scrollTop - node.clientHeight < 100; }}>
         {earlier}
-        <div id="thread">{state.messages.length ? state.messages.slice(first).map((message, i) => { const index = first + i, run = runs.get(index), foldKey = run ? `${state.session_id ?? ''}:${run.first}` : undefined, foldOpen = !!foldKey && openRuns.includes(foldKey); return <ChatMessage key={`${state.session_id ?? ''}:${index}`} message={message} index={index} last={index === state.messages.length - 1} foldKey={foldKey} foldCount={run && index === run.last ? run.size - 1 : 0} foldOpen={foldOpen} foldHidden={!!run && index !== run.last && !foldOpen} onFold={toggleRun} />; }) : <EmptyState />}</div>
+        <div id="thread">
+          {before}
+          {state.messages.length ? state.messages.slice(first, end).map((message, i) => {
+            const index = first + i, run = runs.get(index);
+            const foldKey = run ? `${state.session_id ?? ''}:${run.first}` : undefined;
+            const foldOpen = !!foldKey && openRuns.includes(foldKey);
+            return <div className="gah-history-row" data-message-index={index} key={`${state.session_id ?? ''}:${index}`}>
+              <ChatMessage message={message} index={index} last={index === state.messages.length - 1}
+                foldKey={foldKey} foldCount={run && index === run.last ? run.size - 1 : 0} foldOpen={foldOpen}
+                foldHidden={!!run && index !== run.last && !foldOpen} onFold={toggleRun} />
+            </div>;
+          }) : <EmptyState />}
+          {after}
+        </div>
       </main>
-      {!page && !switching && view === CHAT_VIEW && <MessageNav messages={state.messages} scroll={scroll} offset={first} />}
+      {!page && !switching && view === CHAT_VIEW && <MessageNav messages={state.messages} scroll={scroll} first={first} jump={jump} />}
       {!page && !switching && view === CHAT_VIEW && <ScrollBottom scroll={scroll} stick={stick} deps={[state.messages, state.session_id]} />}
       <div className={'gah-view-area' + (switching ? '' : ' gah-session-ready')} hidden={!!page || view === CHAT_VIEW || switching} inert={switching}><Slot name="view" /></div>
       <div className="gah-page-area" hidden={!page}><Slot name="page" /></div>
