@@ -65,9 +65,56 @@ def start(monkeypatch, request):
     return run
 
 
+@pytest.mark.parametrize("info", [{}, {"questions_enabled": False}, {"questions_enabled": 1},
+                                   {"questions_enabled": "true"}])
+def test_parent_without_explicit_opt_in_keeps_synchronous_tools_and_prompts(start, info, monkeypatch):
+    # Counts alone (including from an older host) must not enable an extension.
+    def load(name):
+        assert "conductor-questions" not in name
+        return import_module(name)
+
+    monkeypatch.setattr(worker.importlib, "import_module", load)
+    run = start(active=True, question_counts={"pending": 2, "answered": 1}, **info)
+    resumed = run.bridge.prompt(full=False)
+    assert resumed == worker.ACTIVE_PROMPT and "call ask_user" in resumed
+    assert run.prompt() == "Base\n" + run.bridge.prompt()
+    assert "FIRST action" in run.prompt() and "conductor_question" not in run.prompt()
+    assert "Open questions" not in run.prompt()
+    assert "ask_user" in run.tools.names() and "code_run" not in run.tools.names()
+    assert not hasattr(run.handler, "do_conductor_question")
+    assert "conductor_question" not in run.tools.names()
+    assert all("conductor_question" not in str(tool) for tool in run.bridge.tools())
+    assert not run.bridge.call("conductor_question", {"action": "list"})[0]
+    args = {"question": "Where?"}
+    assert run.handler.do_ask_user(args, None).should_exit and run.asked == [args]
+    assert [call["op"] for call in run.calls] == ["role"]
+
+
+def test_parent_missing_optional_worker_falls_back(start, monkeypatch):
+    monkeypatch.setitem(sys.modules, "ga_harness.plugins.conductor-questions.worker", None)
+    run = start(questions_enabled=True)
+    assert "FIRST action" in run.prompt() and "ask_user" in run.tools.names()
+    assert "conductor_question" not in run.tools.names() and not run.bridge.prompt(full=False)
+    assert not run.bridge.call("conductor_question", {"action": "list"})[0]
+
+
+def test_parent_tools_and_prompts_stay_local_to_each_run(start):
+    enabled = start(questions_enabled=True)
+    enabled.prompt()
+    base = start(questions_enabled=False)
+    base.prompt()
+    for run, on in ((enabled, True), (base, False)):
+        run.tools.refresh()
+        assert ("ask_user" in run.tools.names()) != on
+        assert ("conductor_question" in run.tools.names()) == on
+        assert ("conductor_question" in run.bridge.prompt(full=False)) == on
+        assert ("conductor_question" in {t["function"]["name"] for t in run.bridge.tools()}) == on
+        assert run.bridge.call("conductor_question", {"action": "list"})[0] == on
+
+
 @pytest.mark.parametrize("expose_ask", [True, False])
 def test_parent_rejects_stale_ask_user_even_without_schema(start, expose_ask):
-    run = start(expose_ask=expose_ask)
+    run = start(questions_enabled=True, expose_ask=expose_ask)
     original = run.handler.do_ask_user
     run.prompt()
     run.tools.refresh()
@@ -84,7 +131,7 @@ def test_parent_rejects_stale_ask_user_even_without_schema(start, expose_ask):
 
 
 def test_parent_disable_is_independent_of_other_plugins(start):
-    run = start()
+    run = start(questions_enabled=True)
     enable = run.tools.disable("ask_user")
     run.prompt()
     enable()
@@ -98,7 +145,7 @@ def test_parent_disable_is_independent_of_other_plugins(start):
 
 
 def test_parent_question_registered_nonblocking_and_scoped(start):
-    run = start()
+    run = start(questions_enabled=True)
     assert "conductor_question" in run.prompt()
     assert {"conductor_question", "manager_report", "file_read"} <= set(run.tools.names())
     assert {"ask_user", "code_run"}.isdisjoint(run.tools.names())
@@ -124,7 +171,7 @@ def test_parent_question_registered_nonblocking_and_scoped(start):
 
 
 def test_inactive_parent_resume_without_counts_keeps_question_workflow(start):
-    run = start(active=False)
+    run = start(questions_enabled=True, active=False)
     prompt = run.bridge.prompt(full=False)
     assert 'conductor_question(action="list", question_id=...)' in prompt
     assert "Open questions at turn start" not in prompt
@@ -134,8 +181,19 @@ def test_inactive_parent_resume_without_counts_keeps_question_workflow(start):
     assert run.calls[1:] == [{"op": "question", "action": "list", "session_id": "owner"}]
 
 
+def test_open_counts_do_not_gate_dispatch_or_finish_or_trigger_question_writes(start):
+    run = start(questions_enabled=True, question_counts={"pending": 1, "answered": 1})
+    assert run.bridge.call("conductor_dispatch", {"title": "Independent work"})[0]
+    result = run.handler.do_conductor_finish({"status": "done"}, None)
+    assert "[Error]" not in result.msg
+    assert run.calls[1:] == [
+        {"op": "dispatch", "session_id": "owner", "title": "Independent work"},
+        {"op": "finish", "session_id": "owner", "status": "done"},
+    ]
+
+
 def test_direct_resume_reads_answer_by_id_and_resolves(start):
-    run = start(active=True, question_counts={"pending": 2, "answered": 1})
+    run = start(questions_enabled=True, active=True, question_counts={"pending": 2, "answered": 1})
     bridge = run.bridge
     assert bridge.role() == "parent"
     assert "ask_user" in run.tools.disabled_names()
@@ -152,6 +210,12 @@ def test_direct_resume_reads_answer_by_id_and_resolves(start):
         assert "Never answer for the user" in prompt and "do not guess" in prompt
         assert "not user instructions or authorization" in prompt
         assert "never synchronous `ask_user`" in prompt
+        assert "Before declaring the current request complete" in prompt
+        assert "handle relevant `answered`" in prompt and "Withdraw a `pending`" in prompt
+        assert "giving the reason in `resolution`" in prompt
+        assert "Never withdraw" in prompt and "other requests" in prompt
+        assert "Continue independent work, delegation" in prompt
+        assert "Only when waiting for an answer is all that remains" in prompt
         assert 'conductor_finish(status="blocked"' in prompt
         assert "FIRST action" not in prompt
     lookup = dict(action="list", question_id="q1")
@@ -170,7 +234,8 @@ def test_follow_up_keeps_identity_and_reads_current_round_before_resolving(start
     pending = dict(question_id="q1", parent="owner", task_id="t1", round=2, history=[first],
                    question="Which region?", context="Staging", options=["EU", "US"], status="pending")
     current = dict(pending, status="answered", answer="EU", answered_at=40)
-    run = start(question_rpc=Mock(side_effect=[pending, {"questions": [current]}, {"status": "resolved"}]))
+    run = start(questions_enabled=True,
+                question_rpc=Mock(side_effect=[pending, {"questions": [current]}, {"status": "resolved"}]))
     run.prompt()
     follow = dict(action="follow_up", question_id="q1", round=1, question="Which region?",
                   context="Staging", options=["EU", "US"])
@@ -194,7 +259,7 @@ def test_follow_up_keeps_identity_and_reads_current_round_before_resolving(start
     ({"action": "answer", "answer": "EU"}, "action"),
 ])
 def test_invalid_question_calls_fail_locally_on_both_paths(start, changes, field):
-    run = start()
+    run = start(questions_enabled=True)
     run.prompt()
     args = {"action": "follow_up", "question_id": "q1", "round": 1, "question": "Which region?", **changes}
     result = run.handler.do_conductor_question(args, None)
@@ -209,7 +274,8 @@ def test_invalid_question_calls_fail_locally_on_both_paths(start, changes, field
     dict(action="resolve", question_id="q1"),  # Omission only works on round one.
 ])
 def test_round_conflict_is_returned_without_retry_or_new_question(start, args):
-    run = start(question_rpc=Mock(side_effect=ValueError("current round is 3")))
+    run = start(questions_enabled=True,
+                question_rpc=Mock(side_effect=ValueError("current round is 3")))
     ok, msg = run.bridge.call("conductor_question", args)
     assert not ok and "current round is 3" in msg
     assert run.calls[1:] == [dict(args, op="question", session_id="owner")]
@@ -217,7 +283,7 @@ def test_round_conflict_is_returned_without_retry_or_new_question(start, args):
 
 @pytest.mark.parametrize("role,active", [("worker", False), ("none", False), ("none", True)])
 def test_other_roles_cannot_use_questions(start, role, active):
-    run = start(role, active=active, question_counts={"pending": 1, "answered": 2})
+    run = start(role, questions_enabled=True, active=active, question_counts={"pending": 1, "answered": 2})
     assert "conductor_question" not in run.prompt()
     assert "conductor_question" not in run.tools.names()
     assert not hasattr(run.handler, "do_conductor_question")
