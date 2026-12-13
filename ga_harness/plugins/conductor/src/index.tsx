@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { host, useHost, T, defineReact, pages, ProcessLog, ViewPanel, type HostState, type Message, type PluginAPI } from '@gah/sdk';
+import { QuestionCenter, type QuestionSummary } from './questions';
 
 type ReceiptState = 'pending' | 'received' | 'unused' | 'unconfirmed';
 function receiptLabel(state: ReceiptState) {
@@ -50,6 +51,7 @@ const PROGRESS_STATUS: Record<string, [string, string]> = {
 };
 type Conductor = {
   enabled: string[]; tasks: Task[]; current?: string | null;
+  question_summary?: QuestionSummary;
   active?: string[];  // conductor sessions in active mode
   reflect?: string[];  // sessions with event reflection switched on (default off)
   reflections?: Reflection[];
@@ -603,20 +605,24 @@ function ProcessHistory({ messages }: { messages: Message[] }) {
   </div>;
 }
 
-function ConductorProcessView({ api }: { api: PluginAPI }) {
+function ConductorViews({ api }: { api: PluginAPI }) {
   const { state } = useHost();
   const conductor = (state as unknown as { conductor?: Conductor }).conductor;
   const sid = state.session_id;
-  if (!sid || !conductor?.enabled?.includes(sid)) return null;
-  return <ViewPanel api={api} label={T('指挥家执行过程', 'Conductor execution process')} order={5} className="gah-proc-view">
-    <ProcessHistory key={sid} messages={state.messages ?? []} />
-  </ViewPanel>;
+  const enabled = sid && conductor?.enabled?.includes(sid);
+  return <>
+    {conductor?.question_summary && <QuestionCenter api={api} summary={conductor.question_summary}
+      parent={enabled && !conductor.children?.[sid] ? sid : undefined} />}
+    {enabled && <ViewPanel api={api} label={T('指挥家执行过程', 'Conductor execution process')} order={5} className="gah-proc-view">
+      <ProcessHistory key={sid} messages={state.messages ?? []} />
+    </ViewPanel>}
+  </>;
 }
 
 function ConductorPlugin({ api }: { api: PluginAPI }) {
   useEffect(() => api.mount('composer-menu', <Toggle api={api} />), [api]);
   useEffect(() => api.mount('header', <Panel api={api} />), [api]);
-  return <ConductorProcessView api={api} />;
+  return <ConductorViews api={api} />;
 }
 
 defineReact('conductor', ConductorPlugin);
