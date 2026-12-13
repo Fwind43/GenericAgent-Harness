@@ -188,9 +188,14 @@ const ACTIVE_HEAD = '[Conductor] Active mode:';
 const AUTOPILOT_HEAD = '[Autopilot]';
 const REVIEW_HEAD = '[Conductor] Task(s) still awaiting your review:';
 const TASK_STATUS: Record<string, () => string> = { done: () => T('完成', 'done'), error: () => T('失败', 'failed'), aborted: () => T('已停止', 'stopped'), cancelled: () => T('已取消', 'cancelled'), interrupted: () => T('中断', 'interrupted') };
+function conductorNotice(m: Message) {
+  const notice = m.metadata?.conductor;
+  if (notice?.kind === 'question_answer' && m.source !== 'conductor') return undefined;
+  return notice;
+}
 export function isConductorWake(m: Message) {
   if (m.role !== 'user') return false;
-  if (m.metadata?.conductor) return true;
+  if (conductorNotice(m)) return true;
   if (m.source === 'conductor-reflect') return true;
   if (m.source && m.source !== 'conductor') return false;
   return [WAKE_HEAD, ACTIVE_HEAD, AUTOPILOT_HEAD, REVIEW_HEAD].some(head => m.text?.startsWith(head));
@@ -198,7 +203,7 @@ export function isConductorWake(m: Message) {
 // Subtask-finished wake-ups and review reminders are plumbing between the conductor and its
 // workers; the agent's own reply already reports the outcome, so they stay out of the chat.
 function isQuietConductorWake(m: Message) {
-  const notice = m.metadata?.conductor;
+  const notice = conductorNotice(m);
   if (notice) return notice.kind === 'wake' || notice.kind === 'review';
   if (m.source === 'conductor-reflect') return false;
   return !!m.text && (m.text.startsWith(WAKE_HEAD) || m.text.startsWith(REVIEW_HEAD));
@@ -207,7 +212,8 @@ function isQuietConductorWake(m: Message) {
 export const isHiddenMessage = (m: Message) => isConductorWake(m) && isQuietConductorWake(m);
 /** Short label of a conductor card; the message rail shows it instead of the raw machine text. */
 export function conductorWakeLabel(m: Message) {
-  const text = m.text || '', kind = m.metadata?.conductor?.kind;
+  const text = m.text || '', kind = conductorNotice(m)?.kind;
+  if (kind === 'question_answer') return T('问题单回复', 'Question reply');
   const reflect = kind ? kind === 'reflect' || kind === 'reflect_error' : m.source === 'conductor-reflect';
   if (kind ? kind === 'reflect_error' : reflect && text.startsWith('[Conductor event error \u00b7 ')) return T('\u4e8b\u4ef6\u6e90\u5f02\u5e38', 'Event source error');
   if (reflect) return T('\u4e8b\u4ef6\u89e6\u53d1', 'Event triggered');
@@ -217,7 +223,8 @@ export function conductorWakeLabel(m: Message) {
 }
 function ConductorWake({ m }: { m: Message }) {
   const text = m.text || '';
-  const notice = m.metadata?.conductor;
+  const notice = conductorNotice(m);
+  const questionReply = notice?.kind === 'question_answer';
   const reflect = notice ? ['reflect', 'reflect_error'].includes(notice.kind) : m.source === 'conductor-reflect';
   const reflectError = notice ? notice.kind === 'reflect_error' : reflect && text.startsWith('[Conductor event error \u00b7 ');
   const reflectSource = notice?.title ?? (reflect ? /^\[Conductor event(?: error)? \u00b7 (.*?)\]$/.exec(text.split('\n', 1)[0])?.[1] : undefined);
@@ -230,7 +237,8 @@ function ConductorWake({ m }: { m: Message }) {
   }) : [];
   const still = notice ? notice.running || 0 : completed ? Number(/(\d+) task\(s\) still running/.exec(text)?.[1] || 0) : 0;
   const label = conductorWakeLabel(m);
-  const description = reflect
+  const description = questionReply ? T('用户回复了问题单', 'The user replied to the question')
+    : reflect
     ? (reflectSource ? T(`\u6765\u81ea\u4e8b\u4ef6\u6e90\uff1a${reflectSource}`, `From event source: ${reflectSource}`) : T('\u6765\u81ea\u53cd\u5c04\u4e8b\u4ef6\u6e90', 'From a reflect event source'))
     : autopilot ? T('\u4efb\u52a1\u5c1a\u672a\u7ed3\u675f\uff0c\u81ea\u52a8\u7ee7\u7eed\u6267\u884c\u4e0b\u4e00\u6b65', 'Work is still in progress; continuing automatically')
     : active ? T('\u6307\u6325\u5bb6\u81ea\u52a8\u7ee7\u7eed\u63a8\u8fdb\u4efb\u52a1', 'Conductor is continuing the task')
@@ -249,7 +257,7 @@ function ConductorWake({ m }: { m: Message }) {
       <button type="button" className="cw-jump" title={T('\u5728\u4efb\u52a1\u9762\u677f\u4e2d\u67e5\u770b', 'Show in the task panel')}
         onClick={() => window.dispatchEvent(new CustomEvent('gah:conductor-task', { detail: { id: t.id } }))}><code className="cw-id">{t.id}</code></button>
     </li>)}</ul> : null}
-    {text && <Disclosure className="cw-details" chevron="start" title={reflectError ? T('\u5f02\u5e38\u8be6\u60c5', 'Error details') : reflect ? T('\u4e8b\u4ef6\u6b63\u6587', 'Event content') : T('\u89e6\u53d1\u8be6\u60c5', 'Trigger details')}>
+    {!questionReply && text && <Disclosure className="cw-details" chevron="start" title={reflectError ? T('\u5f02\u5e38\u8be6\u60c5', 'Error details') : reflect ? T('\u4e8b\u4ef6\u6b63\u6587', 'Event content') : T('\u89e6\u53d1\u8be6\u60c5', 'Trigger details')}>
       <div className="cw-text">{text}</div>
     </Disclosure>}
   </div>;

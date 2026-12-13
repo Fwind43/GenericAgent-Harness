@@ -30,7 +30,8 @@ export interface Message {
   source?: string;
   /** Structured machine notices; historical messages may only have text. */
   metadata?: { conductor?: {
-    kind: 'wake' | 'active' | 'review' | 'reflect' | 'reflect_error';
+    kind: 'wake' | 'active' | 'review' | 'reflect' | 'reflect_error' | 'question_answer';
+    question_id?: string; task_id?: string;
     mode?: 'conductor' | 'autopilot';
     tasks?: { id: string; title: string; status: string; failure_kind?: string | null; retryable?: boolean }[];
     running?: number; title?: string;
