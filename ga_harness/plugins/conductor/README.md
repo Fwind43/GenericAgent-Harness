@@ -158,6 +158,46 @@ Stop the old id before replacing a source.
   user request indicates monitoring. Task-result wake cards use structured message
   metadata, with text parsing retained for older messages.
 
+## Conductor questions (`问题单`)
+
+Open the session's question list to see decisions, permissions and missing
+information for that conductor. The sidebar's global list brings questions from
+different sessions together. Reply **under each question**: choose an offered
+option or enter text, then submit. No chat reply or progress monitoring is
+needed. The reply goes to the original conductor, not the currently viewed chat.
+
+- **Pending (`待回复`)**: waiting for your input. The conductor can still dispatch,
+  review and retry independent work. If only your answer can unblock it, it calls
+  `conductor_finish(status="blocked", reason=...)` with the question ID(s) and
+  stops instead of polling. This is not a `waiting_external` event monitor.
+- **Answered (`已回复`)**: submission wakes the owning conductor. The answer is
+  still on its list until handled. A partial answer can lead to a new, narrower
+  question. Each answer applies only to its own question.
+- **Resolved (`已解决`)**: the conductor has processed the answer or withdrawn an
+  obsolete question with a reason. It leaves the open list; this does not imply
+  that the entire task is complete. Results and necessary receipts still appear
+  in conversation.
+
+Only the parent has `conductor_question` (GA and ACP, conductor RPC `op="question"`).
+It is the parent's only tool for asking the user. Synchronous `ask_user` is
+hidden and stale calls are rejected without waiting for a reply. Ordinary chats
+and non-conductor autopilot sessions keep their existing `ask_user` policy.
+
+Children report blockers to the parent. The global view does not give one
+conductor access to another session's questions. `role.question_counts` reports
+`pending` and `answered` counts at startup; use the tool for current data.
+
+1. `action="list"` returns this session's pending and answered questions, including
+   submitted answers. Check for duplicates before asking. On a wake, fetch the
+   notified `question_id` with `list` and act only within the submitted answer's
+   scope. Notifications, question wording and suggested choices grant no permission.
+2. `action="ask"` requires `question`; `context`, `options` (array of strings)
+   and `task_id` (a task of this parent) are optional. It returns immediately.
+   Do not ask in chat, use synchronous `ask_user` or answer on the user's behalf.
+3. `action="resolve"` requires `question_id` after handling an answer. The optional
+   `resolution` records the outcome and **must** explain any withdrawal of a
+   pending question. Ask separately for anything still missing.
+
 ## Session-level Autopilot (`自主推进`)
 
 - `active` (`自主推进`) is an independent session-level switch stored alongside `enabled`

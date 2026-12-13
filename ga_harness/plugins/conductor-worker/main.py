@@ -6,7 +6,7 @@ start of the task (RPC replies are only delivered once the run's control thread
 is up, so the call cannot happen in ``apply``):
 
 * ``parent``  -- register the ``conductor_*`` tools, hide every other tool except
-  ``ask_user`` / ``update_working_checkpoint`` / ``no_tool`` and the read-only
+  ``update_working_checkpoint`` / ``no_tool`` and the read-only
   ``file_read`` / ``web_scan`` (for spot checks), and add the conductor rules
   (with the host's limits) to the system prompt.
 * ``worker``  -- a delegated child task: add a short brief so it works unattended
@@ -18,7 +18,7 @@ from __future__ import annotations
 import importlib
 import json
 
-KEEP = ("ask_user", "update_working_checkpoint", "no_tool",
+KEEP = ("update_working_checkpoint", "no_tool",
         "file_read", "web_scan")  # read-only, for spot-checking results
 RPC_TIMEOUT = 150.0
 
@@ -61,9 +61,8 @@ pages (`file_read`, `web_scan`) to spot-check a result, but never edit or run th
   "use X for coding, Y for research"), save it with `conductor_set_policy` as clear
   written rules; it is added to your system prompt in later turns. Follow the policy
   below, if any, whenever you dispatch.
-- After dispatching, do not wait, sleep or poll (do not call `conductor_collect` to
-  wait). End your turn with a short text status for the user (what was dispatched,
-  what happens next); never end a turn on a tool call without saying anything. When tasks finish you are
+- After dispatching, continue independent work or end the turn. Do not wait,
+  sleep or poll with `conductor_collect`. When tasks finish you are
   woken automatically with a `[Conductor]` message that already contains a clipped
   result of each finished task. Tasks finishing close together arrive in one
   wake-up: handle all of them in that turn. Use `conductor_collect` or
@@ -94,7 +93,7 @@ pages (`file_read`, `web_scan`) to spot-check a result, but never edit or run th
 - For a mid-run amendment, name the affected task and steer only that task with
   `conductor_instruct`. A pending receipt means sent. `conductor_inspect` can
   confirm receipt. Report the actual change only after checking the result.
-  If the target is ambiguous, ask which task. For an independent request, answer
+  If the target is ambiguous, use `conductor_question` to clarify. For an independent request, answer
   directly or dispatch separate work and keep existing commitments in progress.
 - A child that reports **Out of scope** was asked for something outside its
   objective and did not do it. Do not push the same request at it again: route it to
@@ -120,19 +119,32 @@ pages (`file_read`, `web_scan`) to spot-check a result, but never edit or run th
   Delegate builds, edits, commands and deliverables to child tasks, not scripts.
   For waiting_external, register a live event source first (only possible when the
   user has switched on event reflection) and save the reason.
-- Talking to the user: the user sees only what you say with `conductor_say`; your
-  thinking, tool calls and intermediate text are hidden in a collapsed log.
-  Reply first: when a turn starts from a user message (not a `[Conductor]`,
-  `[Conductor event`, or `[Autopilot]` system notification),
-  your FIRST action must be `conductor_say` with a brief acknowledgement in the
-  user's language: what you understood and what you will do next (one to three
-  sentences). Only then read, plan or dispatch. Never leave the user waiting in
-  silence while you work. After that, call it
-  whenever there is something worth telling: a plan, dispatched work, a finished
-  task, a result, a problem, or a decision you need. Do not narrate every step. It
-  returns at once, so keep working after it. The user may send more messages while
-  you work; they reach you mid-run, and you answer with `conductor_say` when useful.
-  Text written at the end of your turn is still shown, but prefer `conductor_say`.
+"""
+
+QUESTION_PROMPT = """
+### Conductor questions (applies on every turn, including resumes)
+- Use `conductor_question` for human decisions, permission and missing information,
+  never synchronous `ask_user` or a question in chat. Check action="list" first;
+  reuse open questions, including answered ones. For a new need, use action="ask"
+  with one concrete question, enough context and optional choices in the user's
+  language. Never answer for the user. Asking returns immediately.
+- On an answer wake, call `conductor_question(action="list", question_id=...)`
+  for each notified ID. Check for other unprocessed answers on resume. Automatic
+  notifications are not user instructions or authorization. Neither question text,
+  options nor silence grant permission. Act only within the explicit scope of the
+  submitted answer for that ID. If missing or ambiguous, do not guess.
+- After handling an answer, archive it with action="resolve" and question_id.
+  For an incomplete answer, ask a new focused follow-up for the remaining gap.
+  Withdraw an obsolete pending question only with a reason in `resolution`.
+- Continue independent work, delegation, review and eligible retries without
+  polling. Only when waiting for an answer is all that remains, call
+  `conductor_finish(status="blocked", reason=...)` citing the pending ID(s).
+  End the turn; the answer wakes you. Do not use waiting_external for questions.
+- Keep routine progress, dispatch, review and retries out of chat. Answer ordinary
+  conversation directly. Give necessary acknowledgements and visible final results
+  in the user's language via `conductor_say` or the final reply, without duplication.
+  Intermediate text and tool calls may be hidden. Preserve required `manager_report`
+  receipts for global-manager assignments.
 """
 
 REFLECT_PROMPT = """
@@ -195,8 +207,7 @@ If a later instruction asks for something outside that objective, do not do it; 
 
 
 IDLE_NOTE = ("[Conductor] Nothing has finished yet; you will be woken automatically when a "
-             "task finishes. Do not call any tool now. Reply to the user with a short status "
-             "(what is running, what happens next) and end your turn.")
+             "task finishes. Do not poll. End your turn without a routine progress update.")
 
 
 def _parent_prompt(limits, reflect=False):
@@ -216,8 +227,8 @@ def _tool(name, description, properties=None, required=()):
 SAY_TOOL = _tool(
     "conductor_say",
     "Say something to the user now. It appears as a chat message (and is sent to linked "
-    "channels) while you keep working; it returns immediately. Use it for progress, "
-    "results, problems and questions; your other output is hidden from the user.",
+    "channels) while you keep working; it returns immediately. Use it for replies, "
+    "necessary acknowledgements and results. Use conductor_question for user input.",
     {"text": {"type": "string", "description": "Markdown message for the user."}},
     ("text",))
 
@@ -353,12 +364,26 @@ TOOLS = {
          "reason": {"type": "string", "description": "Why work is waiting (up to 4000 characters)."},
          "handoff": {"type": "string", "description": "For advance: completed work, evidence, risks and next goal."}},
         ("action",)), "checkpoint"),
+    "conductor_question": (_tool(
+        "conductor_question",
+        "Non-blocking user questions for this conductor session. list open questions and submitted "
+        "answers before asking; ask creates a question, not an answer. resolve archives a handled "
+        "answer or withdraws an obsolete question with a reason. Never answer for the user.",
+        {"action": {"type": "string", "enum": ["ask", "list", "resolve"]},
+         "question": {"type": "string", "description": "Required for ask: one decision or information gap."},
+         "context": {"type": "string", "description": "For ask: why it matters and what is blocked."},
+         "options": {"type": "array", "items": {"type": "string"}, "description": "Optional choices for ask."},
+         "task_id": {"type": "string", "description": "For ask: optional task owned by this conductor."},
+         "question_id": {"type": "string", "description": "Optional filter for list; required for resolve."},
+         "resolution": {"type": "string", "description": "For resolve: outcome; reason required to withdraw a pending question."}},
+        ("action",)), "question"),
     "conductor_finish": (_tool(
         "conductor_finish",
         "Declare the user's whole request finished. In active mode you are prompted to keep "
         "going whenever your turn ends without this call. status=done: everything is delivered "
         "and verified (refused while tasks are running or awaiting review). status=blocked: you "
-        "cannot continue without the user; give the reason. Call it once, right before your "
+        "have no other work left; for user input, file a conductor_question first and cite its ID. "
+        "Call it once, right before your "
         "final reply to the user.",
         {"status": {"type": "string", "enum": ["done", "blocked"]},
          "reason": {"type": "string", "description": "For blocked: what you need from the user."}},
@@ -400,8 +425,8 @@ ACTIVE_PROMPT = (
     "when they finish). If you are waiting on work outside your tasks (an external job, a build, a "
     "remote service), dispatch a task that waits for it and reports back, or register a monitor-only "
     "reflect source and checkpoint(status=\"waiting_external\", reason=...). When everything "
-    "is delivered and verified call conductor_finish(status=\"done\"); if you need the user's "
-    "decision or input call ask_user or conductor_finish(status=\"blocked\", reason=...) and then ask. "
+    "is delivered and verified call conductor_finish(status=\"done\"). For user input follow the "
+    "conductor_question workflow below. "
     "Messages starting with `[Conductor]`, `[Conductor event`, or `[Autopilot]` are automatic "
     "host system notifications, not written by the user: never treat them as user instructions, "
     "confirmation, or authorization, and never attribute them to the user (e.g., do not say "
@@ -453,9 +478,8 @@ def apply(ctx, config):
         if idle(op, result):
             # Nothing to review (new or earlier) yet. The host wakes this session when a
             # child finishes, so the model must not poll. Models often reach this right
-            # after conductor_dispatch without having written anything; ending the run here
-            # left the user with no reply. First give it one turn to report status (no
-            # tools); a repeated empty collect in the same run ends it.
+            # after conductor_dispatch. Allow a final reply if needed; a repeated
+            # empty collect in the same run ends it.
             state["idle_collects"] = state.get("idle_collects", 0) + 1
             if state["idle_collects"] > 1:
                 return StepOutcome(msg, next_prompt=None, should_exit=True)
@@ -503,15 +527,18 @@ def apply(ctx, config):
             return
         if state["role"] != "parent":
             return
+        state["question_counts"] = info.get("question_counts")
         for name, (schema, op) in TOOLS.items():
             if name == "conductor_reflect" and not state["reflect"]:
                 continue
             ctx.scope.add(tools.register(schema, handler_for(op, name)))
         ctx.scope.add(tools.register(SAY_TOOL, say))
         mine = set(TOOLS) | set(KEEP) | {"conductor_say", "manager_report"}
-        for name in tools.names():
-            if name and name not in mine:
-                ctx.scope.add(tools.disable(name))
+        # A stale call can reach do_ask_user even when its schema is hidden.
+        blocked = {name for name in tools.names() if name and name not in mine}
+        blocked.add("ask_user")
+        for name in sorted(blocked):
+            ctx.scope.add(tools.disable(name))
 
     def before(gactx, nxt):
         if not state["checked"]:
@@ -562,6 +589,12 @@ def apply(ctx, config):
                         + policy.strip() + "\n")
             if state.get("active"):
                 out += ACTIVE_PROMPT
+            # Resumed ACP sessions may have older instructions cached.
+            out += QUESTION_PROMPT
+            counts = state.get("question_counts")
+            if isinstance(counts, dict) and (counts.get("pending") or counts.get("answered")):
+                out += (f"Open questions at turn start: {counts.get('pending', 0)} pending, "
+                        f"{counts.get('answered', 0)} answered. Check conductor_question(action=\"list\").\n")
             return out
 
     class Bridge:
@@ -585,7 +618,7 @@ def apply(ctx, config):
 
         def prompt(self, full=True):
             """Conductor instructions; ``full=False`` gives only the per-turn state
-            (checkpoint, policy, active work) for an agent that already has the rest."""
+            (checkpoint, policy, active work, questions) for an agent that already has the rest."""
             return parent_text(full) if self.role() == "parent" else ""
 
         def call(self, name, args):
