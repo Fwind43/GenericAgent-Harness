@@ -82,6 +82,12 @@
       });
     }
     react.useLayoutEffect(() => {
+      const key = Symbol.for("gah.conductor-questions.defaultParent");
+      const page2 = document;
+      if (parent && page2[key] !== parent) sdk.views.select(viewId);
+      page2[key] = parent;
+    }, [parent]);
+    react.useLayoutEffect(() => {
       if (!target) return;
       if (target.parent !== sid) {
         setTarget(void 0);
@@ -126,7 +132,6 @@
       var _a;
       return (_a = unregister.current) == null ? void 0 : _a.call(unregister);
     }, []);
-    react.useLayoutEffect(() => sdk.views.select(viewId), [parent]);
     return /* @__PURE__ */ jsxRuntime.jsx(sdk.PluginSlot, { api, name: "view", children: /* @__PURE__ */ jsxRuntime.jsx("section", { className: "gah-view", id: "gah-view-" + viewId, role: "tabpanel", "aria-labelledby": "gah-view-tab-" + viewId, hidden: !visible, children: visible && /* @__PURE__ */ jsxRuntime.jsx(Board, { ...props, covered }, parent) }) });
   }
   function useQuestionList({ api, summary, replies, parent }, covered = false, seek) {

@@ -94,6 +94,15 @@ function QuestionCenter({ api, summary, parent }: Omit<BoardProps, 'replies'>) {
     });
   }
 
+  // The script itself reloads on hot enable. Default once per parent in this
+  // document, without taking the user out of chat when the same tab remounts.
+  useLayoutEffect(() => {
+    const key = Symbol.for('gah.conductor-questions.defaultParent');
+    const page = document as Document & { [key]?: string };
+    if (parent && page[key] !== parent) views.select(viewId);
+    page[key] = parent;
+  }, [parent]);
+
   // Run after the session tab's default selection, even if the host snapshot and
   // the navigation arrive in one commit. Never carry a quote into another chat.
   useLayoutEffect(() => {
@@ -129,7 +138,6 @@ function SessionQuestions(props: BoardProps & { parent: string }) {
     unregister.current = views.register({ id: viewId, order: 4, label: title(pending), composer: false });
   }, [pending]);
   useLayoutEffect(() => () => unregister.current?.(), []);
-  useLayoutEffect(() => views.select(viewId), [parent]);
   return <PluginSlot api={api} name="view">
     <section className="gah-view" id={'gah-view-' + viewId} role="tabpanel" aria-labelledby={'gah-view-tab-' + viewId} hidden={!visible}>
       {visible && <Board key={parent} {...props} covered={covered} />}

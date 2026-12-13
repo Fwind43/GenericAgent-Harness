@@ -268,9 +268,13 @@ def _mount(ctx, bridge, stack):
         rpc=question_op, counts=counts, delivered=delivered,
         prompt="if you need a user decision, open a non-blocking question and continue independent work. ")
     script, style = HERE / "client.js", HERE / "client.css"
+    # web.plugins only updates the manifest. Publish the summary after registration
+    # and clear it after all three registrations unwind (ExitStack runs in reverse).
+    stack.callback(_broadcast)
     stack.callback(host.register(NAME, script=script if script.is_file() else None,
                                  style=style if style.is_file() else None, order=37,
                                  routes={("POST", "questions"): bridge.route(web_questions, guard=False),
                                          ("POST", "question_answer"): bridge.route(question_answer)}))
     stack.callback(ctx.on("web.snapshot", snapshot))
     stack.callback(bridge.register(api))
+    _broadcast()
