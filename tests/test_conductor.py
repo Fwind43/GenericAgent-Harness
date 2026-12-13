@@ -534,6 +534,192 @@ def test_question_invalid_input_and_save_failure_leave_no_partial_state(harness,
     assert not harness.store.data["deliveries"] and not harness.timers
 
 
+def test_question_follow_up_keeps_one_thread_and_archives_all_rounds(harness, conductor, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(conductor.time, "time", lambda: clock[0])
+    harness.store.data["tasks"]["task-0"] = task_record()
+    first = harness.call("question", action="ask", task_id="task-0", question="Format?",
+                         options=["CSV", "JSON"], context="Export", recommendation="CSV")["question"]
+    assert first["round"] == 1 and first["history"] == []
+    ref = dict(session_id="parent", question_id=first["id"])
+    clock[0] += 1
+    code, result = harness.post("question_answer", answer="CSV", **ref)
+    assert code == 200 and result["question"]["round"] == 1
+    clock[0] += 1
+    other = harness.call("question", action="ask", question="Another topic?")["question"]
+    snapshot = harness.callbacks["web.snapshot"]
+    before = snapshot({})["conductor"]["question_summary"]
+    clock[0] += 1
+    follow = dict(action="follow_up", round=1, question="Delimiter?", context="For export", options=[",", "|"])
+    second = harness.call("question", **follow, **ref)["question"]
+    history = [dict(round=1, question="Format?", context="Export", options=["CSV", "JSON"],
+                    answer="CSV", created=100, answered_at=101)]
+    assert second["history"] == history and second["round"] == 2 and second["id"] == first["id"]
+    assert second["task_id"] == "task-0" and second["created"] == second["updated"] == 103
+    assert second["status"] == "pending" and not second["answer"] and not second.get("answered_at")
+    assert not second["resolution"] and not second["recommendation"]
+    assert harness.call("question", action="list")["questions"] == [second, other]
+    code, page = harness.post("questions", limit=1)
+    assert code == 200 and page["total"] == 2 and page["items"][0]["id"] == first["id"]
+    assert page["items"][0]["history"] == history and page["items"][0]["round"] == 2
+    assert page["counts"] == harness.call("role")["question_counts"] == {"pending": 2, "answered": 0, "resolved": 0}
+    data = snapshot({"session_id": "parent"})["conductor"]
+    summary = data["question_summary"]
+    assert summary["pending"] == 2 and summary["by_session"] == {"parent": 2}
+    assert summary["revision"] != before["revision"]
+    assert all(value not in json.dumps(data) for value in ("Format?", "CSV", "Delimiter?"))
+    second["history"][0]["options"].clear()
+    page["items"][0]["history"].clear()
+    assert harness.call("question", action="list", **ref)["questions"][0]["history"] == history
+
+    clock[0] += 1
+    assert harness.post("question_answer", round=2, answer="|", **ref)[0] == 200
+    clock[0] += 1
+    third = harness.call("question", action="follow_up", round=2, question="Confirm?", **ref)["question"]
+    history.append(dict(round=2, question="Delimiter?", context="For export", options=[",", "|"],
+                        answer="|", created=103, answered_at=104))
+    assert third["round"] == 3 and third["history"] == history and third["created"] == 105
+    assert third["context"] == "" and third["options"] == []
+    assert harness.post("question_answer", answer="yes", round=3, **ref)[0] == 200
+    closed = harness.call("question", action="resolve", resolution="Exported", round=3, **ref)["question"]
+    assert harness.call("question", action="list")["questions"] == [other]
+    assert harness.call("question", action="list", **ref)["questions"] == [closed]
+    archive = harness.post("questions", status="resolved")[1]
+    assert archive["counts"] == {"pending": 1, "answered": 0, "resolved": 1}
+    assert archive["items"][0]["history"] == history and archive["items"][0]["answer"] == "yes"
+    saved = type(harness.store)(harness.store.path).data["questions"][first["id"]]
+    assert dict(saved, session_id="parent") == closed
+    with pytest.raises(RuntimeError):
+        harness.call("question", action="follow_up", question="Reopen?", round=3, **ref)
+
+
+def test_question_round_guards_retries_and_save_rollback(harness, monkeypatch):
+    harness.store.data["enabled"]["other"] = True
+    q = harness.call("question", action="ask", question="Proceed?")["question"]
+    ref = dict(session_id="parent", question_id=q["id"])
+    follow = dict(action="follow_up", question="Publish?", round=1, **ref)
+    with pytest.raises(RuntimeError):
+        harness.call("question", **follow)
+    assert harness.post("question_answer", round=True, answer="yes", **ref)[0] == 400
+    assert harness.post("question_answer", answer="yes", **ref)[0] == 200
+    store = harness.store
+    original = store.path.read_bytes()
+    for invalid in (None, True, 1.0, "1", 0, -1):
+        with pytest.raises(ValueError, match="round"):
+            harness.call("question", **dict(follow, round=invalid))
+    with pytest.raises(ValueError, match="round"):
+        harness.call("question", action="follow_up", question="Publish?", **ref)
+    with pytest.raises(ValueError, match="question not found"):
+        harness.call("question", **dict(follow, session_id="other"))
+    for fields in ({"question": " "}, {"options": [1]}, {"answer": "fake"}, {"context": 1}):
+        with pytest.raises(ValueError):
+            harness.call("question", **{**follow, **fields})
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "save", lambda: False)
+        with pytest.raises(RuntimeError, match="could not save"):
+            harness.call("question", **follow)
+    assert store.path.read_bytes() == original
+    assert store.data["questions"] == json.loads(original)["questions"]
+    second = harness.call("question", **follow)["question"]
+    saved = store.path.read_bytes()
+    assert harness.call("question", **follow)["question"] == second
+    with pytest.raises(RuntimeError):
+        harness.call("question", **dict(follow, question="Different?"))
+    for fields in ({}, {"round": 1}, {"round": 3}):
+        assert harness.post("question_answer", answer="yes", **fields, **ref)[0] == 409
+        with pytest.raises(RuntimeError, match="round"):
+            harness.call("question", action="resolve", resolution="stale", **fields, **ref)
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "save", lambda: False)
+        assert harness.post("question_answer", answer="yes", round=2, **ref)[0] == 409
+    assert store.path.read_bytes() == saved
+    assert store.data["deliveries"] == json.loads(saved)["deliveries"]
+    assert harness.call("question", action="list", **ref)["questions"] == [second]
+    assert harness.post("question_answer", answer="yes", round=2, **ref)[0] == 200
+    assert harness.post("question_answer", answer="yes", round=1, **ref)[0] == 409
+    with pytest.raises(RuntimeError):
+        harness.call("question", **follow)
+    with pytest.raises(RuntimeError, match="round"):
+        harness.call("question", action="resolve", **ref)
+    assert len(store.data["deliveries"]) == 2
+
+
+def test_question_concurrent_follow_ups_advance_only_once(harness):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    q = harness.call("question", action="ask", question="Export?")["question"]
+    ref = dict(session_id="parent", question_id=q["id"])
+    assert harness.post("question_answer", round=1, answer="yes", **ref)[0] == 200
+    ready = Barrier(2)
+
+    def follow(prompt):
+        ready.wait(timeout=5)
+        try:
+            return harness.call("question", action="follow_up", question=prompt, round=1, **ref)["question"]
+        except RuntimeError as error:
+            assert "round" in str(error)
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(follow, ["Which format?", "Which folder?"]))
+    current, = harness.call("question", action="list")["questions"]
+    assert results.count(None) == results.count(current) == 1
+    assert current["round"] == 2 and len(current["history"]) == 1
+    assert len(harness.store.data["deliveries"]) == 1
+
+
+def test_question_same_answer_across_busy_rounds_survives_restart(harness, conductor, monkeypatch):
+    harness.call("checkpoint", action="update", goal="Publish")
+    q = harness.call("question", action="ask", question="Export?")["question"]
+    ref = dict(session_id="parent", question_id=q["id"])
+    harness.call("finish", status="blocked", reason=q["id"])
+    harness.finish(source="user")
+    calls = []
+
+    def submit(text, **kw):
+        calls.append((text, kw))
+        return 202, {"run_id": f"run-{len(calls)}"}
+
+    harness.services["web.host"].frontend.submit = submit
+    harness.services["runs"].active_for = lambda sid: "busy"
+    for number in (1, 2):
+        if number == 2:
+            harness.call("question", action="follow_up", round=1, question="Publish?", **ref)
+        code, response = harness.post("question_answer", round=number, answer="yes", **ref)
+        assert code == 200 and response["question"]["round"] == number
+        assert harness.post("question_answer", round=number, answer="yes", **ref) == (code, response)
+        fire_next(harness)
+        assert not calls and len(harness.store.data["deliveries"]) == number
+    restored = type(harness.store)(harness.store.path)
+    request_ids = list(restored.data["deliveries"])
+    assert len(set(request_ids)) == 2
+    for close in reversed(harness.cleanup):
+        close()
+    harness.cleanup.clear()
+    harness.timers.clear()
+    monkeypatch.setattr(conductor, "Store", lambda path: restored)
+    conductor.apply(harness.ctx, {})
+    harness.services["runs"].active_for = lambda sid: None
+    fire_next(harness)
+    current = restored.data["questions"][q["id"]]
+    assert current["round"] == 2 and current["history"][0]["answer"] == current["answer"] == "yes"
+    assert "notified_run_id" not in current and "notified_at" not in current
+    assert list(restored.data["deliveries"]) == request_ids[1:]
+    assert harness.call("role")["progress"]["status"] == "blocked"
+    fire_next(harness)
+    assert [kw["request_id"] for _, kw in calls] == request_ids
+    for number, (text, kw) in enumerate(calls, 1):
+        assert kw["source"] == "conductor" and kw["session_id"] == "parent"
+        assert kw["metadata"]["conductor"] == {"kind": "question_answer", "question_id": q["id"],
+                                               "task_id": "", "round": number}
+        assert f"round {number}" in text and 'User answer: "yes"' in text
+        assert ("Export?" if number == 1 else "Publish?") in text
+    saved = type(restored)(restored.path).data
+    assert not saved["deliveries"] and saved["questions"][q["id"]]["notified_run_id"] == "run-2"
+    assert saved["progress"]["parent"]["status"] == "active"
+
+
 def test_question_answer_waits_for_idle_and_earlier_user_queue(harness, conductor):
     q = harness.call("question", action="ask", question="Which format?")["question"]
     ref = dict(session_id="parent", question_id=q["id"])
@@ -560,7 +746,7 @@ def test_question_answer_waits_for_idle_and_earlier_user_queue(harness, conducto
     (text, kw), = calls
     assert conductor.SYSTEM_NOTICE in text and q["question"] in text and 'User answer: "CSV"' in text
     assert kw["session_id"] == "parent" and kw["source"] == conductor.SOURCE == "conductor"
-    assert kw["metadata"]["conductor"] == {"kind": "question_answer", "question_id": q["id"], "task_id": ""}
+    assert kw["metadata"]["conductor"] == {"kind": "question_answer", "question_id": q["id"], "task_id": "", "round": 1}
     assert since("parent") is None
     assert harness.post("question_answer", answer="CSV", **ref)[0] == 200
     assert not harness.store.data["deliveries"]
@@ -599,10 +785,15 @@ def test_question_store_upgrades_open_without_losing_answers(harness):
     assert harness.post("question_answer", session_id="parent", question_id=new["id"], answer="yes")[0] == 200
     store = harness.store
     store.data["questions"][old["id"]]["status"] = "open"
+    for row in store.data["questions"].values():
+        del row["round"], row["history"]
+    delivery, = store.data["deliveries"].values()
+    del delivery["metadata"]["conductor"]["round"]
     assert store.save()
     restored = type(store)(store.path)
-    assert restored.data["questions"][old["id"]] == dict(store.data["questions"][old["id"]], status="pending")
-    assert restored.data["questions"][new["id"]] == store.data["questions"][new["id"]]
+    assert restored.data["questions"][old["id"]] == dict(store.data["questions"][old["id"]],
+                                                        status="pending", round=1, history=[])
+    assert restored.data["questions"][new["id"]] == dict(store.data["questions"][new["id"]], round=1, history=[])
     assert restored.data["deliveries"] == store.data["deliveries"]
 
 
