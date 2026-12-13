@@ -295,6 +295,8 @@ class Store:
                         self.data[key] = {k: v for k, v in dict(loaded.get(key) or {}).items()
                                           if isinstance(v, dict)}
                     for question in self.data["questions"].values():
+                        question.setdefault("round", 1)
+                        question.setdefault("history", [])
                         if question.get("status") == "open":
                             question["status"] = "pending"
                     self.data["enabled"] = dict(loaded.get("enabled") or {})
@@ -1284,7 +1286,21 @@ def apply(ctx, config):
         return q
 
     def _question_view(q):
-        return {**q, "session_id": q["parent"], "options": list(q["options"])}
+        return {**q, "session_id": q["parent"], "options": list(q["options"]),
+                "history": [dict(entry, options=list(entry["options"])) for entry in q["history"]]}
+
+    def _question_round(body, default=None):
+        value = body.get("round", default)
+        if type(value) is not int or value < 1:
+            raise ValueError("round must be a positive integer")
+        return value
+
+    def _current_question(body):
+        # Legacy answer/resolve requests are bound to round one, never to the latest.
+        q = _owned_question(body)
+        if _question_round(body, default=1) != q["round"]:
+            raise RuntimeError("question round has changed")
+        return q
 
     def _save_question(q, delivery=None):
         # Lock held. Replace rather than mutate so a failed write can restore
@@ -1316,6 +1332,8 @@ def apply(ctx, config):
             raise ValueError("question answers and status changes are not RPC parameters")
         if action == "ask":
             return question_ask(body)
+        if action == "follow_up":
+            return question_follow_up(body)
         if action == "resolve":
             return question_resolve(body)
         if action != "list":
@@ -1329,18 +1347,20 @@ def apply(ctx, config):
                 rows.sort(key=lambda q: (q["status"] != "pending", -q["updated"], q["id"]))
             return {"questions": [_question_view(q) for q in rows]}
 
-    def question_ask(body):
-        parent = _sid(body)
+    def _question_fields(body):
         question = _text(body, "question")
         options = body.get("options", [])
         if not isinstance(options, list) or len(options) > 20:
             raise ValueError("options must be a list of at most 20 strings")
         options = [_text({"option": value}, "option", limit=500) for value in options]
-        fields = {"question": question, "options": options,
-                  "title": _text(body, "title", False, 200) or _clip(question, 80),
-                  "context": _text(body, "context", False),
-                  "recommendation": _text(body, "recommendation", False),
-                  "task_id": _text(body, "task_id", False, 128)}
+        return {"question": question, "options": options, "context": _text(body, "context", False)}
+
+    def question_ask(body):
+        parent = _sid(body)
+        fields = _question_fields(body)
+        fields.update(title=_text(body, "title", False, 200) or _clip(fields["question"], 80),
+                      recommendation=_text(body, "recommendation", False),
+                      task_id=_text(body, "task_id", False, 128))
         with lock:
             _require_parent(body)
             if fields["task_id"]:
@@ -1351,7 +1371,28 @@ def apply(ctx, config):
                     return {"question": _question_view(q), "created": False}
             now = time.time()
             q = dict(fields, id="q" + uuid.uuid4().hex, parent=parent, status="pending",
-                     created=now, updated=now, answer="", resolution="")
+                     round=1, history=[], created=now, updated=now, answer="", resolution="")
+            _save_question(q)
+        _broadcast()
+        return {"question": _question_view(q), "created": True}
+
+    def question_follow_up(body):
+        previous = _question_round(body)
+        fields = _question_fields(body)
+        with lock:
+            _require_parent(body)
+            q = _owned_question(body)
+            # A lost response may be retried only while this exact follow-up is pending.
+            if (q["round"] == previous + 1 and q["status"] == "pending"
+                    and all(q[k] == v for k, v in fields.items())):
+                return {"question": _question_view(q), "created": False}
+            if q["round"] != previous or q["status"] != "answered":
+                raise RuntimeError("follow_up requires the current answered round")
+            entry = {k: q[k] for k in ("round", "question", "context", "options", "answer", "created", "answered_at")}
+            now = time.time()
+            q = dict(fields, id=q["id"], parent=q["parent"], task_id=q["task_id"], status="pending",
+                     title=_clip(fields["question"], 80), recommendation="", round=previous + 1,
+                     history=[*q["history"], entry], created=now, updated=now, answer="", resolution="")
             _save_question(q)
         _broadcast()
         return {"question": _question_view(q), "created": True}
@@ -1366,7 +1407,7 @@ def apply(ctx, config):
                 continue
             if q["status"] == "pending":
                 by_session[parent] = by_session.get(parent, 0) + 1
-            revision.update(f"{q['id']}:{q['status']}:{q['updated']}:{bool(enabled.get(parent))};".encode())
+            revision.update(f"{q['id']}:{q['round']}:{q['status']}:{q['updated']}:{bool(enabled.get(parent))};".encode())
         return {"pending": sum(by_session.values()), "by_session": by_session,
                 "revision": revision.hexdigest()}
 
@@ -1407,7 +1448,7 @@ def apply(ctx, config):
         resolution = _text(body, "resolution", False)
         with lock:
             _require_parent(body)
-            q = _owned_question(body)
+            q = _current_question(body)
             if q["status"] == "resolved":
                 return {"question": _question_view(q)}
             if q["status"] == "pending" and not resolution:
@@ -1425,7 +1466,7 @@ def apply(ctx, config):
             raise ValueError("session not found")
         with lock:
             _require_parent(body)
-            q = _owned_question(body)
+            q = _current_question(body)
             if q["status"] != "pending":
                 if q["answer"] == answer:
                     return {"question": _question_view(q)}
@@ -1434,12 +1475,13 @@ def apply(ctx, config):
             q = dict(q, status="answered", updated=now, answered_at=now, answer=answer)
             item = {"id": uuid.uuid4().hex, "parent": q["parent"], "kind": "question_answer",
                     "created": now, "attempts": 0, "question_id": q["id"],
-                    "text": (f"[Conductor] User answered question {q['id']}.\n{SYSTEM_NOTICE}\n"
+                    "text": (f"[Conductor] User answered question {q['id']}, round {q['round']}.\n{SYSTEM_NOTICE}\n"
+                             "Check question action=list with this question_id for history and the current round.\n"
                              "Only the answer below is quoted from the user.\n"
                              f"Question: {json.dumps(q['question'], ensure_ascii=False)}\n"
                              f"User answer: {json.dumps(answer, ensure_ascii=False)}"),
                     "metadata": {"conductor": {"kind": "question_answer", "question_id": q["id"],
-                                               "task_id": q["task_id"]}}}
+                                               "task_id": q["task_id"], "round": q["round"]}}}
             _save_question(q, item)
         _schedule_wake(q["parent"], 0)
         _broadcast()
@@ -1674,7 +1716,8 @@ def apply(ctx, config):
                         task.update(notified=True, acked=True, notified_run_id=run_id)
                 if item["kind"] == "question_answer":
                     q = questions.get(item["question_id"])
-                    if q and q["parent"] == parent:
+                    delivered_round = item["metadata"]["conductor"].get("round", 1)
+                    if q and q["parent"] == parent and q["round"] == delivered_round:
                         questions[q["id"]] = dict(q, notified_run_id=run_id, notified_at=time.time())
                         # The answer is user input carried by a conductor run.
                         # Only resume a blocked plan once the run was accepted.
