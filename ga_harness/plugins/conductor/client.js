@@ -10,7 +10,9 @@
     answered: sdk.T("已回复", "Answered"),
     resolved: sdk.T("已解决", "Resolved")
   })[status];
-  const keyOf = (q) => JSON.stringify([q.parent, q.id]);
+  const keyOf = (q) => JSON.stringify([q.parent, q.id, q.round ?? 1]);
+  const roundName = (n) => sdk.T(`第 ${n} 轮`, `Round ${n}`);
+  const canReply = (q) => q.status === "pending" && !q.disabled && !!q.parent && !!q.id && (q.round === void 0 || Number.isSafeInteger(q.round) && q.round > 0);
   function useReplies(api) {
     const [drafts, setDrafts] = react.useState({});
     const locked = react.useRef(/* @__PURE__ */ new Set());
@@ -25,30 +27,88 @@
     async function send(q) {
       var _a;
       const key = keyOf(q), text = ((_a = drafts[key]) == null ? void 0 : _a.text) ?? "";
-      if (q.disabled || q.status !== "pending" || !q.parent || !q.id || !text.trim() || text.length > maxAnswer || locked.current.has(key)) return;
+      if (!canReply(q) || !text.trim() || text.length > maxAnswer || locked.current.has(key)) return;
       locked.current.add(key);
       update(key, { text, sending: true });
       try {
         const result = await api.post("question_answer", {
           session_id: q.parent,
           question_id: q.id,
+          round: q.round,
           answer: text.trim()
         });
-        if (!result.ok) throw new Error(sdk.T("回复未确认", "Reply not confirmed"));
+        if (result.ok !== true) throw new Error(result.error || sdk.T("回复未确认，请检查最新轮次", "Reply not confirmed. Check the latest round."));
         update(key, { text: "", sent: true });
       } catch (error) {
         locked.current.delete(key);
         update(key, { text, error: sdk.errorText(error) });
+        if (!api.signal.aborted) api.notice(`${sdk.T("回复失败", "Reply failed")} #${q.id} · ${roundName(q.round ?? 1)}: ${sdk.errorText(error)}`);
       }
       refresh();
     }
     return { drafts, update, send, change, refresh };
   }
   function QuestionCenter({ api, summary, parent }) {
+    var _a;
     const replies = useReplies(api);
+    const { state, switchingSession, changing } = sdk.useHost();
+    const { busy, run } = sdk.useOperation(api, !!state.parallel_runs);
+    const [target, setTarget] = react.useState();
+    const page = sdk.pages.current(sdk.usePages());
+    const chat = sdk.useViews().active === sdk.CHAT_VIEW && !page;
+    const sid = state.session_id;
+    function open(q) {
+      const id = q.parent;
+      const snapshot = sdk.host.getSnapshot();
+      if (!id || snapshot.switchingSession || snapshot.changing) return;
+      if (snapshot.state.session_id === id) {
+        setTarget(q);
+        return;
+      }
+      void run(async () => {
+        var _a2;
+        const finish = api.beginSessionSwitch({ id, title: q.session_title || id });
+        try {
+          const next = await api.host.post("/api/sessions", { action: "select", id });
+          if (api.signal.aborted) return;
+          if (next.session_id !== id) throw new Error(sdk.T("未能打开原会话", "Could not open the original session"));
+          api.setState(next, true);
+          if (((_a2 = sdk.pages.current()) == null ? void 0 : _a2.id) === api.name) setTarget(q);
+        } finally {
+          finish();
+        }
+      });
+    }
+    react.useLayoutEffect(() => {
+      if (!target) return;
+      if (target.parent !== sid) {
+        setTarget(void 0);
+        return;
+      }
+      sdk.views.select(sdk.CHAT_VIEW);
+      sdk.pages.home();
+      if (!canReply(target) || parent !== sid) setTarget(void 0);
+    }, [target, sid, parent]);
+    const sent = target && ((_a = replies.drafts[keyOf(target)]) == null ? void 0 : _a.sent);
+    react.useEffect(() => {
+      if (sent) setTarget(void 0);
+    }, [sent]);
+    const link = { open, busy: !!switchingSession || busy, current: !switchingSession && !changing ? sid : void 0 };
     return /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
       parent && /* @__PURE__ */ jsxRuntime.jsx(SessionQuestions, { api, summary, replies, parent }),
-      /* @__PURE__ */ jsxRuntime.jsx(sdk.PagePanel, { api, label: title(summary.pending), icon: "conductor-questions", order: 10, children: /* @__PURE__ */ jsxRuntime.jsx(Board, { api, summary, replies }) })
+      parent && chat && !switchingSession && (!!summary.by_session[parent] || !!target) && /* @__PURE__ */ jsxRuntime.jsx(sdk.PluginSlot, { api, name: "composer-top", children: /* @__PURE__ */ jsxRuntime.jsx(
+        ChatQuestions,
+        {
+          api,
+          summary,
+          replies,
+          parent,
+          target: (target == null ? void 0 : target.parent) === parent ? target : void 0,
+          select: setTarget
+        },
+        parent
+      ) }),
+      /* @__PURE__ */ jsxRuntime.jsx(sdk.PagePanel, { api, label: title(summary.pending), icon: "conductor-questions", order: 10, children: /* @__PURE__ */ jsxRuntime.jsx(Board, { api, summary, replies, link }) })
     ] });
   }
   function SessionQuestions(props) {
@@ -67,7 +127,7 @@
     react.useLayoutEffect(() => sdk.views.select(viewId), [parent]);
     return /* @__PURE__ */ jsxRuntime.jsx(sdk.PluginSlot, { api, name: "view", children: /* @__PURE__ */ jsxRuntime.jsx("section", { className: "gah-view", id: "gah-view-" + viewId, role: "tabpanel", "aria-labelledby": "gah-view-tab-" + viewId, hidden: !visible, children: visible && /* @__PURE__ */ jsxRuntime.jsx(Board, { ...props, covered }, parent) }) });
   }
-  function Board({ api, summary, replies, parent, covered }) {
+  function useQuestionList({ api, summary, replies, parent }, covered = false, seek) {
     const [status, setStatus] = react.useState("pending");
     const [offset, setOffset] = react.useState(0);
     const [data, setData] = react.useState();
@@ -87,6 +147,11 @@
           setData(void 0);
           return;
         }
+        if (seek && !result.items.some((q) => keyOf(q) === seek) && offset + limit < result.total) {
+          setOffset(offset + limit);
+          setData(void 0);
+          return;
+        }
         setData(result);
         setLoading(false);
       }).catch((reason) => {
@@ -97,7 +162,7 @@
       return () => {
         stale = true;
       };
-    }, [api, parent, covered, status, offset, summary.revision, pending, replies.change]);
+    }, [api, parent, covered, status, offset, summary.revision, pending, replies.change, seek]);
     function navigate(next, start) {
       if (next === status && start === offset) return;
       setStatus(next);
@@ -106,6 +171,62 @@
       setError("");
       setData(void 0);
     }
+    return { status, offset, data, loading, error, pending, navigate };
+  }
+  function ChatQuestions({ target, select, ...props }) {
+    const { parent, replies } = props;
+    const seek = target && keyOf(target);
+    const { data, loading, error, offset, navigate, pending } = useQuestionList(props, false, seek);
+    const items = (data == null ? void 0 : data.items.filter((q) => {
+      var _a;
+      return q.parent === parent && !((_a = replies.drafts[keyOf(q)]) == null ? void 0 : _a.sent);
+    })) ?? [];
+    const quoted = seek && items.find((q) => keyOf(q) === seek && canReply(q));
+    const cancel = () => select(void 0);
+    const label2 = sdk.T("引用问题", "Quote a question");
+    if (!target && !error && !loading && !items.length && !offset) return null;
+    return /* @__PURE__ */ jsxRuntime.jsxs("section", { className: "gah-questions gq-chat", "aria-label": label2, "aria-busy": loading, children: [
+      error && /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gq-error", role: "alert", children: [
+        error,
+        /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", onClick: replies.refresh, children: sdk.T("重试", "Retry") })
+      ] }),
+      target ? quoted && !error ? /* @__PURE__ */ jsxRuntime.jsx(QuestionRow, { q: quoted, replies, chat: true, cancel }, seek) : /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gq-meta", children: [
+        !error && /* @__PURE__ */ jsxRuntime.jsx("span", { role: "status", children: loading ? sdk.T("正在核对问题…", "Checking question…") : sdk.T("该问题已更新或无法回复，请重新选择。", "This question changed or is unavailable. Select again.") }),
+        /* @__PURE__ */ jsxRuntime.jsx("button", { className: "gq-chat-cancel", type: "button", onClick: cancel, children: sdk.T("取消", "Cancel") })
+      ] }) : /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
+        /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gq-chat-list", children: [
+          /* @__PURE__ */ jsxRuntime.jsxs("strong", { children: [
+            label2,
+            " (",
+            (data == null ? void 0 : data.total) ?? pending,
+            ")"
+          ] }),
+          items.map((q) => /* @__PURE__ */ jsxRuntime.jsxs(
+            "button",
+            {
+              type: "button",
+              className: "gq-chat-pick",
+              disabled: !canReply(q),
+              title: q.question,
+              onClick: () => select(q),
+              children: [
+                q.round != null && /* @__PURE__ */ jsxRuntime.jsxs("span", { children: [
+                  roundName(q.round),
+                  " · "
+                ] }),
+                q.question
+              ]
+            },
+            keyOf(q)
+          ))
+        ] }),
+        data && /* @__PURE__ */ jsxRuntime.jsx(Pager, { total: data.total, offset, move: (start) => navigate("pending", start) })
+      ] })
+    ] });
+  }
+  function Board({ covered, link, ...props }) {
+    const { replies } = props;
+    const { status, offset, data, loading, error, pending, navigate } = useQuestionList(props, covered);
     const refresh = sdk.T("刷新问题单", "Refresh questions");
     return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-questions", children: [
       /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gq-bar", children: [
@@ -125,30 +246,68 @@
         ] }),
         loading && !data && /* @__PURE__ */ jsxRuntime.jsx("p", { className: "gq-empty", role: "status", children: sdk.T("正在加载问题…", "Loading questions…") }),
         (data == null ? void 0 : data.total) === 0 && /* @__PURE__ */ jsxRuntime.jsx("p", { className: "gq-empty", role: "status", children: status === "pending" ? sdk.T("暂无待回复问题", "No questions awaiting a reply") : status === "answered" ? sdk.T("暂无已回复问题", "No answered questions") : sdk.T("暂无已解决问题", "No resolved questions") }),
-        data == null ? void 0 : data.items.map((q) => /* @__PURE__ */ jsxRuntime.jsx(QuestionRow, { q, replies }, keyOf(q))),
-        data && data.total > limit && /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gq-pages", children: [
-          /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", "aria-label": sdk.T("上一页", "Previous page"), disabled: !offset, onClick: () => navigate(status, offset - limit), children: /* @__PURE__ */ jsxRuntime.jsx(sdk.Icon, { name: "chevron-left" }) }),
-          /* @__PURE__ */ jsxRuntime.jsxs("span", { children: [
-            offset / limit + 1,
-            " / ",
-            Math.ceil(data.total / limit)
-          ] }),
-          /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", "aria-label": sdk.T("下一页", "Next page"), disabled: offset + limit >= data.total, onClick: () => navigate(status, offset + limit), children: /* @__PURE__ */ jsxRuntime.jsx(sdk.Icon, { name: "chevron-right" }) })
-        ] })
+        data == null ? void 0 : data.items.map((q) => /* @__PURE__ */ jsxRuntime.jsx(QuestionRow, { q, replies, link }, keyOf(q))),
+        data && /* @__PURE__ */ jsxRuntime.jsx(Pager, { total: data.total, offset, move: (start) => navigate(status, start) })
       ] }, `${status}:${offset}`)
+    ] });
+  }
+  function Pager({ total, offset, move }) {
+    return total > limit && /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gq-pages", children: [
+      /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", "aria-label": sdk.T("上一页", "Previous page"), disabled: !offset, onClick: () => move(offset - limit), children: /* @__PURE__ */ jsxRuntime.jsx(sdk.Icon, { name: "chevron-left" }) }),
+      /* @__PURE__ */ jsxRuntime.jsxs("span", { children: [
+        offset / limit + 1,
+        " / ",
+        Math.ceil(total / limit)
+      ] }),
+      /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", "aria-label": sdk.T("下一页", "Next page"), disabled: offset + limit >= total, onClick: () => move(offset + limit), children: /* @__PURE__ */ jsxRuntime.jsx(sdk.Icon, { name: "chevron-right" }) })
     ] });
   }
   function Stamp({ seconds }) {
     const date = new Date(seconds * 1e3);
     return /* @__PURE__ */ jsxRuntime.jsx("time", { dateTime: date.toISOString(), title: date.toLocaleString(), children: date.toLocaleString(sdk.T("zh-CN", "en"), { dateStyle: "medium", timeStyle: "short" }) });
   }
-  function QuestionRow({ q, replies }) {
-    var _a;
+  function QuestionRow({ q, replies, link, chat = false, cancel }) {
+    var _a, _b;
     const key = keyOf(q), draft = replies.drafts[key];
     const text = (draft == null ? void 0 : draft.text) ?? "";
     const pending = q.status === "pending" && !(draft == null ? void 0 : draft.sent);
-    const editable = pending && !q.disabled && !!q.parent && !!q.id;
+    const editable = pending && canReply(q);
     const reply = sdk.T("回复并执行", "Reply and run");
+    const controls = editable && /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
+      /* @__PURE__ */ jsxRuntime.jsx(
+        "textarea",
+        {
+          rows: 2,
+          maxLength: maxAnswer,
+          value: text,
+          disabled: draft == null ? void 0 : draft.sending,
+          "aria-label": `${sdk.T("回复", "Reply")}: ${q.question}`,
+          placeholder: sdk.T("输入回复…", "Write a reply…"),
+          onChange: (e) => replies.update(key, { text: e.target.value })
+        }
+      ),
+      (draft == null ? void 0 : draft.error) && /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gq-error", role: "alert", children: [
+        sdk.T("回复失败：", "Reply failed: "),
+        draft.error
+      ] }),
+      /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gq-actions", children: [
+        /* @__PURE__ */ jsxRuntime.jsxs("span", { className: text.length > maxAnswer ? "gq-error" : "", children: [
+          text.length,
+          " / ",
+          maxAnswer
+        ] }),
+        /* @__PURE__ */ jsxRuntime.jsx(
+          "button",
+          {
+            type: chat ? "button" : "submit",
+            disabled: (draft == null ? void 0 : draft.sending) || !text.trim() || text.length > maxAnswer,
+            className: chat ? "gq-chat-send" : void 0,
+            onClick: chat ? () => void replies.send(q) : void 0,
+            children: (draft == null ? void 0 : draft.sending) ? sdk.T("正在提交…", "Sending…") : reply
+          }
+        )
+      ] })
+    ] });
     return /* @__PURE__ */ jsxRuntime.jsxs("article", { className: "gq-row", children: [
       /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gq-meta", children: [
         /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gq-status" + (pending ? " pending" : ""), children: statusName((draft == null ? void 0 : draft.sent) && q.status === "pending" ? "answered" : q.status) }),
@@ -168,7 +327,19 @@
           " ",
           q.task_id
         ] }),
-        /* @__PURE__ */ jsxRuntime.jsx(Stamp, { seconds: q.created })
+        q.round != null && /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gq-round", children: roundName(q.round) }),
+        /* @__PURE__ */ jsxRuntime.jsx(Stamp, { seconds: q.created }),
+        link && /* @__PURE__ */ jsxRuntime.jsx(
+          "button",
+          {
+            type: "button",
+            className: "gq-go-chat",
+            disabled: !q.parent || link.busy && link.current !== q.parent,
+            onClick: () => link.open(q),
+            children: sdk.T("去对话", "Go to chat")
+          }
+        ),
+        cancel && /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gq-chat-cancel", onClick: cancel, children: sdk.T("取消", "Cancel") })
       ] }),
       /* @__PURE__ */ jsxRuntime.jsx("h3", { children: q.question }),
       q.context && /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gq-context", children: [
@@ -176,7 +347,24 @@
         " ",
         q.context
       ] }),
-      !!((_a = q.options) == null ? void 0 : _a.length) && /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gq-options", children: q.options.map((option, i) => editable ? /* @__PURE__ */ jsxRuntime.jsx(
+      !!((_a = q.history) == null ? void 0 : _a.length) && /* @__PURE__ */ jsxRuntime.jsxs("details", { className: "gq-rounds", children: [
+        /* @__PURE__ */ jsxRuntime.jsxs("summary", { children: [
+          sdk.T("历史问答", "Previous rounds"),
+          " (",
+          q.history.length,
+          ")"
+        ] }),
+        q.history.map((item, index) => /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gq-history", children: [
+          /* @__PURE__ */ jsxRuntime.jsx("strong", { children: roundName(item.round ?? index + 1) }),
+          /* @__PURE__ */ jsxRuntime.jsx("div", { children: item.question }),
+          item.context && /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gq-context", children: item.context }),
+          item.answer && /* @__PURE__ */ jsxRuntime.jsxs("div", { children: [
+            /* @__PURE__ */ jsxRuntime.jsx("strong", { children: sdk.T("回复", "Reply") }),
+            item.answer
+          ] })
+        ] }, item.round ?? index))
+      ] }),
+      !!((_b = q.options) == null ? void 0 : _b.length) && /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gq-options", children: q.options.map((option, i) => editable ? /* @__PURE__ */ jsxRuntime.jsx(
         "button",
         {
           type: "button",
@@ -198,35 +386,10 @@
         /* @__PURE__ */ jsxRuntime.jsx("div", { children: q.resolution })
       ] }),
       pending && !editable && /* @__PURE__ */ jsxRuntime.jsx("p", { className: "gq-disabled", children: sdk.T("此问题暂不可回复", "Replies are disabled for this question") }),
-      editable && /* @__PURE__ */ jsxRuntime.jsxs("form", { className: "gq-reply", onSubmit: (e) => {
+      editable && (chat ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gq-reply gq-chat-reply", children: controls }) : /* @__PURE__ */ jsxRuntime.jsx("form", { className: "gq-reply", onSubmit: (e) => {
         e.preventDefault();
         void replies.send(q);
-      }, children: [
-        /* @__PURE__ */ jsxRuntime.jsx(
-          "textarea",
-          {
-            rows: 2,
-            maxLength: maxAnswer,
-            value: text,
-            disabled: draft == null ? void 0 : draft.sending,
-            "aria-label": `${sdk.T("回复", "Reply")}: ${q.question}`,
-            placeholder: sdk.T("输入回复…", "Write a reply…"),
-            onChange: (e) => replies.update(key, { text: e.target.value })
-          }
-        ),
-        (draft == null ? void 0 : draft.error) && /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gq-error", role: "alert", children: [
-          sdk.T("回复失败：", "Reply failed: "),
-          draft.error
-        ] }),
-        /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gq-actions", children: [
-          /* @__PURE__ */ jsxRuntime.jsxs("span", { className: text.length > maxAnswer ? "gq-error" : "", children: [
-            text.length,
-            " / ",
-            maxAnswer
-          ] }),
-          /* @__PURE__ */ jsxRuntime.jsx("button", { type: "submit", disabled: (draft == null ? void 0 : draft.sending) || !text.trim() || text.length > maxAnswer, children: (draft == null ? void 0 : draft.sending) ? sdk.T("正在提交…", "Sending…") : reply })
-        ] })
-      ] })
+      }, children: controls }))
     ] });
   }
   function receiptLabel(state) {
