@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { CHAT_VIEW, errorText, host, Icon, PagePanel, pages, PluginSlot, T, useHost, useOperation, usePages, useViews, views, type HostState, type PluginAPI } from '@gah/sdk';
+import { CHAT_VIEW, defineReact, errorText, host, Icon, PagePanel, pages, PluginSlot, registerMessageNotice, T, useHost, useOperation, usePages, useViews, views, type HostState, type PluginAPI } from '@gah/sdk';
 
-export type QuestionSummary = { pending: number; by_session: Record<string, number>; revision: string | number };
+type QuestionSummary = { pending: number; by_session: Record<string, number>; revision: string | number };
 const statuses = ['pending', 'answered', 'resolved'] as const;
 type Status = typeof statuses[number];
 type Round = {
@@ -49,14 +49,16 @@ function useReplies(api: PluginAPI) {
       const result = await api.post<{ ok: boolean; error?: string }>('question_answer', {
         session_id: q.parent, question_id: q.id, round: q.round, answer: text.trim(),
       });
+      if (api.signal.aborted) return;
       if (result.ok !== true) throw new Error(result.error || T('回复未确认，请检查最新轮次', 'Reply not confirmed. Check the latest round.'));
       // A delayed list response must not re-enable a successful submission.
       update(key, { text: '', sent: true });
     } catch (error) {
+      if (api.signal.aborted) return;
       locked.current.delete(key);
       update(key, { text, error: errorText(error) });
       // Refresh may replace this row (e.g. a stale round), taking its inline error with it.
-      if (!api.signal.aborted) api.notice(`${T('回复失败', 'Reply failed')} #${q.id} · ${roundName(q.round ?? 1)}: ${errorText(error)}`);
+      api.notice(`${T('回复失败', 'Reply failed')} #${q.id} · ${roundName(q.round ?? 1)}: ${errorText(error)}`);
     }
     refresh();
   }
@@ -66,7 +68,7 @@ function useReplies(api: PluginAPI) {
 type BoardProps = { api: PluginAPI; summary: QuestionSummary; replies: ReturnType<typeof useReplies>; parent?: string };
 type ChatLink = { open: (q: Question) => void; busy: boolean; current?: string };
 
-export function QuestionCenter({ api, summary, parent }: Omit<BoardProps, 'replies'>) {
+function QuestionCenter({ api, summary, parent }: Omit<BoardProps, 'replies'>) {
   const replies = useReplies(api);
   const { state, switchingSession, changing } = useHost();
   const { busy, run } = useOperation(api, !!state.parallel_runs);
@@ -121,8 +123,7 @@ function SessionQuestions(props: BoardProps & { parent: string }) {
   const pending = summary.by_session[parent] ?? 0;
   const visible = useViews().active === viewId;
   const covered = !!pages.current(usePages());
-  // ViewPanel owns the plugin's primary id (execution process). Register a
-  // second tab and replace its label in place: unregistering resets to chat.
+  // Replace the label in place. Unregistering on count changes would reset the view to chat.
   const unregister = useRef<() => void>(undefined);
   useLayoutEffect(() => {
     unregister.current = views.register({ id: viewId, order: 4, label: title(pending), composer: false });
@@ -321,3 +322,25 @@ function QuestionRow({ q, replies, link, chat = false, cancel }: {
       : <form className="gq-reply" onSubmit={e => { e.preventDefault(); void replies.send(q); }}>{controls}</form>)}
   </article>;
 }
+
+type QuestionState = {
+  conductor?: { enabled?: string[]; children?: Record<string, unknown> };
+  'conductor-questions'?: { question_summary?: QuestionSummary };
+};
+
+function QuestionsPlugin({ api }: { api: PluginAPI }) {
+  const { state } = useHost();
+  const { conductor, 'conductor-questions': questions } = state as QuestionState;
+  const summary = questions?.question_summary;
+  if (!summary) return null;
+  const sid = state.session_id;
+  const parent = sid && conductor?.enabled?.includes(sid) && !conductor.children?.[sid] ? sid : undefined;
+  return <QuestionCenter api={api} summary={summary} parent={parent} />;
+}
+
+QuestionsPlugin.setup = () => registerMessageNotice(message => {
+  if (message.role !== 'user' || message.source !== 'conductor' || message.metadata?.conductor?.kind !== 'question_answer') return;
+  return { label: T('问题单回复', 'Question reply'), description: T('用户回复了问题单', 'The user replied to the question') };
+});
+
+defineReact(viewId, QuestionsPlugin);

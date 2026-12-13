@@ -1,3 +1,4 @@
+import { useMessageNotice } from '../message-notices';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { T } from '../i18n';
 import type { Message } from '../types';
@@ -34,6 +35,7 @@ const answerOf = (m?: Message) => {
 };
 
 export const MessageNav = memo(function MessageNav({ messages, scroll, offset = 0 }: { messages: Message[]; scroll: RefObject<HTMLElement | null>; offset?: number }) {
+  const describe = useMessageNotice();
   // ``pos`` is the message's element position inside #thread: hidden wake-ups render no
   // element, so it is not ``index - offset`` once one of them precedes the message.
   const nodes = useMemo(() => {
@@ -44,13 +46,13 @@ export const MessageNav = memo(function MessageNav({ messages, scroll, offset = 
       if (isHiddenMessage(m)) continue;
       if (m.role === 'user') out.push({
         index, pos,
-        question: isConductorWake(m) ? conductorWakeLabel(m) : questionOf(m) || T('(空消息)', '(empty message)'),
+        question: describe(m)?.label ?? (isConductorWake(m) ? conductorWakeLabel(m) : questionOf(m) || T('(空消息)', '(empty message)')),
         answer: answerOf(messages[index + 1]),
       });
       pos++;
     }
     return out;
-  }, [messages, offset]);
+  }, [messages, offset, describe]);
   const [active, setActive] = useState(-1), [open, setOpen] = useState(false);
   const panel = useRef<HTMLDivElement | null>(null), closer = useRef<number | undefined>(undefined);
   const show = () => { window.clearTimeout(closer.current); setOpen(true); };

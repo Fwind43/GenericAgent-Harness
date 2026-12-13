@@ -7,6 +7,7 @@ until the asynchronous refresh finishes.
 """
 import json
 import os
+import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -33,7 +34,17 @@ def messages():
 
 
 @pytest.fixture
-def questions(browser, messages):
+def web_plugins():
+    return ["web-sessions", "conductor", "conductor-questions"]
+
+
+@pytest.fixture
+def conductor_state():
+    return dict(enabled=["A", "B"], children={}, tasks=[])
+
+
+@pytest.fixture
+def questions(browser, messages, web_plugins, conductor_state):
     page = browser.new_page()
     errors = []
     page.on("pageerror", lambda exc: errors.append(str(exc)))
@@ -41,7 +52,7 @@ def questions(browser, messages):
     assets.update({f"/assets/{p.name}": p for p in (DIST / "assets").glob("*")})
     assets.update({f"/ui-web-assets/{p.name}": p for p in WEB.glob("*") if p.suffix in (".css", ".js", ".png")})
     plugins = []
-    for name in ("web-sessions", "conductor"):
+    for name in ("web-sessions", "conductor", "conductor-questions"):
         script, style = f"/{name}/client.js", f"/{name}/client.css"
         assets[script], assets[style] = PLUGINS / name / "client.js", PLUGINS / name / "client.css"
         plugins.append(dict(name=name, rev=1, script=script, style=style))
@@ -54,9 +65,12 @@ def questions(browser, messages):
     def state():
         by_session = {s: sum(q["status"] == "pending" and q["parent"] == s for q in rows) for s in ("A", "B")}
         summary = dict(pending=sum(by_session.values()), by_session=by_session, revision=len(answers))
-        return dict(session_id=current, sessions=[dict(id=s, title=f"Session {s}") for s in ("A", "B")],
-                    running=False, messages=messages, web_plugins=plugins,
-                    conductor=dict(enabled=["A", "B"], tasks=[], question_summary=summary))
+        snapshot = dict(session_id=current, sessions=[dict(id=s, title=f"Session {s}") for s in ("A", "B")],
+                        running=False, messages=messages, web_plugins=[p for p in plugins if p["name"] in web_plugins],
+                        conductor=conductor_state)
+        if "conductor-questions" in web_plugins:
+            snapshot["conductor-questions"] = dict(question_summary=summary)
+        return snapshot
 
     def serve(route):
         nonlocal current
@@ -73,7 +87,7 @@ def questions(browser, messages):
         if path == "/api/events":
             return route.fulfill(content_type="text/event-stream",
                                  body=f"event: snapshot\ndata: {json.dumps(state())}\n\n")
-        if path == "/api/p/conductor/questions":
+        if path == "/api/p/conductor-questions/questions":
             body = route.request.post_data_json
             lists.append(body)
             scoped = [q for q in rows if q["parent"] == body.get("session_id", q["parent"])]
@@ -81,7 +95,7 @@ def questions(browser, messages):
             items = [q for q in scoped if q["status"] == body["status"]]
             start = body["offset"]
             return route.fulfill(json=dict(items=items[start:start + body["limit"]], total=len(items), counts=counts))
-        if path == "/api/p/conductor/question_answer":
+        if path == "/api/p/conductor-questions/question_answer":
             body = route.request.post_data_json
             answers.append(body)
             for q in rows:
@@ -106,6 +120,72 @@ def add_runs(messages, triggers):
         run = dict(run_id=f"r{i}", created_at=1700000000 + i)
         messages.append(dict(role="user", **run, **trigger))
         messages.append(dict(role="assistant", text="Done", status="done", turns=[], **run))
+
+
+@pytest.mark.parametrize("child", [False, True], ids=["not-enabled", "child"])
+def test_only_parent_gets_session_questions(questions, conductor_state, child):
+    page, lists, answers, _ = questions
+    if child:
+        conductor_state["children"]["A"] = dict(parent="B", task_id="t1")
+    else:
+        conductor_state["enabled"].remove("A")
+    page.goto("http://questions.test/")
+    link = page.locator('.gah-page-link[data-page="conductor-questions"]')
+    pw.expect(link).to_contain_text("(2)")
+    pw.expect(page.locator("#gah-view-tab-conductor-questions")).to_have_count(0)
+    pw.expect(page.locator("#form .gq-chat")).to_have_count(0)
+    link.click()
+    pw.expect(page.locator(".gah-questions:visible h3")).to_have_text(["Question A", "Question B"])
+    assert lists and all("session_id" not in body for body in lists)
+    assert not answers
+
+
+def test_questions_hot_toggle(questions, messages, web_plugins):
+    page, lists, answers, _ = questions
+    name = "conductor-questions"
+    web_plugins.remove(name)
+    page.add_init_script("localStorage.setItem('gah-lang', 'en')")
+    add_runs(messages, [dict(text="Saved reply", source="conductor",
+                             metadata=dict(conductor=dict(kind="question_answer"))), dict(text="Next")])
+    assets = page.locator('head [data-gah-plugin="conductor-questions"]')
+    local = page.locator("#gah-view-tab-conductor-questions")
+    link = page.locator('.gah-page-link[data-page="conductor-questions"]')
+    process = page.locator("#gah-view-tab-conductor")
+    labels = page.locator("#thread .cw-label")
+    rail = page.locator(".gah-msg-nav-node").first
+    chat = page.locator("#form .gq-chat")
+    page.goto("http://questions.test/")
+    pw.expect(process).to_be_visible()
+    pw.expect(assets).to_have_count(0)
+    pw.expect(local).to_have_count(0)
+    pw.expect(labels).to_have_count(0)
+    assert not lists
+
+    # Apply full SDK snapshots on a single document, including unchanged historical rows.
+    for _ in range(2):
+        web_plugins.append(name)
+        page.evaluate("() => window.GAH.host.refresh()")
+        pw.expect(local).to_be_visible()
+        pw.expect(assets).to_have_count(2)
+        pw.expect(link).to_have_count(1)
+        page.locator("#gah-view-tab-chat").click()
+        pw.expect(labels).to_have_text(["Question reply"])
+        pw.expect(rail).to_have_attribute("aria-label", re.compile("Question reply$"))
+        chat.locator(".gq-chat-pick").click()
+        draft = chat.locator("textarea")
+        pw.expect(draft).to_have_value("")
+        draft.fill("Unsaved")
+
+        web_plugins.remove(name)
+        page.evaluate("() => window.GAH.host.refresh()")
+        for element in (assets, local, link, chat, labels):
+            pw.expect(element).to_have_count(0)
+        pw.expect(rail).to_have_attribute("aria-label", re.compile("Saved reply$"))
+        count = len(lists)
+        process.click()
+        pw.expect(page.locator("#gah-view-conductor .gah-proc-event-tag")).to_have_text(["Task wake-up", "User message"])
+        page.locator("#gah-view-tab-chat").click()
+        assert len(lists) == count and not answers
 
 
 @pytest.mark.parametrize("lang,reply,description,active,event", [
@@ -197,7 +277,7 @@ def test_global_reply_preserves_local_draft(questions, width):
 
     if width == 375:
         page.locator("#sideOpen").click()
-    link = page.locator('.gah-page-link[data-page="conductor"]')
+    link = page.locator('.gah-page-link[data-page="conductor-questions"]')
     pw.expect(link).to_contain_text("(2)")
     link.click()
     board = page.locator(".gah-questions:visible")
@@ -227,7 +307,7 @@ def test_global_reply_preserves_local_draft(questions, width):
 
 def test_failed_reply_preserves_text_for_retry(questions):
     page, _, answers, _ = questions
-    page.route("**/api/p/conductor/question_answer*",
+    page.route("**/api/p/conductor-questions/question_answer*",
                lambda route: route.fulfill(json={"ok": False}), times=1)
     page.goto("http://questions.test/")
     local = page.locator("#gah-view-conductor-questions")
@@ -268,8 +348,8 @@ def test_answering_last_page_returns_to_first_page(questions):
 def global_board(page):
     if page.locator("#sideOpen").is_visible():
         page.locator("#sideOpen").click()
-    page.locator('.gah-page-link[data-page="conductor"]').click()
-    return page.locator("#gah-page-conductor")
+    page.locator('.gah-page-link[data-page="conductor-questions"]').click()
+    return page.locator("#gah-page-conductor-questions")
 
 
 @pytest.mark.parametrize("width,lang,go,send", [

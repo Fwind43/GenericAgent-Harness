@@ -1,6 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { host, useHost, T, defineReact, pages, ProcessLog, ViewPanel, type HostState, type Message, type PluginAPI } from '@gah/sdk';
-import { QuestionCenter, type QuestionSummary } from './questions';
+import { host, useHost, useMessageNotice, T, defineReact, pages, ProcessLog, ViewPanel, type HostState, type Message, type PluginAPI } from '@gah/sdk';
 
 type ReceiptState = 'pending' | 'received' | 'unused' | 'unconfirmed';
 function receiptLabel(state: ReceiptState) {
@@ -51,7 +50,6 @@ const PROGRESS_STATUS: Record<string, [string, string]> = {
 };
 type Conductor = {
   enabled: string[]; tasks: Task[]; current?: string | null;
-  question_summary?: QuestionSummary;
   active?: string[];  // conductor sessions in active mode
   reflect?: string[];  // sessions with event reflection switched on (default off)
   reflections?: Reflection[];
@@ -545,8 +543,6 @@ function Toggle({ api }: { api: PluginAPI }) {
 
 function eventLabel(message: Message) {
   const source = message.source ?? '', text = message.text ?? '';
-  const kind = message.metadata?.conductor?.kind;
-  if (source === 'conductor' && kind === 'question_answer') return T('问题单回复', 'Question reply');
   if (source === 'conductor-reflect' || text.startsWith('[Conductor event')) return T('\u4e8b\u4ef6\u901a\u77e5', 'Event');
   if (source.startsWith('conductor') || text.startsWith('[Conductor]')) return T('\u5b50\u4efb\u52a1\u5524\u9192', 'Task wake-up');
   return T('\u7528\u6237\u6d88\u606f', 'User message');
@@ -560,6 +556,7 @@ function scrollParent(el: HTMLElement | null) {
 }
 
 function ProcessHistory({ messages }: { messages: Message[] }) {
+  const notice = useMessageNotice();
   // Show every run plus the user/event messages that woke it, in conversation order.
   const items = messages.map((message, index) => ({ message, index })).filter(({ message }) =>
     message.role === 'user' ? !!(message.text || message.partial) : message.role === 'assistant' && !!(message.turns?.length || message.partial));
@@ -594,7 +591,7 @@ function ProcessHistory({ messages }: { messages: Message[] }) {
       if (message.role !== 'assistant') {
         const text = message.text ?? '';
         return <details key={index} className="gah-proc-event">
-          <summary><span className="gah-proc-event-tag">{eventLabel(message)}</span><span className="gah-proc-event-text">{text.replace(/\s+/g, ' ').trim().slice(0, 240)}</span></summary>
+          <summary><span className="gah-proc-event-tag">{notice(message)?.label ?? eventLabel(message)}</span><span className="gah-proc-event-text">{text.replace(/\s+/g, ' ').trim().slice(0, 240)}</span></summary>
           <div className="gah-proc-event-body">{text}</div>
         </details>;
       }
@@ -607,24 +604,20 @@ function ProcessHistory({ messages }: { messages: Message[] }) {
   </div>;
 }
 
-function ConductorViews({ api }: { api: PluginAPI }) {
+function ConductorProcessView({ api }: { api: PluginAPI }) {
   const { state } = useHost();
   const conductor = (state as unknown as { conductor?: Conductor }).conductor;
   const sid = state.session_id;
-  const enabled = sid && conductor?.enabled?.includes(sid);
-  return <>
-    {conductor?.question_summary && <QuestionCenter api={api} summary={conductor.question_summary}
-      parent={enabled && !conductor.children?.[sid] ? sid : undefined} />}
-    {enabled && <ViewPanel api={api} label={T('指挥家执行过程', 'Conductor execution process')} order={5} className="gah-proc-view">
-      <ProcessHistory key={sid} messages={state.messages ?? []} />
-    </ViewPanel>}
-  </>;
+  if (!sid || !conductor?.enabled?.includes(sid)) return null;
+  return <ViewPanel api={api} label={T('指挥家执行过程', 'Conductor execution process')} order={5} className="gah-proc-view">
+    <ProcessHistory key={sid} messages={state.messages ?? []} />
+  </ViewPanel>;
 }
 
 function ConductorPlugin({ api }: { api: PluginAPI }) {
   useEffect(() => api.mount('composer-menu', <Toggle api={api} />), [api]);
   useEffect(() => api.mount('header', <Panel api={api} />), [api]);
-  return <ConductorViews api={api} />;
+  return <ConductorProcessView api={api} />;
 }
 
 defineReact('conductor', ConductorPlugin);
