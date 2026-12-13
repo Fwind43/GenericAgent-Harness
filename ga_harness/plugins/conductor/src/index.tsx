@@ -545,8 +545,7 @@ function Toggle({ api }: { api: PluginAPI }) {
 
 function eventLabel(message: Message) {
   const source = message.source ?? '', text = message.text ?? '';
-  // The SDK's notice kind union predates question_answer.
-  const kind: string | undefined = message.metadata?.conductor?.kind;
+  const kind = message.metadata?.conductor?.kind;
   if (source === 'conductor' && kind === 'question_answer') return T('问题单回复', 'Question reply');
   if (source === 'conductor-reflect' || text.startsWith('[Conductor event')) return T('\u4e8b\u4ef6\u901a\u77e5', 'Event');
   if (source.startsWith('conductor') || text.startsWith('[Conductor]')) return T('\u5b50\u4efb\u52a1\u5524\u9192', 'Task wake-up');

@@ -91,6 +91,62 @@ def questions(browser, messages):
         assert not errors
 
 
+def add_runs(messages, triggers):
+    # Runs.start attaches source and metadata to the triggering user row, not the assistant.
+    for i, trigger in enumerate(triggers):
+        run = dict(run_id=f"r{i}", created_at=1700000000 + i)
+        messages.append(dict(role="user", **run, **trigger))
+        messages.append(dict(role="assistant", text="Done", status="done", turns=[], **run))
+
+
+@pytest.mark.parametrize("lang,reply,description,active,event", [
+    ("zh", "问题单回复", "用户回复了问题单", "自主推进", "事件触发"),
+    ("en", "Question reply", "The user replied to the question", "Autopilot", "Event triggered"),
+])
+def test_chat_question_reply_and_navigation(questions, messages, lang, reply, description, active, event):
+    page, _, answers, _ = questions
+    page.add_init_script(f"localStorage.setItem('gah-lang', '{lang}')")
+    notice = dict(conductor=dict(kind="question_answer", question_id="q1", task_id="t1"))
+    text = "Question reply: blue"
+    add_runs(messages, [
+        dict(text=text, source="conductor", metadata=notice),
+        dict(text=text),
+        dict(text=text, source="conductor"),
+        dict(text=text, source="user", metadata=notice),
+        dict(text=text, metadata=notice),
+        dict(text="Finished", source="conductor", metadata=dict(conductor=dict(kind="wake"))),
+        dict(text="Review", source="conductor", metadata=dict(conductor=dict(kind="review"))),
+        dict(text="[Conductor] Delegated task(s) finished:"),
+        dict(text="[Conductor] Task(s) still awaiting your review:"),
+        dict(text="[Autopilot] Continuing"),
+        dict(text="Continuing", source="conductor", metadata=dict(conductor=dict(kind="active"))),
+        dict(text="Event", source="conductor-reflect", metadata=dict(conductor=dict(kind="reflect"))),
+        dict(text="Repo change", source="conductor-reflect", metadata=notice),
+        dict(text="[Conductor] Active mode: green", source="conductor",
+             metadata=dict(conductor=dict(kind="question_answer"))),
+    ])
+    page.goto("http://questions.test/")
+    # Pending questions open the board automatically. Navigation only mounts in chat.
+    pw.expect(page.locator("#gah-view-conductor-questions")).to_be_visible()
+    page.locator("#gah-view-tab-chat").click()
+    cards = page.locator("#thread .conductor-wake")
+    pw.expect(cards.locator(".cw-label")).to_have_text([reply, active, active, event, event, reply])
+    for card in (cards.first, cards.last):
+        pw.expect(card).to_be_visible()
+        pw.expect(card.locator(".cw-head > span").nth(1)).to_have_text(description)
+        pw.expect(card.locator(".cw-details")).to_have_count(0)
+        pw.expect(card).not_to_contain_text("blue")
+        pw.expect(card).not_to_contain_text("green")
+    pw.expect(page.locator("#thread .msg.user")).to_have_count(4)
+    expected = [reply, text, text, text, text, active, active, event, event, reply]
+    rail = page.locator(".gah-msg-nav-node")
+    pw.expect(rail).to_have_count(len(expected))
+    assert rail.first.get_attribute("aria-label").endswith(reply)
+    rail.first.hover()
+    pw.expect(page.locator(".gah-msg-nav-item .t")).to_have_text(expected)
+    assert not answers
+
+
 @pytest.mark.parametrize("lang,reply,wake,event,user", [
     ("zh", "问题单回复", "子任务唤醒", "事件通知", "用户消息"),
     ("en", "Question reply", "Task wake-up", "Event", "User message"),
@@ -100,8 +156,7 @@ def test_process_question_reply_label(questions, messages, lang, reply, wake, ev
     page.add_init_script(f"localStorage.setItem('gah-lang', '{lang}')")
     notice = dict(conductor=dict(kind="question_answer", question_id="q1", task_id="t1"))
     text = "Question reply: approved"
-    # Runs.start attaches source and metadata to the triggering user row, not the assistant.
-    for i, trigger in enumerate([
+    add_runs(messages, [
         dict(text=text, source="conductor", metadata=notice),
         dict(text=text),
         dict(text=text, source="user", metadata=notice),
@@ -110,10 +165,7 @@ def test_process_question_reply_label(questions, messages, lang, reply, wake, ev
         dict(text="[Conductor] Delegated task(s) finished:"),
         dict(text="Repo change", source="conductor-reflect"),
         dict(text="[Conductor event · repo]"),
-    ]):
-        run = dict(run_id=f"r{i}", created_at=1700000000 + i)
-        messages.append(dict(role="user", **run, **trigger))
-        messages.append(dict(role="assistant", text="Done", status="done", turns=[], **run))
+    ])
 
     page.goto("http://questions.test/")
     page.locator("#gah-view-tab-conductor").click()
