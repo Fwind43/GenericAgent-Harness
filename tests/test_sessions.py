@@ -275,3 +275,37 @@ def test_snapshot_reads_previews_and_repairs_missing_or_stale_rows(tmp_path):
     assert store.current(tail=tail)["messages"] == [page_stub(branch[0]), branch[1]]
     with store._db() as db:
         assert db.execute("SELECT count(*) FROM session_previews WHERE session_id=?", (sid,)).fetchone()[0] == 2
+
+
+def test_snapshot_batches_preview_backfill(tmp_path):
+    from ga_harness.message_summary import page_stub
+
+    store = Sessions(agent(), tmp_path / "sessions.db")
+    sid = store.current()["id"]
+    messages = [{"role": "user", "text": f"message {i}"} for i in range(1200)]
+    store.save(messages)
+    expected = [page_stub(m) for m in messages[:-12]] + messages[-12:]
+    with store._db() as db:
+        db.execute("DELETE FROM session_previews WHERE session_id=?", (sid,))
+        queries = []
+        db.set_trace_callback(queries.append)
+        try:
+            assert store._snapshot(db, sid, 12) == expected
+            # The cold path reads three batches, plus the count, preview scan and tail.
+            assert sum(q.startswith("SELECT") for q in queries) == 6
+            assert db.execute("SELECT count(*) FROM session_previews WHERE session_id=?", (sid,)).fetchone()[0] == 1188
+
+            # Two distant holes only fetch their heads, even in a warm history.
+            db.execute("DELETE FROM session_previews WHERE session_id=? AND idx IN (1,1180)", (sid,))
+            queries.clear()
+            assert store._snapshot(db, sid, 12) == expected
+            assert sum(q.startswith("INSERT") for q in queries) == 2
+            heads = [q for q in queries if "COALESCE(head,body)" in q]
+            assert len(heads) == 1 and "idx IN (1,1180)" in heads[0]
+
+            queries.clear()
+            assert store._snapshot(db, sid, 12) == expected
+            assert sum(q.startswith("SELECT") for q in queries) == 3
+            assert not any("COALESCE(head,body)" in q or q.startswith("INSERT") for q in queries)
+        finally:
+            db.set_trace_callback(None)

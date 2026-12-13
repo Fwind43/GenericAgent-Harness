@@ -506,14 +506,24 @@ class Sessions:
             "WHERE m.session_id=? AND m.idx<? ORDER BY m.idx", (sid, cut)
         ):
             if preview is None:
-                # Backfill only this conversation, once, without decoding old tool output.
-                raw = db.execute("SELECT COALESCE(head,body) FROM session_messages WHERE session_id=? AND idx=?",
-                                 (sid, idx)).fetchone()[0]
-                preview = cls._preview(json.loads(raw))
-                missing.append((sid, idx, digest, preview))
+                missing.append((idx, digest, len(parts)))
             parts.append(preview)
-        if missing:
-            db.executemany(cls._UPSERT_PREVIEW, missing)
+        # Read only missing heads in batches, staying below SQLite's parameter limit.
+        # Warm snapshots keep their covering scan without reading historical bodies.
+        for start in range(0, len(missing), 400):
+            batch = missing[start:start + 400]
+            positions = {idx: (digest, pos) for idx, digest, pos in batch}
+            placeholders = ",".join("?" for _ in batch)
+            repairs = []
+            for idx, raw in db.execute(
+                "SELECT idx,COALESCE(head,body) FROM session_messages "
+                f"WHERE session_id=? AND idx IN ({placeholders})", (sid, *positions)
+            ):
+                digest, pos = positions[idx]
+                preview = cls._preview(json.loads(raw))
+                parts[pos] = preview
+                repairs.append((sid, idx, digest, preview))
+            db.executemany(cls._UPSERT_PREVIEW, repairs)
         parts.extend(row[0] for row in db.execute(
             "SELECT body FROM session_messages WHERE session_id=? AND idx>=? ORDER BY idx", (sid, cut)
         ))
