@@ -140,6 +140,31 @@ def test_only_parent_gets_session_questions(questions, conductor_state, child):
     assert not answers
 
 
+def open_session_questions(page):
+    page.locator("#gah-view-tab-conductor-questions").click()
+    return page.locator("#gah-view-conductor-questions")
+
+
+def test_switching_parents_keeps_questions_opt_in(questions):
+    page, _, answers, _ = questions
+    page.goto("http://questions.test/")
+    chat = page.locator("#gah-view-tab-chat")
+    pick = page.locator(".gq-chat-pick")
+    pw.expect(pick).to_contain_text("Question A")
+    local = open_session_questions(page)
+    local.locator("textarea").fill("Draft A")
+
+    # Both parents have the same pending count. Selection belongs only to A.
+    for name in ("B", "A"):
+        page.locator(".gah-sess-title").filter(has_text=f"Session {name}").click()
+        pw.expect(pick).to_contain_text(f"Question {name}")
+        pw.expect(chat).to_have_attribute("aria-selected", "true")
+        pw.expect(local).to_be_hidden()
+        pw.expect(page.locator("#input")).to_be_visible()
+    pw.expect(open_session_questions(page).locator("textarea")).to_have_value("Draft A")
+    assert not answers
+
+
 def test_questions_hot_toggle(questions, messages, web_plugins):
     page, lists, answers, _ = questions
     name = "conductor-questions"
@@ -168,7 +193,8 @@ def test_questions_hot_toggle(questions, messages, web_plugins):
         pw.expect(local).to_be_visible()
         pw.expect(assets).to_have_count(2)
         pw.expect(link).to_have_count(1)
-        page.locator("#gah-view-tab-chat").click()
+        pw.expect(local).to_contain_text("(1)")
+        pw.expect(page.locator("#gah-view-tab-chat")).to_have_attribute("aria-selected", "true")
         pw.expect(labels).to_have_text(["Question reply"])
         pw.expect(rail).to_have_attribute("aria-label", re.compile("Question reply$"))
         chat.locator(".gq-chat-pick").click()
@@ -215,9 +241,8 @@ def test_chat_question_reply_and_navigation(questions, messages, lang, reply, de
              metadata=dict(conductor=dict(kind="question_answer"))),
     ])
     page.goto("http://questions.test/")
-    # Pending questions open the board automatically. Navigation only mounts in chat.
-    pw.expect(page.locator("#gah-view-conductor-questions")).to_be_visible()
-    page.locator("#gah-view-tab-chat").click()
+    pw.expect(page.locator("#gah-view-tab-conductor-questions")).to_contain_text("(1)")
+    pw.expect(page.locator("#gah-view-tab-chat")).to_have_attribute("aria-selected", "true")
     cards = page.locator("#thread .conductor-wake")
     pw.expect(cards.locator(".cw-label")).to_have_text([reply, active, active, event, event, reply])
     for card in (cards.first, cards.last):
@@ -268,7 +293,7 @@ def test_global_reply_preserves_local_draft(questions, width):
     page, lists, answers, _ = questions
     page.set_viewport_size(dict(width=width, height=800))
     page.goto("http://questions.test/")
-    local = page.locator("#gah-view-conductor-questions")
+    local = open_session_questions(page)
     pw.expect(local.locator("h3")).to_have_text("Question A")
     pw.expect(page.locator("#gah-view-tab-conductor-questions")).to_contain_text("(1)")
     draft = "A only — 尚未提交"
@@ -310,7 +335,7 @@ def test_failed_reply_preserves_text_for_retry(questions):
     page.route("**/api/p/conductor-questions/question_answer*",
                lambda route: route.fulfill(json={"ok": False}), times=1)
     page.goto("http://questions.test/")
-    local = page.locator("#gah-view-conductor-questions")
+    local = open_session_questions(page)
     text = local.locator("textarea")
     submit = local.locator('button[type="submit"]')
     text.fill("   ")
@@ -330,7 +355,7 @@ def test_answering_last_page_returns_to_first_page(questions):
     page, lists, answers, rows = questions
     rows.extend(dict(rows[0], id=f"q{i}", question=f"Item {i}") for i in range(2, 14))
     page.goto("http://questions.test/")
-    local = page.locator("#gah-view-conductor-questions")
+    local = open_session_questions(page)
     pw.expect(local.locator("article")).to_have_count(12)
     local.locator("textarea").first.fill("First page draft")
     local.locator(".gq-pages button").last.click()
@@ -365,7 +390,7 @@ def test_go_to_parent_chat_and_reply(questions, width, lang, go, send):
     runs = []
     page.on("request", lambda r: runs.append(r.url) if urlsplit(r.url).path == "/api/run" else None)
     page.goto("http://questions.test/")
-    local = page.locator("#gah-view-conductor-questions")
+    local = open_session_questions(page)
     local.locator("textarea").fill("A draft")
     board = global_board(page)
     pw.expect(board.locator(".gq-go-chat")).to_have_text([go, go])
@@ -409,8 +434,7 @@ def test_chat_pick_cancel_and_follow_up(questions):
     first.update(round=1)
     rows.append(dict(first, id="q2", question="Another question"))
     page.goto("http://questions.test/")
-    pw.expect(page.locator("#gah-view-conductor-questions article")).to_have_count(2)
-    page.locator("#gah-view-tab-chat").click()
+    pw.expect(page.locator("#gah-view-tab-conductor-questions")).to_contain_text("(2)")
     picks = page.locator(".gq-chat-pick")
     pw.expect(picks).to_have_count(2)
     text = page.locator(".gq-chat-reply textarea")
@@ -451,8 +475,6 @@ def test_stale_chat_reply_requires_reselection(questions):
     page, _, answers, rows = questions
     rows[0].update(round=1)
     page.goto("http://questions.test/")
-    pw.expect(page.locator("#gah-view-conductor-questions article")).to_be_visible()
-    page.locator("#gah-view-tab-chat").click()
     page.locator(".gq-chat-pick").click()
     text = page.locator(".gq-chat-reply textarea")
     text.fill("Old answer")

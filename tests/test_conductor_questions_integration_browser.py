@@ -227,8 +227,12 @@ def test_global_answer_wakes_only_its_parent(browser, host, lang, reply):
         page.add_init_script(f"localStorage.setItem('gah-lang', '{lang}')")
         page.goto(url)
         local = page.locator("#gah-view-conductor-questions")
+        tab = page.locator("#gah-view-tab-conductor-questions")
+        pw.expect(tab).to_contain_text("(1)")
+        pw.expect(page.locator("#gah-view-tab-chat")).to_have_attribute("aria-selected", "true")
+        pw.expect(page.locator(".gq-chat-pick")).to_contain_text("Question A")
+        tab.click()
         pw.expect(local.locator("h3")).to_have_text("Question A")
-        pw.expect(page.locator("#gah-view-tab-conductor-questions")).to_contain_text("(1)")
         draft = "A only — 尚未提交"
         local.locator("textarea").fill(draft)
         link = page.locator(LINK)
@@ -271,7 +275,8 @@ def test_global_answer_wakes_only_its_parent(browser, host, lang, reply):
             qb, 1, "answered", "Second")
 
         page.locator(".gah-sess-title").filter(has_text="Parent B").click()
-        page.locator("#gah-view-tab-chat").click()
+        pw.expect(tab).to_contain_text("(0)")
+        pw.expect(page.locator("#gah-view-tab-chat")).to_have_attribute("aria-selected", "true")
         card = page.locator("#thread .cw-label")
         pw.expect(card).to_be_visible()
         pw.expect(card).to_have_text(reply)
@@ -346,6 +351,7 @@ def test_chat_reply_rounds(browser, host, pending_pair, width, height):
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.goto(url)
         local = page.locator("#gah-view-conductor-questions")
+        page.locator("#gah-view-tab-conductor-questions").click()
         pw.expect(local.locator("h3")).to_have_text(POSTER)
         local.locator("textarea").fill(draft)
         with page.expect_response(lambda r: urlsplit(r.url).path == LISTING
@@ -605,11 +611,13 @@ def test_hot_toggle_during_follow_up(browser, host, pending_pair, reload_page):
         # A separate reload case must not mask a broken live reactivation.
         if reload_page:
             page.reload()
-            page.locator("#gah-view-tab-chat").click()
         try:
             pw.expect(link).to_contain_text("(2)")
             pw.expect(tab).to_contain_text("(1)")
+            pw.expect(page.locator("#gah-view-tab-chat")).to_have_attribute("aria-selected", "true")
+            pw.expect(page.locator("#input")).to_be_visible()
             pw.expect(pick).to_contain_text(TIME)
+            pw.expect(pick).to_be_visible()
         finally:
             _capture(page, "after-reload" if reload_page else "same-page")
         board, displayed = pending()

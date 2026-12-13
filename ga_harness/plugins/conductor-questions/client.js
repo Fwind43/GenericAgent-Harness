@@ -82,12 +82,6 @@
       });
     }
     react.useLayoutEffect(() => {
-      const key = Symbol.for("gah.conductor-questions.defaultParent");
-      const page2 = document;
-      if (parent && page2[key] !== parent) sdk.views.select(viewId);
-      page2[key] = parent;
-    }, [parent]);
-    react.useLayoutEffect(() => {
       if (!target) return;
       if (target.parent !== sid) {
         setTarget(void 0);
@@ -103,7 +97,7 @@
     }, [sent]);
     const link = { open, busy: !!switchingSession || busy, current: !switchingSession && !changing ? sid : void 0 };
     return /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
-      parent && /* @__PURE__ */ jsxRuntime.jsx(SessionQuestions, { api, summary, replies, parent }),
+      parent && /* @__PURE__ */ jsxRuntime.jsx(SessionQuestions, { api, summary, replies, parent }, parent),
       parent && chat && !switchingSession && (!!summary.by_session[parent] || !!target) && /* @__PURE__ */ jsxRuntime.jsx(sdk.PluginSlot, { api, name: "composer-top", children: /* @__PURE__ */ jsxRuntime.jsx(
         ChatQuestions,
         {
@@ -132,7 +126,7 @@
       var _a;
       return (_a = unregister.current) == null ? void 0 : _a.call(unregister);
     }, []);
-    return /* @__PURE__ */ jsxRuntime.jsx(sdk.PluginSlot, { api, name: "view", children: /* @__PURE__ */ jsxRuntime.jsx("section", { className: "gah-view", id: "gah-view-" + viewId, role: "tabpanel", "aria-labelledby": "gah-view-tab-" + viewId, hidden: !visible, children: visible && /* @__PURE__ */ jsxRuntime.jsx(Board, { ...props, covered }, parent) }) });
+    return /* @__PURE__ */ jsxRuntime.jsx(sdk.PluginSlot, { api, name: "view", children: /* @__PURE__ */ jsxRuntime.jsx("section", { className: "gah-view", id: "gah-view-" + viewId, role: "tabpanel", "aria-labelledby": "gah-view-tab-" + viewId, hidden: !visible, children: visible && /* @__PURE__ */ jsxRuntime.jsx(Board, { ...props, covered }) }) });
   }
   function useQuestionList({ api, summary, replies, parent }, covered = false, seek) {
     const [status, setStatus] = react.useState("pending");

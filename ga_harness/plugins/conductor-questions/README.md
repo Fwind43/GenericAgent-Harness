@@ -7,7 +7,8 @@ module keeps the original parent tools and prompts. Counts alone do not opt in.
 
 ## Replying to a question
 
-Open the session's question list or the sidebar's global list across sessions.
+Chat stays open when questions arrive. The session tab shows the pending count.
+Select it to open the question list, or use the sidebar's global list across sessions.
 You can reply to the current round in either of two ways.
 
 - **In the list**, choose an option or enter text under the question and submit.

@@ -94,17 +94,7 @@ function QuestionCenter({ api, summary, parent }: Omit<BoardProps, 'replies'>) {
     });
   }
 
-  // The script itself reloads on hot enable. Default once per parent in this
-  // document, without taking the user out of chat when the same tab remounts.
-  useLayoutEffect(() => {
-    const key = Symbol.for('gah.conductor-questions.defaultParent');
-    const page = document as Document & { [key]?: string };
-    if (parent && page[key] !== parent) views.select(viewId);
-    page[key] = parent;
-  }, [parent]);
-
-  // Run after the session tab's default selection, even if the host snapshot and
-  // the navigation arrive in one commit. Never carry a quote into another chat.
+  // Only an explicit question link may navigate. Never carry a quote into another chat.
   useLayoutEffect(() => {
     if (!target) return;
     if (target.parent !== sid) { setTarget(undefined); return; }
@@ -116,7 +106,8 @@ function QuestionCenter({ api, summary, parent }: Omit<BoardProps, 'replies'>) {
   useEffect(() => { if (sent) setTarget(undefined); }, [sent]);
   const link = { open, busy: !!switchingSession || busy, current: !switchingSession && !changing ? sid : undefined };
   return <>
-    {parent && <SessionQuestions api={api} summary={summary} replies={replies} parent={parent} />}
+    {/* Unregister the old parent's tab on switch so its selection stays local. */}
+    {parent && <SessionQuestions key={parent} api={api} summary={summary} replies={replies} parent={parent} />}
     {parent && chat && !switchingSession && (!!summary.by_session[parent] || !!target) && <PluginSlot api={api} name="composer-top">
       <ChatQuestions key={parent} api={api} summary={summary} replies={replies} parent={parent}
         target={target?.parent === parent ? target : undefined} select={setTarget} />
@@ -140,7 +131,7 @@ function SessionQuestions(props: BoardProps & { parent: string }) {
   useLayoutEffect(() => () => unregister.current?.(), []);
   return <PluginSlot api={api} name="view">
     <section className="gah-view" id={'gah-view-' + viewId} role="tabpanel" aria-labelledby={'gah-view-tab-' + viewId} hidden={!visible}>
-      {visible && <Board key={parent} {...props} covered={covered} />}
+      {visible && <Board {...props} covered={covered} />}
     </section>
   </PluginSlot>;
 }
