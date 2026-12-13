@@ -1,6 +1,7 @@
 (function(jsxRuntime, react, reactDom, sdk) {
   "use strict";
   const EFFORTS = ["low", "medium", "high"];
+  const TASK_STATES = ["open", "ready", "claimed", "in_review", "blocked", "done", "cancelled"];
   const COORD = "coordinator";
   const errText = (error) => String((error == null ? void 0 : error.message) || error);
   function useSwarm(api) {
@@ -121,20 +122,21 @@
       ] }, n))
     ] });
   }
+  const mentionParts = (text) => text.split(/(^|[^\p{L}\p{N}_@])(@[a-zA-Z][a-zA-Z0-9_-]{0,31})/u);
   function markMentions(root) {
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
       acceptNode: (n) => {
         var _a;
-        return ((_a = n.parentElement) == null ? void 0 : _a.closest("code,pre,a,.gah-sw-at")) ? NodeFilter.FILTER_REJECT : /@[a-z0-9_-]/i.test(n.nodeValue || "") ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+        return ((_a = n.parentElement) == null ? void 0 : _a.closest("code,pre,a,.gah-sw-at")) ? NodeFilter.FILTER_REJECT : (n.nodeValue || "").includes("@") ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
       }
     });
     const nodes = [];
     while (walker.nextNode()) nodes.push(walker.currentNode);
     for (const node of nodes) {
       const frag = document.createDocumentFragment();
-      for (const part of (node.nodeValue || "").split(/(@[a-z0-9_-]+)/gi)) {
+      for (const [i, part] of mentionParts(node.data).entries()) {
         if (!part) continue;
-        if (part.startsWith("@")) {
+        if (i % 3 === 2) {
           const span = document.createElement("span");
           span.className = "gah-sw-at";
           span.textContent = part;
@@ -189,7 +191,7 @@
           /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-time", title: new Date(post.created * 1e3).toLocaleString(), children: fmtTime(post.created) }),
           onReply ? /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sw-reply", onClick: onReply, children: sdk.T("回复", "Reply") }) : null
         ] }),
-        md ? /* @__PURE__ */ jsxRuntime.jsx(PostText, { text: post.text, clamp: long && !open }) : /* @__PURE__ */ jsxRuntime.jsx("div", { className: `gah-sw-text${long && !open ? " clamp" : ""}`, children: post.text.split(/(@[a-z0-9_-]+)/gi).map((p, i) => p.startsWith("@") ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-at", children: p }, i) : p) }),
+        md ? /* @__PURE__ */ jsxRuntime.jsx(PostText, { text: post.text, clamp: long && !open }) : /* @__PURE__ */ jsxRuntime.jsx("div", { className: `gah-sw-text${long && !open ? " clamp" : ""}`, children: mentionParts(post.text).map((p, i) => i % 3 === 2 ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-at", children: p }, i) : p) }),
         long ? /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sw-more", onClick: () => setOpen(!open), children: open ? sdk.T("收起", "Less") : sdk.T("展开", "More") }) : null
       ] })
     ] });
@@ -203,27 +205,32 @@
     ];
   }
   const EMPTY_BOARD = /* @__PURE__ */ jsxRuntime.jsx(Empty, { title: sdk.T("留言板还是空的", "The board is empty"), hint: sdk.T("在主对话里把任务交给协调者，它会招募成员并在这里分工。\n也可以直接发帖，用 @名字 唤醒某个成员。", "Hand the task to the coordinator in the main chat; it recruits members and splits the work here.\nYou can also post directly; @name wakes a member.") });
+  const BOARD_PAGE_SIZE = 200;
   function usePosts(api, view) {
     const [older, setOlder] = react.useState([]);
     const [loading, setLoading] = react.useState(false);
     const { state } = sdk.useHost();
-    const posts = [...older.filter((p) => !view.posts.some((q) => q.id === p.id)), ...view.posts];
-    react.useEffect(() => {
-      setOlder([]);
-    }, [view.id]);
+    const [exhausted, setExhausted] = react.useState(false);
+    const posts = react.useMemo(() => {
+      if (!older.length) return view.posts;
+      const ids = new Set(view.posts.map((p) => p.id));
+      return [...older.filter((p) => !ids.has(p.id)), ...view.posts];
+    }, [older, view.posts]);
     const more = async () => {
-      if (!posts.length || loading) return;
+      if (!posts.length || loading || exhausted) return;
       setLoading(true);
       try {
         const res = await api.post("board", { session_id: state.session_id, before: posts[0].id });
-        setOlder((o) => [...res.posts || [], ...o]);
+        const page = res.posts || [];
+        if (page.length < BOARD_PAGE_SIZE) setExhausted(true);
+        if (page.length) setOlder((o) => [...page, ...o]);
       } catch (error) {
         api.notice(errText(error));
       } finally {
         setLoading(false);
       }
     };
-    return { posts, more, loading, hasMore: !!posts.length && posts[0].id > 1 };
+    return { posts, more, loading, hasMore: !exhausted && !!posts.length && posts[0].id > 1 };
   }
   function Compose({ view, busy, send, placeholder, multiline, chip }) {
     const [text, setText] = react.useState("");
@@ -324,17 +331,29 @@
       /* @__PURE__ */ jsxRuntime.jsx("button", { type: "submit", disabled: busy || !text.trim(), children: multiline ? sdk.T("发布", "Publish") : sdk.T("发送", "Post") })
     ] });
   }
+  function useFollowLatest(topic, last) {
+    const ref = react.useRef(null);
+    const follow = react.useRef(true);
+    const onScroll = () => {
+      const el = ref.current;
+      if (el) follow.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 80;
+    };
+    react.useLayoutEffect(() => {
+      follow.current = true;
+    }, [topic]);
+    react.useLayoutEffect(() => {
+      const el = ref.current;
+      if (el && follow.current) el.scrollTop = el.scrollHeight;
+    }, [topic, last]);
+    return { ref, onScroll };
+  }
   function Board({ api, view, run, busy }) {
     var _a;
     const { posts, more, loading, hasMore } = usePosts(api, view);
-    const list = react.useRef(null);
     const last = (_a = view.posts[view.posts.length - 1]) == null ? void 0 : _a.id;
-    react.useEffect(() => {
-      const el = list.current;
-      if (el) el.scrollTop = el.scrollHeight;
-    }, [last]);
+    const list = useFollowLatest(view.id, last);
     return /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
-      /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-board", ref: list, children: [
+      /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-board", ...list, children: [
         hasMore ? /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sw-more", disabled: loading, onClick: more, children: sdk.T("加载更早的帖子", "Load earlier posts") }) : null,
         posts.length ? posts.map((p) => /* @__PURE__ */ jsxRuntime.jsx(PostRow, { post: p }, p.id)) : EMPTY_BOARD
       ] }),
@@ -384,7 +403,6 @@
     const [sel, setSel] = react.useState(null);
     const [reply, setReply] = react.useState(null);
     const [waitNew, setWaitNew] = react.useState(null);
-    const floors = react.useRef(null);
     const current = typeof sel === "number" ? threads.find((t) => t.root.id === sel) : void 0;
     const shown = sel === "new" ? null : current || (sel === null ? threads[0] : void 0);
     react.useEffect(() => {
@@ -403,10 +421,7 @@
       }
     }, [waitNew, threads]);
     const lastFloor = (_a = shown == null ? void 0 : shown.posts[shown.posts.length - 1]) == null ? void 0 : _a.id;
-    react.useEffect(() => {
-      const el = floors.current;
-      if (el) el.scrollTop = el.scrollHeight;
-    }, [shown == null ? void 0 : shown.root.id, lastFloor]);
+    const floors = useFollowLatest(shown == null ? void 0 : shown.root.id, lastFloor);
     const maxId = posts.length ? posts[posts.length - 1].id : 0;
     const publish = async (text) => {
       const ok = await run("post", { text });
@@ -455,7 +470,7 @@
             ] })
           ] })
         ] }),
-        /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-floors", ref: floors, children: shown.posts.map((p, i) => /* @__PURE__ */ jsxRuntime.jsx(PostRow, { post: p, floor: i + 1, onReply: view.enabled ? () => setReply(p.id) : void 0 }, p.id)) }),
+        /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-floors", ...floors, children: shown.posts.map((p, i) => /* @__PURE__ */ jsxRuntime.jsx(PostRow, { post: p, floor: i + 1, onReply: view.enabled ? () => setReply(p.id) : void 0 }, p.id)) }),
         view.enabled ? /* @__PURE__ */ jsxRuntime.jsx(
           Compose,
           {
@@ -481,8 +496,9 @@
     const [model, setModel] = react.useState(cur.model_key || cur.model || "");
     const [effort, setEffort] = react.useState(cur.effort || "");
     const efforts = effort && !EFFORTS.includes(effort) ? [...EFFORTS, effort] : EFFORTS;
-    const rows = models || [];
-    const known = !model || rows.some((r) => (r.key || r.name) === model || r.name === model);
+    const rows = (models == null ? void 0 : models.models) || [];
+    const agents = ((models == null ? void 0 : models.acp_agents) || []).filter((a) => a.available);
+    const known = !model || rows.some((r) => (r.key || r.name) === model) || agents.some((a) => a.model === model || a.models.includes(model));
     const dirty = model !== (cur.model_key || cur.model || "") || effort !== (cur.effort || "");
     return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-model", children: [
       /* @__PURE__ */ jsxRuntime.jsxs("label", { children: [
@@ -490,7 +506,11 @@
         /* @__PURE__ */ jsxRuntime.jsxs("select", { value: model, disabled: busy || models === null, onChange: (e) => setModel(e.target.value), children: [
           /* @__PURE__ */ jsxRuntime.jsx("option", { value: "", children: sdk.T("默认模型", "Default model") }),
           !known ? /* @__PURE__ */ jsxRuntime.jsx("option", { value: model, children: model }) : null,
-          rows.map((r) => /* @__PURE__ */ jsxRuntime.jsx("option", { value: r.key || r.name, children: r.name }, r.key || r.name))
+          rows.length ? /* @__PURE__ */ jsxRuntime.jsx("optgroup", { label: sdk.T("配置模型", "Configured models"), children: rows.map((r) => /* @__PURE__ */ jsxRuntime.jsx("option", { value: r.key || r.name, children: r.name }, r.key || r.name)) }) : null,
+          agents.map((a) => /* @__PURE__ */ jsxRuntime.jsxs("optgroup", { label: sdk.T(`ACP 代理 · ${a.name}`, `ACP Agent · ${a.name}`), children: [
+            /* @__PURE__ */ jsxRuntime.jsx("option", { value: a.model, children: sdk.T(`默认 · ${a.model}`, `Default · ${a.model}`) }),
+            a.models.map((id) => /* @__PURE__ */ jsxRuntime.jsx("option", { value: id, children: id }, id))
+          ] }, a.model))
         ] })
       ] }),
       /* @__PURE__ */ jsxRuntime.jsxs("label", { children: [
@@ -502,7 +522,39 @@
       ] }),
       /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sw-on", disabled: busy || !dirty, onClick: () => void save(m, model, effort), children: sdk.T("应用", "Apply") }),
       m.pending_settings ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-model-note", children: sdk.T("当前运行结束后生效", "Takes effect after the current run") }) : null,
-      models !== null && !models.length ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-model-note", children: sdk.T("没有可选的模型目录", "No model catalog available") }) : null
+      models !== null && !rows.length && !agents.length ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-model-note", children: sdk.T("没有可选的模型目录", "No model catalog available") }) : null
+    ] });
+  }
+  function Playbooks({ api, view, run, busy }) {
+    const [items, setItems] = react.useState([]);
+    const [open, setOpen] = react.useState(() => !view.members.some((m) => !m.removed));
+    react.useEffect(() => {
+      let active = true;
+      api.post("templates", {}).then((res) => {
+        if (active) setItems(res.templates);
+      }).catch((error) => {
+        if (active) api.notice(errText(error));
+      });
+      return () => {
+        active = false;
+      };
+    }, [api]);
+    return /* @__PURE__ */ jsxRuntime.jsxs("details", { className: "gah-sw-playbooks", open, onToggle: (e) => setOpen(e.currentTarget.open), children: [
+      /* @__PURE__ */ jsxRuntime.jsx("summary", { children: sdk.T("套用团队模板", "Team playbooks") }),
+      items.map((item) => /* @__PURE__ */ jsxRuntime.jsxs(
+        "button",
+        {
+          type: "button",
+          disabled: !view.enabled || busy,
+          onClick: () => void run("apply_template", { session_id: view.id, template: item.id }),
+          children: [
+            /* @__PURE__ */ jsxRuntime.jsx("strong", { children: sdk.T(item.name_zh, item.name) }),
+            /* @__PURE__ */ jsxRuntime.jsx("span", { children: item.members.map((m) => `@${m.name}`).join(" · ") }),
+            /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T(item.description_zh, item.description) })
+          ]
+        },
+        item.id
+      ))
     ] });
   }
   function MemberRow({ m, me, busy, act, enter, models, loadModels, save }) {
@@ -531,6 +583,7 @@
           st === "running" && m.elapsed != null ? ` ${fmtSecs(m.elapsed)}` : "",
           m.pending ? ` +${m.pending}` : ""
         ] }),
+        m.stall ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-stall", title: sdk.T("运行中长时间无进展", "Running without recent progress"), children: sdk.T("卡顿", "Stalled") }) : null,
         m.session && m.name !== me ? /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sw-act", title: sdk.T("打开该成员会话（私聊不会发到留言板）", "Open member session (private chat stays off the board)"), onClick: () => enter(m), children: "↗" }) : null,
         st === "running" || st === "recovering" ? /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sw-act", disabled: busy, title: stopLabel, "aria-label": stopLabel, onClick: () => act("cancel", m), children: "■" }) : null,
         !m.removed && m.name !== COORD ? /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sw-act", disabled: busy, title: sdk.T("移出蜂群", "Remove from swarm"), onClick: () => act("remove", m), children: "×" }) : null
@@ -548,9 +601,169 @@
             /* @__PURE__ */ jsxRuntime.jsx("code", { title: m.worktree, children: m.worktree })
           ] }) : null
         ] }),
+        !m.removed && m.name !== COORD ? /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sw-act", disabled: busy || st === "running" || st === "starting", onClick: () => act("respawn", m), children: sdk.T("重置会话（换血）", "Respawn") }) : null,
         m.error ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-err", children: m.error }) : null,
         !m.removed ? /* @__PURE__ */ jsxRuntime.jsx(ModelEdit, { m, busy, models, save }, `${m.model_key || m.model || ""}|${m.effort || ""}|${JSON.stringify(m.pending_settings || null)}`) : null
       ] }) : null
+    ] });
+  }
+  function Pins({ view, run, busy }) {
+    const pins = view.pins ?? [];
+    const empty = { key: "", title: "", content: "" };
+    const [draft, setDraft] = react.useState(null);
+    const save = async (e) => {
+      e.preventDefault();
+      if (draft && !busy && await run("pin", { action: "set", ...draft })) setDraft(null);
+    };
+    return /* @__PURE__ */ jsxRuntime.jsxs("details", { className: "gah-sw-pins", children: [
+      /* @__PURE__ */ jsxRuntime.jsxs("summary", { children: [
+        sdk.T("置顶事实", "Pinned facts"),
+        " ",
+        /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-tab-n", children: pins.length })
+      ] }),
+      /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-pin-list", children: pins.map((p) => /* @__PURE__ */ jsxRuntime.jsxs("article", { className: "gah-sw-pin", children: [
+        /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-pin-head", children: [
+          /* @__PURE__ */ jsxRuntime.jsx("b", { children: p.title }),
+          /* @__PURE__ */ jsxRuntime.jsxs("small", { children: [
+            p.key,
+            " \\u00b7 @",
+            p.author
+          ] }),
+          /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sw-off", disabled: busy, onClick: () => setDraft({ key: p.key, title: p.title, content: p.content }), children: sdk.T("编辑", "Edit") }),
+          /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sw-off", disabled: busy, onClick: () => {
+            if (window.confirm(sdk.T(`取消置顶 ${p.title}？`, `Unpin ${p.title}?`))) void run("pin", { action: "delete", key: p.key });
+          }, children: sdk.T("取消置顶", "Unpin") })
+        ] }),
+        /* @__PURE__ */ jsxRuntime.jsx("p", { children: p.content })
+      ] }, p.key)) }),
+      draft ? /* @__PURE__ */ jsxRuntime.jsxs("form", { className: "gah-sw-pin-form", onSubmit: save, children: [
+        /* @__PURE__ */ jsxRuntime.jsxs("label", { children: [
+          sdk.T("短标识", "Key"),
+          /* @__PURE__ */ jsxRuntime.jsx("input", { value: draft.key, required: true, pattern: "[a-zA-Z][a-zA-Z0-9_\\-]{0,31}", maxLength: 32, placeholder: "api-contract", onChange: (e) => setDraft({ ...draft, key: e.target.value }) })
+        ] }),
+        /* @__PURE__ */ jsxRuntime.jsxs("label", { children: [
+          sdk.T("标题", "Title"),
+          /* @__PURE__ */ jsxRuntime.jsx("input", { value: draft.title, maxLength: 200, onChange: (e) => setDraft({ ...draft, title: e.target.value }) })
+        ] }),
+        /* @__PURE__ */ jsxRuntime.jsxs("label", { children: [
+          sdk.T("内容", "Content"),
+          /* @__PURE__ */ jsxRuntime.jsx("textarea", { value: draft.content, required: true, maxLength: 2e3, rows: 3, onChange: (e) => setDraft({ ...draft, content: e.target.value }) })
+        ] }),
+        /* @__PURE__ */ jsxRuntime.jsxs("div", { children: [
+          /* @__PURE__ */ jsxRuntime.jsx("button", { className: "gah-sw-on", disabled: busy, children: sdk.T("保存", "Save") }),
+          " ",
+          /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sw-off", onClick: () => setDraft(null), children: sdk.T("取消", "Cancel") })
+        ] })
+      ] }) : /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sw-off", disabled: busy, onClick: () => setDraft(empty), children: sdk.T("新增置顶", "Add pin") })
+    ] });
+  }
+  function Cooldowns({ view, run, busy }) {
+    var _a;
+    if (!((_a = view.escalated) == null ? void 0 : _a.length)) return null;
+    return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-note gah-sw-cooldowns", children: [
+      /* @__PURE__ */ jsxRuntime.jsxs("span", { children: [
+        sdk.T("局部唤醒冷却：", "Wake-ups on hold: "),
+        view.escalated.map((group) => group.map((n) => `@${n}`).join(" / ")).join(" · ")
+      ] }),
+      /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sw-off", disabled: busy || view.awaiting_user || !view.enabled, onClick: () => run("resume"), children: sdk.T("解除冷却", "Clear cooldowns") })
+    ] });
+  }
+  function Tasks({ view }) {
+    const [filter, setFilter] = react.useState("all");
+    const labels = {
+      open: sdk.T("等待依赖", "Waiting on dependencies"),
+      ready: sdk.T("待认领", "Ready"),
+      claimed: sdk.T("进行中", "Claimed"),
+      in_review: sdk.T("验收中", "In review"),
+      blocked: sdk.T("受阻", "Blocked"),
+      done: sdk.T("已完成", "Done"),
+      cancelled: sdk.T("已取消", "Cancelled")
+    };
+    const tasks = view.tasks ?? [];
+    const taskById = new Map(tasks.map((task) => [task.id, task]));
+    const groups = TASK_STATES.filter((status) => filter === "all" || filter === status).map((status) => ({ status, items: tasks.filter((task) => task.status === status) })).filter((group) => group.items.length);
+    return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-tasks", children: [
+      /* @__PURE__ */ jsxRuntime.jsxs("label", { className: "gah-sw-task-filter", children: [
+        sdk.T("状态", "Status"),
+        /* @__PURE__ */ jsxRuntime.jsxs("select", { value: filter, onChange: (e) => setFilter(e.target.value), children: [
+          /* @__PURE__ */ jsxRuntime.jsxs("option", { value: "all", children: [
+            sdk.T("全部", "All"),
+            " (",
+            tasks.length,
+            ")"
+          ] }),
+          TASK_STATES.map((status) => /* @__PURE__ */ jsxRuntime.jsx("option", { value: status, children: labels[status] }, status))
+        ] })
+      ] }),
+      /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-task-list", children: [
+        !groups.length ? /* @__PURE__ */ jsxRuntime.jsx(Empty, { compact: true, title: sdk.T("没有匹配的任务", "No matching tasks") }) : null,
+        groups.map(({ status, items }) => /* @__PURE__ */ jsxRuntime.jsxs("section", { children: [
+          /* @__PURE__ */ jsxRuntime.jsxs("h3", { children: [
+            labels[status],
+            " ",
+            /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-tab-n", children: items.length })
+          ] }),
+          items.map((task) => {
+            const details = [
+              [sdk.T("说明", "Description"), task.description],
+              [sdk.T("验收标准", "Acceptance"), task.acceptance],
+              [sdk.T("产出物", "Deliverable"), task.deliverable],
+              [sdk.T("验证证据", "Evidence"), task.evidence],
+              [sdk.T("进展备注", "Progress note"), task.note],
+              [sdk.T("验收意见", "Review note"), task.review_note]
+            ].filter(([, value]) => value);
+            return /* @__PURE__ */ jsxRuntime.jsxs("article", { className: "gah-sw-task", children: [
+              /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-task-head", children: [
+                /* @__PURE__ */ jsxRuntime.jsx("code", { children: task.id }),
+                /* @__PURE__ */ jsxRuntime.jsx("b", { children: task.title }),
+                /* @__PURE__ */ jsxRuntime.jsx("span", { className: `gah-sw-task-badge ${status}`, children: labels[status] })
+              ] }),
+              /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-task-meta", children: [
+                /* @__PURE__ */ jsxRuntime.jsxs("span", { children: [
+                  sdk.T("负责人", "Owner"),
+                  ": ",
+                  task.owner ? `@${task.owner}` : "–"
+                ] }),
+                /* @__PURE__ */ jsxRuntime.jsxs("span", { children: [
+                  sdk.T("验收人", "Reviewer"),
+                  ": ",
+                  task.reviewer ? `@${task.reviewer}` : "–"
+                ] }),
+                task.assignee ? /* @__PURE__ */ jsxRuntime.jsxs("span", { children: [
+                  sdk.T("指派", "Assigned"),
+                  ": @",
+                  task.assignee
+                ] }) : null,
+                /* @__PURE__ */ jsxRuntime.jsxs("span", { children: [
+                  sdk.T("打回", "Changes requested"),
+                  ": ",
+                  task.review_rounds
+                ] })
+              ] }),
+              task.depends_on.length ? /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-task-meta", children: [
+                /* @__PURE__ */ jsxRuntime.jsxs("span", { children: [
+                  sdk.T("依赖", "Depends on"),
+                  ":"
+                ] }),
+                task.depends_on.map((id) => {
+                  var _a, _b;
+                  return /* @__PURE__ */ jsxRuntime.jsxs("code", { className: "gah-sw-task-badge", title: (_a = taskById.get(id)) == null ? void 0 : _a.title, children: [
+                    id,
+                    ((_b = taskById.get(id)) == null ? void 0 : _b.status) === "done" ? " ✓" : ""
+                  ] }, id);
+                })
+              ] }) : null,
+              details.length ? /* @__PURE__ */ jsxRuntime.jsxs("details", { children: [
+                /* @__PURE__ */ jsxRuntime.jsx("summary", { children: sdk.T("任务详情", "Task details") }),
+                /* @__PURE__ */ jsxRuntime.jsx("dl", { children: details.map(([label, value]) => /* @__PURE__ */ jsxRuntime.jsxs("div", { children: [
+                  /* @__PURE__ */ jsxRuntime.jsx("dt", { children: label }),
+                  /* @__PURE__ */ jsxRuntime.jsx("dd", { children: value })
+                ] }, label)) })
+              ] }) : null
+            ] }, task.id);
+          })
+        ] }, status))
+      ] })
     ] });
   }
   function Panel({ api }) {
@@ -652,9 +865,9 @@
     const loadModels = () => {
       if (modelsLoading.current) return;
       modelsLoading.current = true;
-      api.post("models", { session_id: sid }).then((res) => setModels((res || {}).models || [])).catch((error) => {
+      api.post("models", { session_id: sid }).then(setModels).catch((error) => {
         api.notice(errText(error));
-        setModels([]);
+        setModels(null);
       }).finally(() => {
         modelsLoading.current = false;
       });
@@ -674,8 +887,19 @@
     const live = view.members.filter((m) => !m.removed);
     const running = live.filter((m) => m.status === "running").length + (((_d = view.coordinator) == null ? void 0 : _d.status) === "running" ? 1 : 0);
     const act = async (path, m) => {
+      if (path === "respawn") {
+        const handoff = window.prompt(sdk.T(
+          `为 @${m.name} 新建会话，保留旧会话和任务。交接摘要（可选，最多 4000 字）`,
+          `Start a fresh session for @${m.name}, keeping the old session and tasks. Optional handoff (up to 4000 characters)`
+        ));
+        if (handoff !== null) await run(path, { session_id: view.id, name: m.name, handoff });
+        return;
+      }
       if (path === "remove" && !window.confirm(sdk.T(`确定把 @${m.name} 移出蜂群？`, `Remove @${m.name} from the swarm?`))) return;
-      await run(path, { name: m.name });
+      const removeWorktree = path === "remove" && !!m.worktree && !m.worktree_removed && window.confirm(
+        sdk.T("同时回收干净的工作树并保留分支？选择取消会保留工作树。", "Also remove the clean worktree and keep its branch? Cancel to keep the worktree.")
+      );
+      await run(path, { name: m.name, ...path === "remove" ? { remove_worktree: removeWorktree } : {} });
     };
     const enter = async (m) => {
       if (!m.session) return;
@@ -713,10 +937,13 @@
       ),
       open ? /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw", ref: pop, role: "dialog", "aria-label": sdk.T("蜂群", "Swarm"), children: [
         /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-bar", children: [
-          /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-tabs", role: "tablist", children: ["board", "members", "graph"].map((k) => /* @__PURE__ */ jsxRuntime.jsxs("button", { type: "button", role: "tab", "aria-selected": tab === k, className: tab === k ? "on" : "", onClick: () => setTab(k), children: [
-            k === "board" ? sdk.T("留言板", "Board") : k === "members" ? sdk.T("成员", "Members") : sdk.T("关系", "Graph"),
-            /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-tab-n", children: k === "board" ? view.total_posts : k === "members" ? live.length + 1 : view.edges.length })
-          ] }, k)) }),
+          /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-tabs", role: "tablist", children: ["board", "tasks", "members", "graph"].map((k) => {
+            var _a2;
+            return /* @__PURE__ */ jsxRuntime.jsxs("button", { type: "button", role: "tab", "aria-selected": tab === k, className: tab === k ? "on" : "", onClick: () => setTab(k), children: [
+              k === "board" ? sdk.T("留言板", "Board") : k === "tasks" ? sdk.T("任务", "Tasks") : k === "members" ? sdk.T("成员", "Members") : sdk.T("关系", "Graph"),
+              /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-tab-n", children: k === "board" ? view.total_posts : k === "tasks" ? ((_a2 = view.tasks) == null ? void 0 : _a2.length) ?? 0 : k === "members" ? live.length + 1 : view.edges.length })
+            ] }, k);
+          }) }),
           view.enabled && view.paused && !view.awaiting_user ? /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sw-on", disabled: busy, onClick: () => run("resume"), title: String(view.paused), children: sdk.T("继续", "Resume") }) : null,
           isCoord && !view.enabled ? /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sw-on", disabled: busy, onClick: () => run("toggle", { enabled: true }), children: sdk.T("重新开启蜂群", "Turn swarm on") }) : null,
           /* @__PURE__ */ jsxRuntime.jsx(
@@ -754,10 +981,14 @@
         ] }) : null,
         view.enabled && view.awaiting_user ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-note", children: sdk.T("自动唤醒已暂停。在协调者对话中回复，或在看板发帖即可继续。", "Automatic wake-ups are on hold. Reply in the coordinator chat or post on the board to continue.") }) : null,
         data.persistence_error ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-note err", children: data.persistence_error }) : null,
-        tab === "board" ? /* @__PURE__ */ jsxRuntime.jsx(Board, { api, view, run, busy }) : null,
+        /* @__PURE__ */ jsxRuntime.jsx(Cooldowns, { view, run, busy }),
+        tab === "board" || tab === "tasks" ? /* @__PURE__ */ jsxRuntime.jsx(Pins, { view, run, busy }, `pins:${view.id}`) : null,
+        tab === "tasks" ? /* @__PURE__ */ jsxRuntime.jsx(Tasks, { view }, `tasks:${view.id}`) : null,
+        tab === "board" ? /* @__PURE__ */ jsxRuntime.jsx(Board, { api, view, run, busy }, view.id) : null,
         tab === "members" ? /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-list", children: [
+          /* @__PURE__ */ jsxRuntime.jsx(Playbooks, { api, view, run, busy }, view.id),
           /* @__PURE__ */ jsxRuntime.jsx(MemberRow, { m: { ...view.coordinator, name: COORD, role: sdk.T("协调者", "Coordinator") }, me: view.me, busy, act, enter, models, loadModels, save }),
-          live.map((m) => /* @__PURE__ */ jsxRuntime.jsx(MemberRow, { m, me: view.me, busy, act, enter, models, loadModels, save }, m.name)),
+          live.map((m) => /* @__PURE__ */ jsxRuntime.jsx(MemberRow, { m, me: view.me, busy: busy || !view.enabled, act, enter, models, loadModels, save }, m.session || m.name)),
           !live.length ? /* @__PURE__ */ jsxRuntime.jsx(Empty, { compact: true, title: sdk.T("还没有招募其他成员", "No other members yet"), hint: sdk.T("协调者会按任务需要招募角色，每个成员都有独立会话", "The coordinator recruits roles as needed; each member gets its own session.") }) : null,
           data.limits ? /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-facts", children: [
             sdk.T("全局运行", "Running globally"),
@@ -772,19 +1003,24 @@
   }
   function Slash({ api }) {
     const { data, sid, run } = useSwarm(api);
+    const latest = react.useRef({ data, sid, run });
+    react.useLayoutEffect(() => {
+      latest.current = { data, sid, run };
+    }, [data, sid, run]);
     react.useEffect(() => api.intercept((text) => {
+      const { data: data2, sid: sid2, run: run2 } = latest.current;
       const match = /^\/swarm(?:\s+([\s\S]*))?$/i.exec(text.trim());
-      if (!match || !sid || !data) return false;
+      if (!match || !sid2 || !data2) return false;
       const arg = (match[1] || "").trim();
       const low = arg.toLowerCase();
-      const view = data.view;
-      if (!arg || low === "on") void run("toggle", { enabled: true });
-      else if (low === "off" || low === sdk.T("关闭", "off")) void run("toggle", { enabled: false });
-      else if (low === "resume") void run("resume");
+      const view = data2.view;
+      if (!arg || low === "on") void run2("toggle", { enabled: true });
+      else if (low === "off" || low === sdk.T("关闭", "off")) void run2("toggle", { enabled: false });
+      else if (low === "resume") void run2("resume");
       else if (!view) throw new Error(sdk.T("当前会话不在蜂群中，先用 /swarm 开启", "This session is not in a swarm; start one with /swarm"));
-      else void run("post", { text: arg });
+      else void run2("post", { text: arg });
       return true;
-    }), [api, sid, data]);
+    }), [api]);
     return null;
   }
   const ROOM = (() => {
@@ -811,7 +1047,8 @@
     const view = data == null ? void 0 : data.view;
     const [mode, setMode] = react.useState(() => {
       try {
-        return localStorage.getItem("gah-sw-room-mode") === "chat" ? "chat" : "forum";
+        const saved = localStorage.getItem("gah-sw-room-mode");
+        return saved === "chat" || saved === "tasks" ? saved : "forum";
       } catch {
         return "forum";
       }
@@ -843,7 +1080,8 @@
           state ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-state", children: state }) : null,
           /* @__PURE__ */ jsxRuntime.jsxs("span", { className: "gah-sw-modes", role: "tablist", children: [
             /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", role: "tab", "aria-selected": mode === "forum", className: mode === "forum" ? "on" : void 0, onClick: () => pickMode("forum"), children: sdk.T("论坛", "Forum") }),
-            /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", role: "tab", "aria-selected": mode === "chat", className: mode === "chat" ? "on" : void 0, onClick: () => pickMode("chat"), children: sdk.T("群聊", "Chat") })
+            /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", role: "tab", "aria-selected": mode === "chat", className: mode === "chat" ? "on" : void 0, onClick: () => pickMode("chat"), children: sdk.T("群聊", "Chat") }),
+            /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", role: "tab", "aria-selected": mode === "tasks", className: mode === "tasks" ? "on" : void 0, onClick: () => pickMode("tasks"), children: sdk.T("任务", "Tasks") })
           ] }),
           view.enabled && view.paused && !view.awaiting_user ? /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sw-on", disabled: busy, onClick: () => run("resume"), children: sdk.T("继续", "Resume") }) : null
         ] }),
@@ -856,11 +1094,13 @@
               m.name === view.me ? /* @__PURE__ */ jsxRuntime.jsx("i", { children: sdk.T("（我）", " (me)") }) : null
             ] }),
             /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-room-role", children: m.role || "" }),
-            /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-room-st", children: statusLabel(m.status) })
+            /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-room-st", children: m.stall ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-stall", children: sdk.T("卡顿", "Stalled") }) : statusLabel(m.status) })
           ] }, m.name)) }),
           /* @__PURE__ */ jsxRuntime.jsxs("main", { className: `gah-sw-room-main ${mode}`, children: [
             data.persistence_error ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-note err", children: data.persistence_error }) : null,
-            mode === "forum" ? /* @__PURE__ */ jsxRuntime.jsx(Forum, { api, view, run, busy }) : /* @__PURE__ */ jsxRuntime.jsx(Board, { api, view, run, busy })
+            /* @__PURE__ */ jsxRuntime.jsx(Cooldowns, { view, run, busy }),
+            /* @__PURE__ */ jsxRuntime.jsx(Pins, { view, run, busy }, `pins:${view.id}`),
+            mode === "tasks" ? /* @__PURE__ */ jsxRuntime.jsx(Tasks, { view }, `tasks:${view.id}`) : mode === "forum" ? /* @__PURE__ */ jsxRuntime.jsx(Forum, { api, view, run, busy }, view.id) : /* @__PURE__ */ jsxRuntime.jsx(Board, { api, view, run, busy }, view.id)
           ] })
         ] })
       ] });

@@ -31,6 +31,10 @@ WAIT_MAX = 900
 # Host wake-ups and resume prompts start with this tag; anything else opening a run
 # came from the user, who expects a visible answer before the turn ends.
 WAKE_TAG = "[Swarm]"
+SYNC_OPS = {"post", "task_create", "task_claim", "task_update", "task_review", "pin"}
+MEMBER_REPORT = ("You were woken by the swarm but haven't shared a result, progress or blocker "
+                 "on the board this turn. Please use board_post or update the task board before ending, or call "
+                 "swarm_end_turn again if there is nothing to report.")
 _HIDDEN = re.compile(r"<(summary|thinking|think)>.*?</\1>", re.S | re.I)
 REPLY_FIRST = (
     "[Swarm] Not ended yet: the user wrote to you and has seen no reply. Text in "
@@ -58,7 +62,38 @@ TEXT = {"text": {"type": "string", "description":
                  "mentioned participants are woken to read it."}}
 SINCE = {"since": {"type": "integer", "description": "Only posts with id greater than this (default: your read cursor)."}}
 
+TASK_ID = {"id": {"type": "string", "description": "Task ID, e.g. T1."}}
+TASK_FIELDS = {
+    "assignee": {"type": "string", "description": "Member or group allowed to claim (blank = anyone)."},
+    "reviewer": {"type": "string", "description": "Independent member, defaults to coordinator."},
+    "acceptance": {"type": "string", "description": "Testable acceptance criteria."},
+}
+
 BOARD_TOOLS = {
+    "task_create": (_tool("task_create",
+        "Create shared work. When dependencies finish, the assignee or one group member is notified.",
+        {**TASK_FIELDS, "title": {"type": "string"}, "description": {"type": "string"},
+         "depends_on": {"type": "array", "items": {"type": "string"}, "description": "Prerequisite task IDs."}},
+        ["title"]), "task_create"),
+    "task_list": (_tool("task_list", "List tasks with optional filters, including evidence and review feedback.",
+        {k: {"type": "string"} for k in ("status", "owner", "assignee")}), "task_list"),
+    "task_claim": (_tool("task_claim", "Atomically claim a ready task. Start only if successful.",
+        TASK_ID, ["id"]), "task_claim"),
+    "task_update": (_tool("task_update",
+        "Owner or coordinator: record progress, explain a blocker in note, or submit in_review with "
+        "deliverable or evidence. Only the coordinator can directly close work without a reviewer.",
+        {**TASK_ID, **TASK_FIELDS, "deliverable": {"type": "string"}, "evidence": {"type": "string"},
+         "note": {"type": "string"}, "status": {"type": "string",
+         "enum": ["claimed", "blocked", "in_review", "cancelled", "done"]}}, ["id"]), "task_update"),
+    "task_review": (_tool("task_review",
+        "Reviewer or coordinator: independently check acceptance and evidence. Explain requested changes in note.",
+        {**TASK_ID, "decision": {"type": "string", "enum": ["approve", "request_changes"]},
+         "note": {"type": "string"}}, ["id", "decision"]), "task_review"),
+    "board_pin": (_tool("board_pin", "Set a shared decision by slug key or delete your own pin.",
+        {"action": {"type": "string", "enum": ["set", "delete"]}, "key": {"type": "string"},
+         "title": {"type": "string"}, "content": {"type": "string", "description": "Required for set."}},
+        ["action", "key"]), "pin"),
+    "board_pins": (_tool("board_pins", "Read all current pinned decisions in full."), "pins"),
     "board_post": (_tool("board_post",
         "Post a message to the swarm's shared board. Every participant can read it; @mentions "
         "wake the mentioned participants. Use it to hand off work, ask a teammate, report results.",
@@ -90,6 +125,19 @@ END_TURN_TOOL = _tool(END_TURN,
     {"note": {"type": "string", "description": "Optional short note on what you are waiting for."}})
 
 COORD_TOOLS = {
+    "swarm_templates": (_tool("swarm_templates", "List team playbooks, roles and workflows."), "templates"),
+    "swarm_apply_template": (_tool("swarm_apply_template",
+        "Recruit a team from a playbook and pin its workflow. Existing handles are skipped by default.",
+        {"template": {"type": "string", "description": "Playbook ID from swarm_templates."},
+         "models": {"type": "object", "additionalProperties": {"type": "string"},
+                    "description": "Map handles or role titles to configured models or acp:<agent>[:<model>]."},
+         "worktree": {"type": "boolean", "description": "Override isolation for all new members."},
+         "skip_existing": {"type": "boolean"}}, ["template"]), "apply_template"),
+    "swarm_respawn_member": (_tool("swarm_respawn_member",
+        "Give an idle member a fresh session. Retain its worktree, tasks and model. Include a short handoff.",
+        {"name": {"type": "string"}, "handoff": {"type": "string", "maxLength": 4000},
+         "brief": {"type": "string", "description": "Optional replacement standing instructions."}},
+        ["name"]), "respawn"),
     "swarm_add_member": (_tool("swarm_add_member",
         "Add a member: a new session with its own role brief, optional model/effort, groups and an "
         "optional isolated git worktree. Only the coordinator can add members.",
@@ -97,21 +145,24 @@ COORD_TOOLS = {
          "role": {"type": "string", "description": "Role title, e.g. 'backend engineer'."},
          "brief": {"type": "string", "description": "Standing instructions for this member."},
          "groups": {"type": "array", "items": {"type": "string"}, "description": "Groups for @group mentions."},
-         "model": {"type": "string", "description": "Configured model key or name (default: inherit)."},
+         "model": {"type": "string", "description": "Configured model key/name or acp:<agent>[:<model>] (default: inherit)."},
          "effort": {"type": "string", "description": "Reasoning effort (default: inherit)."},
          "worktree": {"type": "boolean", "description": "Work in an isolated git worktree of the workspace."}},
         ["name", "role"]), "add"),
     "swarm_remove_member": (_tool("swarm_remove_member",
         "Remove a member (its running turn is cancelled; its session and posts are kept).",
-        {"name": {"type": "string"}}, ["name"]), "remove"),
+        {"name": {"type": "string"}, "remove_worktree": {"type": "boolean", "description":
+         "Also remove a clean worktree, keeping the branch (default false)."}}, ["name"]), "remove"),
+    "swarm_worktrees": (_tool("swarm_worktrees",
+        "Check member branches, worktrees, dirty state and commits ahead of each base."), "worktrees"),
     "swarm_set_member_model": (_tool("swarm_set_member_model",
         "Change a member's model and/or reasoning effort. Pass only what changes; an empty string "
         "resets it to the default. A running member switches from its next turn.",
         {"name": {"type": "string"},
-         "model": {"type": "string", "description": "Configured model key or name ('' = inherit)."},
+         "model": {"type": "string", "description": "Configured model key/name or acp:<agent>[:<model>] ('' = inherit)."},
          "effort": {"type": "string", "description": "Reasoning effort ('' = inherit)."}},
         ["name"]), "set_model"),
-    "swarm_models": (_tool("swarm_models", "List configured models (key, name) for per-role selection."), "models"),
+    "swarm_models": (_tool("swarm_models", "List configured models and external ACP agents for per-role selection."), "models"),
     "swarm_await_user": (_tool("swarm_await_user",
         "Deliver a phase or ask for a decision. Record a handoff and wait for the user "
         "without closing the swarm or discarding queued work.",
@@ -121,34 +172,52 @@ COORD_TOOLS = {
 
 COORD_PROMPT = """
 ### Swarm mode -- you are the coordinator
-You lead member sessions that talk directly on a shared board; an @mention (@name,
-@group, @all) wakes that participant. Only you add or remove members.
-- Coordinate, don't do the work: split the task, brief members, judge results, talk to
-  the user. A quick check of a result is fine; for anything more, add a member.
-- Design the team first: distinct names, focused roles, a fitting model per role,
-  worktrees for members editing the same repo. Each brief says what the member owns,
-  must not touch, and how "done" is checked. Post the plan and @mention who starts.
-- Members read the board themselves: don't relay; step in only when they are stuck,
-  disagree or loop.
-- Relay the user's decisions as given: match each answer to its question, never narrow
-  or reinterpret. If one is unclear or seems contradictory, ask before briefing anyone.
-- When the user writes to you, reply in visible text that turn (<thinking>/<summary>
-  are hidden), then call swarm_end_turn.
-- After handing off, call swarm_end_turn; never wait with code_run, sleep or repeated
-  board_read -- @coordinator or a quiet board wakes you. When a phase is done or you
-  need a decision, call swarm_await_user, then reply. Only the user ends swarm mode.
+Use swarm_templates and swarm_apply_template to recruit a team quickly. Check swarm_models
+for external agents and mix in acp:<agent> or acp:<agent>:<model> as needed.
+Use swarm_respawn_member with a handoff when an idle member's context gets too long.
+Use task_create for dependencies, group assignments and independent reviewers. Pin decisions
+with board_pin. Check task_list and arbitrate escalations. Check swarm_worktrees before merging.
+Only you add or remove members. Plan focused roles, models and separate worktrees for
+concurrent edits. Give each member ownership, boundaries and testable acceptance criteria.
+- Post the plan and @mention who starts. Members talk directly on the board. Don't relay
+  their messages or take over their assignments. Unblock them when needed.
+- Verify before accepting work. Prefer an independent reviewer or check concrete evidence
+  against the criteria. A claim of completion alone is insufficient.
+- Call swarm_await_user when a phase is done or before proceeding with unclear requirements
+  or acceptance criteria, irreversible/paid/external actions, or technical disagreements
+  evidence cannot resolve. Present the decision clearly and preserve the user's answer.
+- Reply to user messages in visible text this turn (<thinking>/<summary> are hidden).
+  After handoff or reply call swarm_end_turn. Never poll, sleep or wait in code_run.
+  An @coordinator mention or a quiet board wakes you. Only the user ends swarm mode.
 """
 
 MEMBER_PROMPT = """
 ### Swarm mode -- you are member @{name} ({role})
-You are part of a swarm; teammates work in their own sessions and talk through a shared
-board. Use board_read to catch up, board_post to hand off, ask or report (mention @name,
-@group, @all or @coordinator). Mentions wake the mentioned teammate, so mention only
-those who must act. When your part is done post a short, verifiable result and call
-swarm_end_turn; do not wait in loops, sleeps or code_run.
+Use board_read to catch up and board_post to share progress without mentions. An @mention
+wakes a teammate. Use it only for a specific next action, never for thanks or acknowledgments.
+If blocked or scopes overlap, alert @coordinator with the decision needed.
+Post a verifiable result (paths, command outcomes, branch) and call swarm_end_turn.
+Do not wait in loops, sleeps or code_run.
+Check task_list and board_pins for current details. Claim ready work with task_claim before
+starting. Submit task_update(in_review) with evidence or report blocked with a note. As reviewer,
+check the evidence independently and call task_review. Avoid redundant mentions for task events.
 {groups}Your brief:
 {brief}
 {team}"""
+
+
+def _board_context(info):
+    lines = []
+    if info.get("pins"):
+        lines.append("Pinned Decisions (summaries, see board_pins):")
+        for pin in info["pins"]:
+            lines.append(f"- {pin['key']} / {pin['title']}: {pin['content']}")
+    if info.get("task_counts"):
+        lines.append("Task board: " + ", ".join(f"{k}={v}" for k, v in info["task_counts"].items()))
+        for task in info.get("my_tasks", []):
+            lines.append(f"- {task['id']} [{task['status']}] {task['title']} "
+                         f"(owner: {task['owner'] or '-'}, review: {task['reviewer'] or 'coordinator'})")
+    return "\n".join(lines) + "\n" if lines else ""
 
 
 def _team(info):
@@ -177,14 +246,14 @@ def apply(ctx, config):
     if host is None or tools is None:
         return
     state = {"role": None, "checked": False, "tries": 0, "info": {},
-             "user_turn": False, "replied": False, "nudged": 0, "batched": False}
+             "user_turn": False, "replied": False, "nudged": 0, "batched": False,
+             "posted": False, "member_nudged": 0}
 
     def _visible(response):
         text = getattr(response, "content", None)
         return bool(isinstance(text, str) and _HIDDEN.sub("", text).strip())
 
-    def call(op, args):
-        StepOutcome = importlib.import_module("agent_loop").StepOutcome
+    def rpc(op, args):
         body = {k: v for k, v in (args if isinstance(args, dict) else {}).items() if v is not None}
         body.update(op=op, session_id=host.session_id)
         timeout = RPC_TIMEOUT
@@ -197,14 +266,18 @@ def apply(ctx, config):
             timeout = body["timeout"] + 30.0
         try:
             result = host.call("swarm", body, timeout)
-            msg = json.dumps(result, ensure_ascii=False, indent=1)
+            if op in SYNC_OPS:
+                state["posted"] = True
+            msg = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
         except Exception as exc:
             msg = f"[Error] swarm {op}: {exc}"
-        return StepOutcome(msg, next_prompt=msg + "\n")
+        return msg
 
     def handler_for(op, name):
         def run(handler, args, response):
-            return call(op, args)
+            StepOutcome = importlib.import_module("agent_loop").StepOutcome
+            msg = rpc(op, args)
+            return StepOutcome(msg, next_prompt=msg + "\n")
         run.__name__ = name
         return run
 
@@ -225,6 +298,10 @@ def apply(ctx, config):
             # REPLY_NUDGES times, then end the turn regardless.
             state["nudged"] += 1
             return StepOutcome(REPLY_FIRST, next_prompt=REPLY_FIRST + "\n")
+        if (state["role"] == "member" and not state["user_turn"]
+                and not state["posted"] and state["member_nudged"] < 1):
+            state["member_nudged"] += 1
+            return StepOutcome(MEMBER_REPORT, next_prompt=MEMBER_REPORT + "\n")
         msg = "Turn ended; waiting to be woken by a mention or a quiet board."
         if note:
             msg += " Note: " + note
@@ -255,6 +332,7 @@ def apply(ctx, config):
             return
         table = dict(BOARD_TOOLS)
         table.update(COORD_TOOLS if state["role"] == "coordinator" else MEMBER_TOOLS)
+        state["table"] = table
         names = set(tools.names())
         for name, (schema, op) in table.items():
             if name not in names:
@@ -267,8 +345,8 @@ def apply(ctx, config):
             setup()
         text = gactx.get("user_input") if isinstance(gactx, dict) else None
         state["user_turn"] = isinstance(text, str) and not text.lstrip().startswith(WAKE_TAG)
-        state["replied"] = state["batched"] = False
-        state["nudged"] = 0
+        state["replied"] = state["batched"] = state["posted"] = False
+        state["nudged"] = state["member_nudged"] = 0
         return nxt(gactx)
 
     def llm_before(gactx, nxt):
@@ -290,24 +368,55 @@ def apply(ctx, config):
             state["replied"] = True
         return nxt(gactx)
 
-    def prompt(text, nxt):
-        if not state["checked"]:
-            setup()
-        text = nxt(text)
+    def role_prompt(*, full=True, acp=False):
         info = state["info"]
+        context = _board_context(info)
+        if not full:
+            return _team(info) + context
         if state["role"] == "coordinator":
-            out = text + "\n" + COORD_PROMPT
+            out = COORD_PROMPT
+            if acp:
+                out = out.replace("call swarm_end_turn", "finish your reply")
             if info.get("members"):
                 out += "\nCurrent members: " + json.dumps(info["members"], ensure_ascii=False) + "\n"
-            return out
+            return out + context
         if state["role"] == "member":
             groups = info.get("groups") or []
-            return text + "\n" + MEMBER_PROMPT.format(
+            template = MEMBER_PROMPT.replace("call swarm_end_turn", "finish your reply") if acp else MEMBER_PROMPT
+            out = template.format(
                 name=info.get("name", "?"), role=info.get("member_role", ""),
                 groups=("Your groups: " + ", ".join("@" + g for g in groups) + "\n") if groups else "",
-                brief=(info.get("brief") or "(none)").strip(),
-                team=_team(info))
-        return text
+                brief=(info.get("brief") or "(none)").strip(), team=_team(info))
+            if info.get("handoff"):
+                out += "Handoff: " + info["handoff"] + "\n"
+            return out + context
+        return ""
+
+    class SwarmBridge:
+        def role(self):
+            if not state["checked"]:
+                setup()
+            return state["role"] if state.get("table") else None
+
+        def tools(self):
+            # Ending a reply ends the ACP turn. END_TURN is native-only.
+            return [schema for schema, _ in state["table"].values()] if self.role() else []
+
+        def call(self, name, args):
+            if not self.role() or name not in state["table"]:
+                return f"[Error] unavailable swarm tool: {name}"
+            return rpc(state["table"][name][1], args)
+
+        def prompt(self, full=True):
+            return role_prompt(full=full, acp=True) if self.role() else ""
+
+    bridge = SwarmBridge()
+    ctx.provide("swarm.bridge", bridge)
+
+    def prompt(text, nxt):
+        role = bridge.role()
+        text = nxt(text)
+        return text + "\n" + role_prompt() if role else text
 
     ctx.on("ga.agent_before", before)
     ctx.on("ga.llm_before", llm_before)

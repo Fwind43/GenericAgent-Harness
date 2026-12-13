@@ -384,6 +384,9 @@ def test_worker_tools_bridge_auth_and_lifecycle(acp, tmp_path):
     ("plugin_control (ga-tools MCP Server)", "plugin_control"),
     ("MCP Tool plugin_control (ga-tools MCP Server)", "plugin_control"),
     ("mcp__ga-tools__vision_ask", "vision_ask"),
+    ("mcp__ga-tools__swarm_respawn_member", "swarm_respawn_member"),
+    ("Run mcp_ga-tools_board_post", "board_post"),
+    ("MCP Tool ga-tools.task_claim", "task_claim"),
     ("MCP Tool search_docs", "MCP Tool search_docs"),
 ])
 def test_turn_normalizes_ga_tools_titles(acp, title, expected):
@@ -583,7 +586,7 @@ def acp_env(acp, tmp_path, monkeypatch):
         def restart_store(self):
             self.rpc, _, self.bind, self.read = self.acp.direct_store(self.runs, self.sessions, self.config)
 
-        def send(self, query, *, ga_tools=None, conductor=None, config_override=None):
+        def send(self, query, *, ga_tools=None, conductor=None, swarm=None, config_override=None):
             self.seq += 1
             rid = f"run-{self.seq}"
             bridge = _DirectRpcBridge(self.rpc, self.sid, rid)
@@ -592,12 +595,73 @@ def acp_env(acp, tmp_path, monkeypatch):
                 services["ga.tools"] = ga_tools
             if conductor is not None:
                 services["conductor.bridge"] = conductor
+            if swarm is not None:
+                services["swarm.bridge"] = swarm
             ctx = _FakeCtx(services)
             cfg = {**self.config, **(config_override or {})}
             return self.acp.direct_request(ctx, cfg, {"source": "user", "query": query}, lambda req: "ga-native")
 
     yield Harness()
     sessions.close()
+
+
+@pytest.mark.parametrize("role", ["member", "coordinator"])
+def test_swarm_direct_request_bridges_role_and_worker_tools(acp_env, role):
+    calls, results = [], {}
+
+    def schema(name):
+        return {"type": "function", "function": {"name": name, "description": name}}
+
+    def invoke(name, args):
+        calls.append((name, args))
+        return "swarm:" + name
+
+    names = ["board_post", "task_claim"]
+    if role == "coordinator":
+        names.append("swarm_add_member")
+    swarm = SimpleNamespace(role=lambda: role, tools=lambda: [schema(n) for n in names], call=invoke,
+                            prompt=lambda full: f"{role} {'full' if full else 'refresh'}")
+    worker = SimpleNamespace(added={n: (schema(n), lambda *_: "worker-ok")
+                                    for n in ("board_post", "swarm_end_turn", "vision_ask")}, disabled={})
+
+    def probe(entry):
+        proc = _spawn_mcp(entry)
+        try:
+            _rpc(proc, 1, "initialize", {"protocolVersion": "2025-06-18"})
+            results["names"] = [t["name"] for t in _rpc(proc, 2, "tools/list")["result"]["tools"]]
+            for mid, (name, args) in enumerate((("board_post", {"text": "done"}), ("task_claim", {"id": "T1"}),
+                                                ("vision_ask", {}), ("swarm_end_turn", {})), 3):
+                results[name] = _rpc(proc, mid, "tools/call", {"name": name, "arguments": args})["result"]
+        finally:
+            proc.kill()
+            proc.wait(timeout=5)
+
+    acp_env.bind(acp_env.sid, agent="agy")
+    _ProbeAcp.live_probe = probe
+    acp_env.send("first", ga_tools=worker, swarm=swarm)
+    _ProbeAcp.live_probe = None
+    assert set(names) <= set(results["names"])
+    assert results["names"].count("board_post") == 1 and "swarm_end_turn" not in results["names"]
+    assert results["swarm_end_turn"]["isError"]
+    assert calls == [("board_post", {"text": "done"}), ("task_claim", {"id": "T1"})]
+    for name in ("board_post", "task_claim", "vision_ask"):
+        assert not results[name]["isError"]
+        assert results[name]["content"][0]["text"] == ("worker-ok" if name == "vision_ask" else "swarm:" + name)
+    first = _ProbeAcp.prompts[-1][2]
+    assert f"{role} full" in first and "ga-tools" in first and first.endswith("first")
+    acp_env.send("again", ga_tools=worker, swarm=swarm)
+    resumed = _ProbeAcp.prompts[-1][2]
+    assert f"{role} refresh" in resumed and f"{role} full" not in resumed and resumed.endswith("again")
+
+
+def test_swarm_coordinator_gets_acp_model_hint(acp_env):
+    hooks = {}
+    ctx = _FakeCtx({"ga.tools": SimpleNamespace(names=lambda: ["swarm_add_member"])})
+    ctx.on = hooks.__setitem__
+    acp_env.acp.apply(ctx, acp_env.config)
+    prompt = hooks["ga.system_prompt"]("base", lambda text: text)
+    assert "acp:<agent>:<model>" in prompt and "agy (Antigravity)" in prompt
+    assert "swarm_set_member_model" in prompt and "conductor_dispatch" not in prompt
 
 
 def test_conductor_mode_isolation_blocks_plugin_control_and_write_tools(acp_env):
