@@ -1,8 +1,8 @@
 """Conductor mode: a session that plans and delegates instead of doing the work.
 
 Modelled on GA Admin's Conductor. A session with conductor mode on becomes the
-*parent*: its agent may only use the ``conductor_*`` tools (plus ``ask_user``,
-``update_working_checkpoint`` and ``no_tool``). Each ``conductor_dispatch``
+*parent*: its agent uses non-blocking questions for user decisions and can
+continue independent work until an answer arrives. Each ``conductor_dispatch``
 creates a child session that runs the objective as an ordinary task. The parent
 collects results, inspects them, sends further instructions, reviews every
 finished task (``verified`` / ``needs_work`` with a mandatory basis) and resolves
@@ -19,6 +19,7 @@ RPC service. Instructions to running children reuse ``ga-steer``.
 
 State is written through to ``conductor.json`` beside the session database.
 """
+import hashlib
 import json
 import logging
 import os
@@ -284,14 +285,18 @@ class Store:
         self.persistence_error = None
         self.archive_error = None
         self.data = {"enabled": {}, "tasks": {}, "limits": {}, "policies": {}, "defaults": {},
-                     "active": {}, "reflect": {}, "reflections": {}, "progress": {}, "deliveries": {}, "auto": {}}
+                     "active": {}, "reflect": {}, "reflections": {}, "progress": {}, "questions": {},
+                     "deliveries": {}, "auto": {}}
         try:
             if self.path.is_file():
                 loaded = json.loads(self.path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
-                    for key in ("deliveries", "auto"):
+                    for key in ("questions", "deliveries", "auto"):
                         self.data[key] = {k: v for k, v in dict(loaded.get(key) or {}).items()
                                           if isinstance(v, dict)}
+                    for question in self.data["questions"].values():
+                        if question.get("status") == "open":
+                            question["status"] = "pending"
                     self.data["enabled"] = dict(loaded.get("enabled") or {})
                     self.data["active"] = {k: True for k, v in dict(loaded.get("active") or {}).items() if v}
                     self.data["reflect"] = {k: True for k, v in dict(loaded.get("reflect") or {}).items() if v}
@@ -405,6 +410,7 @@ def apply(ctx, config):
     # operation; "ops" counts operations since the last parent run ended.
     auto = store.data["auto"]
     progress = store.data["progress"]  # durable goal, stage handoff and wait state
+    questions = store.data["questions"]  # non-blocking requests for a human decision
     deliveries = store.data["deliveries"]
     defaults = store.data["defaults"]  # parent -> {"model": name, "model_key": key, "effort": level}; absent = inherit
 
@@ -660,14 +666,17 @@ def apply(ctx, config):
             sessions.remember_for(task["child"], **values)
             task.update(values)
 
-    def _publish():
-        with lock:
-            store.save()
-            changed.notify_all()
+    def _broadcast():
         try:
             frontend.broadcast("snapshot", frontend.snapshot())
         except Exception:
             pass
+
+    def _publish():
+        with lock:
+            store.save()
+            changed.notify_all()
+        _broadcast()
 
     def _start(task, text):
         record = runs.start(text, session_id=task["child"], source=SOURCE)
@@ -690,6 +699,7 @@ def apply(ctx, config):
                        "reflect_active": on and bool(reflections.listing(sid))}
             if enabled.get(sid):
                 return {"role": "parent", **_counts(sid), "policy": policies.get(sid),
+                        "question_counts": _question_counts(q for q in questions.values() if q["parent"] == sid),
                         "active": bool(active.get(sid)), **reflect}
             if active.get(sid):
                 return {"role": "none", "active": True, "progress": _counts(sid)["progress"], **reflect}
@@ -1265,7 +1275,178 @@ def apply(ctx, config):
                     raise RuntimeError("event reflection is off for this session; ask the user to enable it")
         return reflections.operation(body)
 
+    # ---- non-blocking questions -----------------------------------------
+    # Unlike ask_user these are independent of the run and its wait state.
+    def _owned_question(body):
+        q = questions.get(_sid(body, "question_id"))
+        if not q or q["parent"] != _sid(body):
+            raise ValueError("question not found")
+        return q
+
+    def _question_view(q):
+        return {**q, "session_id": q["parent"], "options": list(q["options"])}
+
+    def _save_question(q, delivery=None):
+        # Lock held. Replace rather than mutate so a failed write can restore
+        # both halves of the transaction before any other thread sees it.
+        qid = q["id"]
+        previous = questions.get(qid)
+        questions[qid] = q
+        if delivery:
+            deliveries[delivery["id"]] = delivery
+        if not store.save():
+            if previous is None:
+                questions.pop(qid)
+            else:
+                questions[qid] = previous
+            if delivery:
+                deliveries.pop(delivery["id"])
+            raise RuntimeError("could not save question")
+        changed.notify_all()
+
+    def _question_counts(rows):
+        counts = {"pending": 0, "answered": 0, "resolved": 0}
+        for q in rows:
+            counts[q["status"]] += 1
+        return counts
+
+    def question_op(body):
+        action = body.get("action")
+        if "answer" in body or "status" in body:
+            raise ValueError("question answers and status changes are not RPC parameters")
+        if action == "ask":
+            return question_ask(body)
+        if action == "resolve":
+            return question_resolve(body)
+        if action != "list":
+            raise ValueError("invalid question action")
+        parent = _sid(body)
+        with lock:
+            if "question_id" in body:
+                rows = [_owned_question(body)]
+            else:
+                rows = [q for q in questions.values() if q["parent"] == parent and q["status"] != "resolved"]
+                rows.sort(key=lambda q: (q["status"] != "pending", -q["updated"], q["id"]))
+            return {"questions": [_question_view(q) for q in rows]}
+
+    def question_ask(body):
+        parent = _sid(body)
+        question = _text(body, "question")
+        options = body.get("options", [])
+        if not isinstance(options, list) or len(options) > 20:
+            raise ValueError("options must be a list of at most 20 strings")
+        options = [_text({"option": value}, "option", limit=500) for value in options]
+        fields = {"question": question, "options": options,
+                  "title": _text(body, "title", False, 200) or _clip(question, 80),
+                  "context": _text(body, "context", False),
+                  "recommendation": _text(body, "recommendation", False),
+                  "task_id": _text(body, "task_id", False, 128)}
+        with lock:
+            _require_parent(body)
+            if fields["task_id"]:
+                _owned(parent, fields["task_id"])
+            for q in questions.values():
+                if (q["parent"] == parent and q["status"] == "pending"
+                        and all(q.get(k) == v for k, v in fields.items())):
+                    return {"question": _question_view(q), "created": False}
+            now = time.time()
+            q = dict(fields, id="q" + uuid.uuid4().hex, parent=parent, status="pending",
+                     created=now, updated=now, answer="", resolution="")
+            _save_question(q)
+        _broadcast()
+        return {"question": _question_view(q), "created": True}
+
+    def _question_summary(visible):
+        # Invalidate the board on archive and mode changes even if pending is unchanged.
+        by_session = {}
+        revision = hashlib.blake2s(digest_size=12)
+        for q in questions.values():
+            parent = q["parent"]
+            if visible is not None and parent not in visible:
+                continue
+            if q["status"] == "pending":
+                by_session[parent] = by_session.get(parent, 0) + 1
+            revision.update(f"{q['id']}:{q['status']}:{q['updated']}:{bool(enabled.get(parent))};".encode())
+        return {"pending": sum(by_session.values()), "by_session": by_session,
+                "revision": revision.hexdigest()}
+
+    def web_questions(body):
+        parent = _sid(body) if "session_id" in body else None
+        status = body.get("status", "pending")
+        if status not in ("pending", "answered", "resolved"):
+            raise ValueError("invalid question status")
+        offset, limit = body.get("offset", 0), body.get("limit", 12)
+        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("expected a non-negative offset and a limit from 1 to 100")
+        # Never acquire the sessions lock while holding the conductor lock.
+        chats = {s["id"]: s for s in sessions.listing()}
+        with lock:
+            scope = [q for q in questions.values() if q["parent"] in chats
+                     and (parent is None or q["parent"] == parent)]
+            counts = _question_counts(scope)
+            rows = sorted((q for q in scope if q["status"] == status),
+                          key=lambda q: (-q["updated"], q["id"]))
+            items = [dict(_question_view(q), disabled=not bool(enabled.get(q["parent"])))
+                     for q in rows[offset:offset + limit]]
+        projects = {}
+        if any(chats[q["parent"]].get("project_id") for q in items):
+            try:
+                workspaces = ctx.get("workspaces")
+            except KeyError:
+                workspaces = None
+            if workspaces is not None:
+                projects = {p["id"]: p["name"] for p in workspaces.projects()}
+        for q in items:
+            chat = chats[q["parent"]]
+            pid = chat.get("project_id") or ""
+            q.update(session_title=chat.get("title") or "", project_id=pid,
+                     project_name=projects.get(pid, ""), workspace=chat.get("workspace") or "")
+        return {"items": items, "total": len(rows), "counts": counts}
+
+    def question_resolve(body):
+        resolution = _text(body, "resolution", False)
+        with lock:
+            _require_parent(body)
+            q = _owned_question(body)
+            if q["status"] == "resolved":
+                return {"question": _question_view(q)}
+            if q["status"] == "pending" and not resolution:
+                raise ValueError("resolution is required to withdraw a pending question")
+            now = time.time()
+            q = dict(q, status="resolved", updated=now, resolved_at=now, resolution=resolution)
+            _save_question(q)
+        _broadcast()
+        return {"question": _question_view(q)}
+
+    def question_answer(body):
+        # Human input only: this handler must NOT be in OPS.
+        answer = _text(body, "answer", limit=4000)
+        if not sessions.exists(_sid(body)):
+            raise ValueError("session not found")
+        with lock:
+            _require_parent(body)
+            q = _owned_question(body)
+            if q["status"] != "pending":
+                if q["answer"] == answer:
+                    return {"question": _question_view(q)}
+                raise RuntimeError("question is already answered or resolved")
+            now = time.time()
+            q = dict(q, status="answered", updated=now, answered_at=now, answer=answer)
+            item = {"id": uuid.uuid4().hex, "parent": q["parent"], "kind": "question_answer",
+                    "created": now, "attempts": 0, "question_id": q["id"],
+                    "text": (f"[Conductor] User answered question {q['id']}.\n{SYSTEM_NOTICE}\n"
+                             "Only the answer below is quoted from the user.\n"
+                             f"Question: {json.dumps(q['question'], ensure_ascii=False)}\n"
+                             f"User answer: {json.dumps(answer, ensure_ascii=False)}"),
+                    "metadata": {"conductor": {"kind": "question_answer", "question_id": q["id"],
+                                               "task_id": q["task_id"]}}}
+            _save_question(q, item)
+        _schedule_wake(q["parent"], 0)
+        _broadcast()
+        return {"question": _question_view(q)}
+
     OPS = {"reflect": reflect, "set_default": set_default, "set_limit": set_limit, "models": models_op, "set_policy": set_policy, "dispatch": dispatch, "collect": collect, "tasks": tasks_op, "inspect": inspect,
+           "question": question_op,
            "instruct": instruct, "cancel": cancel, "review": review, "resolve": resolve,
            "finish": finish, "checkpoint": checkpoint}
     # Operations that count as progress for active mode (reads and settings do not).
@@ -1275,7 +1456,7 @@ def apply(ctx, config):
 
     def _require_parent(body):
         with lock:
-            if not enabled.get(body.get("session_id")):
+            if not enabled.get(_sid(body)):
                 raise RuntimeError("conductor mode is off for this session")
 
     def _require_top_level(body):
@@ -1318,7 +1499,7 @@ def apply(ctx, config):
                     state["ops"] = state.get("ops", 0) + 1
         return result
 
-    # ---- wake the parent when children finish ----------------------------
+    # ---- wake the parent for child results and human answers -------------
     def _schedule_wake(parent, delay=WAKE_COALESCE):
         # One cancellable timer per parent. A new event can advance a backoff
         # timer, but the persisted delivery deadline still gates submission.
@@ -1356,7 +1537,7 @@ def apply(ctx, config):
             # Any top-level session may own sources; pending conductor task
             # results still go first when conductor mode is on.
             if (reflections.closed or parent in waking or _task_of_child(parent) is not None
-                    or runs.active_for(parent) or (enabled.get(parent) and _unreported(parent))):
+                    or runs.active_for(parent) or pending_since(parent) is not None):
                 return
             # Reflections never jump ahead of queued user input.
             peek = ctx.get("run_queue.peek")
@@ -1405,6 +1586,15 @@ def apply(ctx, config):
             key = f"{parent}:wake"
             item = deliveries.get(key)
             pending = _unreported(parent)
+            # Don't coalesce a newer child result across an earlier answer.
+            # Already-frozen payloads retain their request id across retries.
+            answer = min((d for d in deliveries.values() if d.get("parent") == parent
+                          and d.get("kind") == "question_answer"),
+                         key=lambda d: d["created"], default=None)
+            if answer:
+                pending = [t for t in pending if (t.get("finished") or 0) <= answer["created"]]
+                if (item and answer["created"] < item["created"]) or (not item and not pending):
+                    key, item = answer["id"], answer
             if not item and pending:
                 # Persist the intent before crossing the submit boundary. Freeze
                 # payload + task run ids: later completions belong to another item.
@@ -1478,10 +1668,20 @@ def apply(ctx, config):
                 # Ack only this generation, after the run is durably accepted.
                 # If this save fails, the disk still contains the same request id;
                 # Runs.start will return the original run on restart, not repeat it.
-                for ref in item["tasks"]:
+                for ref in item.get("tasks", []):
                     task = tasks.get(ref["id"])
                     if task and task.get("run_id") == ref.get("run_id"):
                         task.update(notified=True, acked=True, notified_run_id=run_id)
+                if item["kind"] == "question_answer":
+                    q = questions.get(item["question_id"])
+                    if q and q["parent"] == parent:
+                        questions[q["id"]] = dict(q, notified_run_id=run_id, notified_at=time.time())
+                        # The answer is user input carried by a conductor run.
+                        # Only resume a blocked plan once the run was accepted.
+                        plan = progress.get(parent)
+                        if plan and plan["status"] == "blocked":
+                            plan.update(status="active", reason="")
+                            auto.setdefault(parent, {})["idle"] = 0
                 deliveries.pop(key, None)
                 store.save()
                 _schedule_wake(parent, 0.05)
@@ -1529,7 +1729,7 @@ def apply(ctx, config):
             plan = _progress(parent)
             if plan.get("status") in ("done", "blocked", "paused"):
                 return None
-            if enabled.get(parent) and (_counts(parent)["running"] or _unreported(parent)):
+            if enabled.get(parent) and (_counts(parent)["running"] or pending_since(parent) is not None):
                 return None  # a wake-up is already on its way
             failures = state["llm_down"] = state.get("llm_down", 0) + 1
             what = ("run output not saved" if failure["failure_kind"] == "save_failed"
@@ -1583,6 +1783,9 @@ def apply(ctx, config):
                 return ACTIVE_IDLE_INTERVAL
             return CONTINUE_DELAY
         counts = _counts(parent)
+        if any(d.get("parent") == parent and d.get("kind") == "question_answer"
+               for d in deliveries.values()):
+            return None  # the answer will wake the parent, even without a child task
         if counts["running"] or _unreported(parent):
             plan = _progress(parent)
             plan.pop("next_continue_at", None)
@@ -1670,7 +1873,7 @@ def apply(ctx, config):
                 awaiting = []
                 if is_conductor:
                     counts = _counts(parent)
-                    if counts["running"] or _unreported(parent) or reflections.ready(parent):
+                    if counts["running"] or pending_since(parent) is not None or reflections.ready(parent):
                         return
                     awaiting = counts["awaiting_review"]
                     if not is_active and not awaiting:
@@ -1707,7 +1910,8 @@ def apply(ctx, config):
                           "instruct tasks, verify results, and if you are waiting on external work, "
                           "dispatch a task that waits for it and reports back instead of stopping. When the "
                           "whole request is done and verified call conductor_finish(status='done'); "
-                          "if you cannot continue without the user call "
+                          "if you need a user decision, open a non-blocking question and continue "
+                          "independent work. Only if nothing can proceed without the answer call "
                           f"conductor_finish(status='blocked', reason=...).{backoff_note}")
                 metadata = {"conductor": {"kind": "active", "mode": "conductor",
                                           **({"idle_backoff": True} if in_backoff else {})}}
@@ -1748,13 +1952,13 @@ def apply(ctx, config):
                 _schedule_wake(parent)
 
     def pending_since(parent):
-        """Finish time of the oldest unreported child, else None (read by run-queue)."""
+        """Time of the oldest child result or durable notification (read by run-queue)."""
         with lock:
             if not enabled.get(parent):
                 return None
-            times = [t.get("finished") or 0 for t in _children(parent)
-                     if t["status"] in TERMINAL and not t.get("acked") and not t.get("notified")]
-            return min(times) if times else None
+            times = [t.get("finished") or 0 for t in _unreported(parent)]
+            times.extend(d["created"] for d in deliveries.values() if d.get("parent") == parent)
+            return min(times, default=None)
 
     def on_instruction_event(data, nxt=None):
         name = data.get("name")
@@ -1824,6 +2028,7 @@ def apply(ctx, config):
     def snapshot(data, nxt=None):
         try:
             current = data.get("session_id")
+            visible = {s["id"] for s in data["sessions"]} if "sessions" in data else None
             with lock:
                 data["conductor"] = {
                     "enabled": sorted(enabled),
@@ -1834,6 +2039,7 @@ def apply(ctx, config):
                     # ride along on every broadcast without ever being rendered.
                     "tasks": [_public(t, brief=True) for t in _children(current)
                               if enabled.get(current) or not t["resolved"]],
+                    "question_summary": _question_summary(visible),
                     "children": {t["child"]: {"task_id": t["id"], "parent": t["parent"]}
                                  for t in sorted(tasks.values(), key=lambda t: t["created"])
                                  if current in (t["parent"], t["child"])},
@@ -1842,7 +2048,8 @@ def apply(ctx, config):
                     "progress": _counts(current)["progress"],
                     "current": current,
                     "persistence_error": store.persistence_error or store.archive_error,
-                    "deliveries": [{k: item.get(k) for k in ("id", "kind", "created", "attempts", "retry_at", "error")}
+                    "deliveries": [{k: item.get(k) for k in ("id", "kind", "created", "attempts", "retry_at",
+                                                            "error", "question_id")}
                                    for item in deliveries.values() if item.get("parent") == current]}
         except Exception:
             pass
@@ -1946,6 +2153,8 @@ def apply(ctx, config):
                                         ("POST", "reflect_mode"): _route(set_reflect, guard=False),
                                         ("POST", "reflect"): _route(reflect, guard=False),
                                         ("POST", "task"): _route(detail, guard=False),
+                                        ("POST", "questions"): _route(web_questions, guard=False),
+                                        ("POST", "question_answer"): _route(question_answer),
                                         ("POST", "cancel"): _route(cancel),
                                         ("POST", "resolve"): _route(resolve)}))
     def close():
@@ -1994,7 +2203,7 @@ def apply(ctx, config):
     # Recover terminal tasks and persisted delivery intents without requiring a
     # new user message. Disabled parents remain dormant until explicitly enabled.
     for parent in list(enabled):
-        if _unreported(parent) or any(d.get("parent") == parent for d in deliveries.values()):
+        if pending_since(parent) is not None:
             _schedule_wake(parent)
     now = time.time()
     for sid in list(active):
