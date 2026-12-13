@@ -496,8 +496,9 @@
     const [model, setModel] = react.useState(cur.model_key || cur.model || "");
     const [effort, setEffort] = react.useState(cur.effort || "");
     const efforts = effort && !EFFORTS.includes(effort) ? [...EFFORTS, effort] : EFFORTS;
-    const rows = models || [];
-    const known = !model || rows.some((r) => (r.key || r.name) === model || r.name === model);
+    const rows = (models == null ? void 0 : models.models) || [];
+    const agents = ((models == null ? void 0 : models.acp_agents) || []).filter((a) => a.available);
+    const known = !model || rows.some((r) => (r.key || r.name) === model) || agents.some((a) => a.model === model || a.models.includes(model));
     const dirty = model !== (cur.model_key || cur.model || "") || effort !== (cur.effort || "");
     return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-model", children: [
       /* @__PURE__ */ jsxRuntime.jsxs("label", { children: [
@@ -505,7 +506,11 @@
         /* @__PURE__ */ jsxRuntime.jsxs("select", { value: model, disabled: busy || models === null, onChange: (e) => setModel(e.target.value), children: [
           /* @__PURE__ */ jsxRuntime.jsx("option", { value: "", children: sdk.T("默认模型", "Default model") }),
           !known ? /* @__PURE__ */ jsxRuntime.jsx("option", { value: model, children: model }) : null,
-          rows.map((r) => /* @__PURE__ */ jsxRuntime.jsx("option", { value: r.key || r.name, children: r.name }, r.key || r.name))
+          rows.length ? /* @__PURE__ */ jsxRuntime.jsx("optgroup", { label: sdk.T("配置模型", "Configured models"), children: rows.map((r) => /* @__PURE__ */ jsxRuntime.jsx("option", { value: r.key || r.name, children: r.name }, r.key || r.name)) }) : null,
+          agents.map((a) => /* @__PURE__ */ jsxRuntime.jsxs("optgroup", { label: sdk.T(`ACP 代理 · ${a.name}`, `ACP Agent · ${a.name}`), children: [
+            /* @__PURE__ */ jsxRuntime.jsx("option", { value: a.model, children: sdk.T(`默认 · ${a.model}`, `Default · ${a.model}`) }),
+            a.models.map((id) => /* @__PURE__ */ jsxRuntime.jsx("option", { value: id, children: id }, id))
+          ] }, a.model))
         ] })
       ] }),
       /* @__PURE__ */ jsxRuntime.jsxs("label", { children: [
@@ -517,7 +522,39 @@
       ] }),
       /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sw-on", disabled: busy || !dirty, onClick: () => void save(m, model, effort), children: sdk.T("应用", "Apply") }),
       m.pending_settings ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-model-note", children: sdk.T("当前运行结束后生效", "Takes effect after the current run") }) : null,
-      models !== null && !models.length ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-model-note", children: sdk.T("没有可选的模型目录", "No model catalog available") }) : null
+      models !== null && !rows.length && !agents.length ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-model-note", children: sdk.T("没有可选的模型目录", "No model catalog available") }) : null
+    ] });
+  }
+  function Playbooks({ api, view, run, busy }) {
+    const [items, setItems] = react.useState([]);
+    const [open, setOpen] = react.useState(() => !view.members.some((m) => !m.removed));
+    react.useEffect(() => {
+      let active = true;
+      api.post("templates", {}).then((res) => {
+        if (active) setItems(res.templates);
+      }).catch((error) => {
+        if (active) api.notice(errText(error));
+      });
+      return () => {
+        active = false;
+      };
+    }, [api]);
+    return /* @__PURE__ */ jsxRuntime.jsxs("details", { className: "gah-sw-playbooks", open, onToggle: (e) => setOpen(e.currentTarget.open), children: [
+      /* @__PURE__ */ jsxRuntime.jsx("summary", { children: sdk.T("套用团队模板", "Team playbooks") }),
+      items.map((item) => /* @__PURE__ */ jsxRuntime.jsxs(
+        "button",
+        {
+          type: "button",
+          disabled: !view.enabled || busy,
+          onClick: () => void run("apply_template", { session_id: view.id, template: item.id }),
+          children: [
+            /* @__PURE__ */ jsxRuntime.jsx("strong", { children: sdk.T(item.name_zh, item.name) }),
+            /* @__PURE__ */ jsxRuntime.jsx("span", { children: item.members.map((m) => `@${m.name}`).join(" · ") }),
+            /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T(item.description_zh, item.description) })
+          ]
+        },
+        item.id
+      ))
     ] });
   }
   function MemberRow({ m, me, busy, act, enter, models, loadModels, save }) {
@@ -564,6 +601,7 @@
             /* @__PURE__ */ jsxRuntime.jsx("code", { title: m.worktree, children: m.worktree })
           ] }) : null
         ] }),
+        !m.removed && m.name !== COORD ? /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sw-act", disabled: busy || st === "running" || st === "starting", onClick: () => act("respawn", m), children: sdk.T("重置会话（换血）", "Respawn") }) : null,
         m.error ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-err", children: m.error }) : null,
         !m.removed ? /* @__PURE__ */ jsxRuntime.jsx(ModelEdit, { m, busy, models, save }, `${m.model_key || m.model || ""}|${m.effort || ""}|${JSON.stringify(m.pending_settings || null)}`) : null
       ] }) : null
@@ -827,7 +865,7 @@
     const loadModels = () => {
       if (modelsLoading.current) return;
       modelsLoading.current = true;
-      api.post("models", { session_id: sid }).then((res) => setModels((res || {}).models || [])).catch((error) => {
+      api.post("models", { session_id: sid }).then(setModels).catch((error) => {
         api.notice(errText(error));
         setModels(null);
       }).finally(() => {
@@ -849,6 +887,14 @@
     const live = view.members.filter((m) => !m.removed);
     const running = live.filter((m) => m.status === "running").length + (((_d = view.coordinator) == null ? void 0 : _d.status) === "running" ? 1 : 0);
     const act = async (path, m) => {
+      if (path === "respawn") {
+        const handoff = window.prompt(sdk.T(
+          `为 @${m.name} 新建会话，保留旧会话和任务。交接摘要（可选，最多 4000 字）`,
+          `Start a fresh session for @${m.name}, keeping the old session and tasks. Optional handoff (up to 4000 characters)`
+        ));
+        if (handoff !== null) await run(path, { session_id: view.id, name: m.name, handoff });
+        return;
+      }
       if (path === "remove" && !window.confirm(sdk.T(`确定把 @${m.name} 移出蜂群？`, `Remove @${m.name} from the swarm?`))) return;
       const removeWorktree = path === "remove" && !!m.worktree && !m.worktree_removed && window.confirm(
         sdk.T("同时回收干净的工作树并保留分支？选择取消会保留工作树。", "Also remove the clean worktree and keep its branch? Cancel to keep the worktree.")
@@ -940,8 +986,9 @@
         tab === "tasks" ? /* @__PURE__ */ jsxRuntime.jsx(Tasks, { view }, `tasks:${view.id}`) : null,
         tab === "board" ? /* @__PURE__ */ jsxRuntime.jsx(Board, { api, view, run, busy }, view.id) : null,
         tab === "members" ? /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-list", children: [
+          /* @__PURE__ */ jsxRuntime.jsx(Playbooks, { api, view, run, busy }, view.id),
           /* @__PURE__ */ jsxRuntime.jsx(MemberRow, { m: { ...view.coordinator, name: COORD, role: sdk.T("协调者", "Coordinator") }, me: view.me, busy, act, enter, models, loadModels, save }),
-          live.map((m) => /* @__PURE__ */ jsxRuntime.jsx(MemberRow, { m, me: view.me, busy, act, enter, models, loadModels, save }, m.name)),
+          live.map((m) => /* @__PURE__ */ jsxRuntime.jsx(MemberRow, { m, me: view.me, busy: busy || !view.enabled, act, enter, models, loadModels, save }, m.session || m.name)),
           !live.length ? /* @__PURE__ */ jsxRuntime.jsx(Empty, { compact: true, title: sdk.T("还没有招募其他成员", "No other members yet"), hint: sdk.T("协调者会按任务需要招募角色，每个成员都有独立会话", "The coordinator recruits roles as needed; each member gets its own session.") }) : null,
           data.limits ? /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-facts", children: [
             sdk.T("全局运行", "Running globally"),

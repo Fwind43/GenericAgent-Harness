@@ -606,7 +606,7 @@ def worker_mod():
     return mod
 
 
-def _worker(worker_mod, world, sid, monkeypatch, *, hooks=None):
+def _worker(worker_mod, world, sid, monkeypatch, *, hooks=None, services=None):
     monkeypatch.setitem(sys.modules, "agent_loop", SimpleNamespace(
         StepOutcome=lambda msg, next_prompt=None, should_exit=False: SimpleNamespace(
             msg=msg, next_prompt=next_prompt, should_exit=should_exit)))
@@ -618,6 +618,8 @@ def _worker(worker_mod, world, sid, monkeypatch, *, hooks=None):
         register=lambda schema, fn: tools.__setitem__(schema["function"]["name"], fn) or (lambda: None))
     ctx = FakeCtx({"run.host": host, "ga.tools": ga_tools})
     worker_mod.apply(ctx, {})
+    if services is not None:
+        services.update(ctx.provided)
     if hooks is not None:
         hooks.update(ctx.hooks)
     prompt = ctx.hooks["ga.system_prompt"]("BASE", lambda t: t)
@@ -1064,3 +1066,183 @@ def test_worker_task_tools_satisfy_member_sync_guard(load, world, worker_mod, mo
     hooks["ga.agent_before"]({"user_input": "[Swarm] Read only"}, lambda data: data)
     tools["task_list"](None, {}, None)
     assert tools["swarm_end_turn"](None, {}, None).next_prompt
+
+
+@pytest.fixture
+def mixed_team(load, world):
+    ctx = load()
+    ctx.get("models").catalog = lambda: {"items": [{"name": "native", "key": "n1"}]}
+    ctx.get("sessions").state_of = world.remembered.get
+    bindings = {}
+
+    def bind(sid, agent, model="", effort=""):
+        if ctx.get("runs").active_for(sid):
+            raise LookupError("session running")
+        bindings[sid] = dict(enabled=bool(agent), agent=agent, model=model, effort=effort)
+
+    ctx.services["acp.agents"] = {
+        "list": lambda: [dict(id="agy", name="Antigravity", available=True, models=["gemini-4-neon"])],
+        "bind": bind, "binding": bindings.get,
+    }
+    world.route("toggle", {"session_id": "coord", "enabled": True})
+    return ctx, bindings
+
+
+def test_p2_acp_catalog_and_optional_plugin(mixed_team, world):
+    ctx, _ = mixed_team
+    expected = [dict(model="acp:agy", name="Antigravity", available=True, models=["acp:agy:gemini-4-neon"])]
+    assert world.route("models", {})[1]["acp_agents"] == expected
+    assert world.call({"op": "models"}, "coord")["acp_agents"] == expected
+    add = {"op": "add", "name": "dev", "role": "Developer"}
+    with pytest.raises(ValueError, match="acp:agy:gemini-4-neon"):
+        world.call(dict(add, model="acp:gemini-4-neon"), "coord")
+    del ctx.services["acp.agents"]
+    assert world.call({"op": "models"}, "coord")["acp_agents"] == []
+    assert world.route("models", {})[1]["acp_agents"] == []
+    with pytest.raises(ValueError, match="acp-agents"):
+        world.call(dict(add, model="acp:agy"), "coord")
+    assert world.call(dict(add, model="native"), "coord")["member"]["model"] == "native"
+
+
+def test_p2_acp_binding_sync_deferred_and_unbind(mixed_team, world):
+    ctx, bindings = mixed_team
+    m = world.call(dict(op="add", name="dev", role="Builder", model="acp:agy", effort="high"), "coord")["member"]
+    sid = m["session"]
+    assert bindings[sid] == dict(enabled=True, agent="agy", model="", effort="high")
+    assert world.remembered[sid] == dict(model=None, model_key=None, effort=None)
+    bindings[sid].update(model="provider/model:tag", effort="low")
+    row, = world.call({"op": "members"}, "coord")["members"]
+    assert (row["model"], row["model_key"], row["effort"]) == ("acp:agy:provider/model:tag", None, "low")
+    world.call(dict(op="post", text="@dev go"), "coord")
+    assert wait_for(lambda: started_for(world, sid))
+    edit = dict(op="set_model", name="dev", model="acp:agy:gemini-4-neon", effort="medium")
+    result = world.call(edit, "coord")
+    assert result["deferred"] and result["member"]["pending_settings"]["model"] == edit["model"]
+    assert bindings[sid]["effort"] == "low"
+    finish_run(ctx, world, sid, started_for(world, sid)[0][3])
+    assert wait_for(lambda: bindings[sid]["model"] == "gemini-4-neon")
+    assert bindings[sid]["effort"] == "medium"
+    for native in ("native", ""):
+        assert not world.call(edit, "coord")["deferred"]
+        assert bindings[sid]["enabled"]
+        result = world.call(dict(edit, model=native), "coord")
+        assert not bindings[sid]["enabled"] and not result["deferred"]
+        assert world.remembered[sid]["model"] == (native or None)
+
+
+def test_p2_worker_bridge_and_playbooks(mixed_team, world, worker_mod, monkeypatch):
+    ctx, bindings = mixed_team
+    world.sessions["coord"]["workspace"] = str(world.tmp_path)
+
+    def bridge(sid):
+        services = {}
+        _worker(worker_mod, world, sid, monkeypatch, services=services)
+        return services["swarm.bridge"]
+
+    plain = bridge("nobody")
+    assert plain.role() is None and plain.tools() == [] and plain.prompt() == ""
+    coord = bridge("coord")
+    assert coord.role() == "coordinator"
+    names = {t["function"]["name"] for t in coord.tools()}
+    assert {"swarm_templates", "swarm_apply_template", "swarm_respawn_member"} <= names
+    assert "swarm_end_turn" not in names and "swarm_end_turn" not in coord.prompt()
+    templates = json.loads(coord.call("swarm_templates", {}))["templates"]
+    assert {t["id"] for t in templates} >= {"delivery", "research", "debug"}
+    assert world.route("templates", {})[1]["templates"] == templates
+    delivery = next(t for t in templates if t["id"] == "delivery")
+    role = next(m["role"] for m in delivery["members"] if m["name"] == "architect")
+    args = dict(template="delivery", models={"dev": "acp:agy", role: "native"})
+    result = json.loads(coord.call("swarm_apply_template", args))
+    assert set(result["added"]) == {"architect", "dev", "reviewer", "integrator"}
+    assert result["warnings"] and not result["skipped"]
+    team = {m["name"]: m for m in world.call({"op": "members"}, "coord")["members"]}
+    assert not team["dev"]["worktree"] and team["architect"]["model"] == "native"
+    sid = team["dev"]["session"]
+    assert bindings[sid]["agent"] == "agy"
+    repeated = world.route("apply_template", dict(args, session_id="coord"))[1]
+    assert repeated["added"] == [] and repeated["skipped"] == result["added"]
+    pin, = world.call({"op": "pins"}, "coord")["pins"]
+    assert pin["key"] == "playbook-delivery" and delivery["workflow"] in pin["content"]
+    member = bridge(sid)
+    assert member.role() == "member"
+    assert "swarm_end_turn" not in member.prompt()
+    assert "swarm_end_turn" not in {t["function"]["name"] for t in member.tools()}
+    assert "[Error]" in member.call("swarm_respawn_member", {"name": "dev"})
+    assert "[Error]" not in member.call("board_post", {"text": "progress"})
+    assert json.loads(member.call("task_create", {"title": "Check result"}))["task"]["title"] == "Check result"
+    assert delivery["workflow"] in member.prompt(full=False)
+    assert len(member.prompt(full=False)) < len(member.prompt())
+    replaced = json.loads(coord.call("swarm_respawn_member", {"name": "dev"}))["member"]
+    assert replaced["session"] != sid and bindings[replaced["session"]] == bindings[sid]
+
+
+def test_p2_respawn_worktree_tasks_and_first_wake(mixed_team, world, tmp_path, swarm_mod, worker_mod, monkeypatch):
+    ctx, _ = mixed_team
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    swarm_mod._git(repo, "init")
+    swarm_mod._git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                   "commit", "--allow-empty", "-m", "initial")
+    world.sessions["coord"]["workspace"] = str(repo)
+    old = world.call(dict(op="add", name="dev", role="Builder", groups=["team"], worktree=True,
+                          model="native", effort="high"), "coord")["member"]
+    sid = old["session"]
+    world.call(dict(op="add", name="qa", role="Reviewer"), "coord")
+    world.call(dict(op="post", text="obsolete discussion"), "coord")
+    world.call(dict(op="task_create", title="Review code", assignee="dev", reviewer="qa"), "coord")
+    assert wait_for(lambda: started_for(world, sid))
+    body = dict(session_id="coord", name="dev", handoff="Follow decision A", brief="New brief")
+    assert world.route("respawn", body)[0] == 409
+    finish_run(ctx, world, sid, started_for(world, sid)[-1][3])
+    tasks = world.call(dict(op="task_list"), "coord")["tasks"]
+    status, data = world.route("respawn", body)
+    assert status == 200, data
+    row = data["member"]
+    new = row["session"]
+    assert new != sid and row["previous_sessions"] == [sid]
+    assert row["runs"] == 0 and row["status"] == "idle" and not row["pending"]
+    assert row["brief"] == "New brief"
+    for key in ("name", "role", "groups", "branch", "worktree", "model", "model_key", "effort"):
+        assert row[key] == old[key]
+    for key in ("workspace", "title", "parent_id"):
+        assert world.sessions[new][key] == world.sessions[sid][key]
+    assert world.remembered[new] == world.remembered[sid]
+    assert world.call(dict(op="task_list"), "coord")["tasks"] == tasks
+    assert world.call(dict(op="role"), sid)["role"] == "none"
+    saved = json.loads((world.tmp_path / "swarm.json").read_text(encoding="utf8"))["swarms"]["coord"]
+    assert saved["members"]["dev"]["cursor"] == saved["seq"]
+    services = {}
+    _worker(worker_mod, world, new, monkeypatch, services=services)
+    assert body["handoff"] in services["swarm.bridge"].prompt()
+    world.call(dict(op="post", text="@dev continue"), "coord")
+    assert wait_for(lambda: started_for(world, new))
+    wake = started_for(world, new)[0][1]
+    assert body["handoff"] in wake and "obsolete discussion" not in wake
+
+
+def test_p2_respawn_rejects_invalid_and_preserves_roster_on_failure(mixed_team, world, monkeypatch):
+    ctx, _ = mixed_team
+    old = world.call(dict(op="add", name="dev", role="Builder", model="acp:agy:gemini-4-neon"), "coord")["member"]
+    body = dict(op="respawn", name="dev", brief="Replacement")
+    with pytest.raises(ValueError):
+        world.call(dict(body, handoff="x" * 4001), "coord")
+    with pytest.raises(ValueError):
+        world.call(dict(body, name="coordinator"), "coord")
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("simulated failure")
+
+    for source, key in ((ctx.get("sessions"), "create"), (ctx.get("acp.agents"), "bind")):
+        with monkeypatch.context() as patch:
+            if isinstance(source, dict):
+                patch.setitem(source, key, fail)
+            else:
+                patch.setattr(source, key, fail)
+            with pytest.raises(RuntimeError, match="simulated failure"):
+                world.call(body, "coord")
+        assert world.call(dict(op="role"), old["session"])["role"] == "member"
+        row, = world.call(dict(op="members"), "coord")["members"]
+        assert row["session"] == old["session"] and not row.get("previous_sessions")
+    world.call(dict(op="remove", name="dev"), "coord")
+    with pytest.raises(ValueError, match="removed"):
+        world.call(body, "coord")

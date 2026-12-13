@@ -125,6 +125,19 @@ END_TURN_TOOL = _tool(END_TURN,
     {"note": {"type": "string", "description": "Optional short note on what you are waiting for."}})
 
 COORD_TOOLS = {
+    "swarm_templates": (_tool("swarm_templates", "List team playbooks, roles and workflows."), "templates"),
+    "swarm_apply_template": (_tool("swarm_apply_template",
+        "Recruit a team from a playbook and pin its workflow. Existing handles are skipped by default.",
+        {"template": {"type": "string", "description": "Playbook ID from swarm_templates."},
+         "models": {"type": "object", "additionalProperties": {"type": "string"},
+                    "description": "Map handles or role titles to configured models or acp:<agent>[:<model>]."},
+         "worktree": {"type": "boolean", "description": "Override isolation for all new members."},
+         "skip_existing": {"type": "boolean"}}, ["template"]), "apply_template"),
+    "swarm_respawn_member": (_tool("swarm_respawn_member",
+        "Give an idle member a fresh session. Retain its worktree, tasks and model. Include a short handoff.",
+        {"name": {"type": "string"}, "handoff": {"type": "string", "maxLength": 4000},
+         "brief": {"type": "string", "description": "Optional replacement standing instructions."}},
+        ["name"]), "respawn"),
     "swarm_add_member": (_tool("swarm_add_member",
         "Add a member: a new session with its own role brief, optional model/effort, groups and an "
         "optional isolated git worktree. Only the coordinator can add members.",
@@ -132,7 +145,7 @@ COORD_TOOLS = {
          "role": {"type": "string", "description": "Role title, e.g. 'backend engineer'."},
          "brief": {"type": "string", "description": "Standing instructions for this member."},
          "groups": {"type": "array", "items": {"type": "string"}, "description": "Groups for @group mentions."},
-         "model": {"type": "string", "description": "Configured model key or name (default: inherit)."},
+         "model": {"type": "string", "description": "Configured model key/name or acp:<agent>[:<model>] (default: inherit)."},
          "effort": {"type": "string", "description": "Reasoning effort (default: inherit)."},
          "worktree": {"type": "boolean", "description": "Work in an isolated git worktree of the workspace."}},
         ["name", "role"]), "add"),
@@ -146,10 +159,10 @@ COORD_TOOLS = {
         "Change a member's model and/or reasoning effort. Pass only what changes; an empty string "
         "resets it to the default. A running member switches from its next turn.",
         {"name": {"type": "string"},
-         "model": {"type": "string", "description": "Configured model key or name ('' = inherit)."},
+         "model": {"type": "string", "description": "Configured model key/name or acp:<agent>[:<model>] ('' = inherit)."},
          "effort": {"type": "string", "description": "Reasoning effort ('' = inherit)."}},
         ["name"]), "set_model"),
-    "swarm_models": (_tool("swarm_models", "List configured models (key, name) for per-role selection."), "models"),
+    "swarm_models": (_tool("swarm_models", "List configured models and external ACP agents for per-role selection."), "models"),
     "swarm_await_user": (_tool("swarm_await_user",
         "Deliver a phase or ask for a decision. Record a handoff and wait for the user "
         "without closing the swarm or discarding queued work.",
@@ -159,6 +172,9 @@ COORD_TOOLS = {
 
 COORD_PROMPT = """
 ### Swarm mode -- you are the coordinator
+Use swarm_templates and swarm_apply_template to recruit a team quickly. Check swarm_models
+for external agents and mix in acp:<agent> or acp:<agent>:<model> as needed.
+Use swarm_respawn_member with a handoff when an idle member's context gets too long.
 Use task_create for dependencies, group assignments and independent reviewers. Pin decisions
 with board_pin. Check task_list and arbitrate escalations. Check swarm_worktrees before merging.
 Only you add or remove members. Plan focused roles, models and separate worktrees for
@@ -237,8 +253,7 @@ def apply(ctx, config):
         text = getattr(response, "content", None)
         return bool(isinstance(text, str) and _HIDDEN.sub("", text).strip())
 
-    def call(op, args):
-        StepOutcome = importlib.import_module("agent_loop").StepOutcome
+    def rpc(op, args):
         body = {k: v for k, v in (args if isinstance(args, dict) else {}).items() if v is not None}
         body.update(op=op, session_id=host.session_id)
         timeout = RPC_TIMEOUT
@@ -256,11 +271,13 @@ def apply(ctx, config):
             msg = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
         except Exception as exc:
             msg = f"[Error] swarm {op}: {exc}"
-        return StepOutcome(msg, next_prompt=msg + "\n")
+        return msg
 
     def handler_for(op, name):
         def run(handler, args, response):
-            return call(op, args)
+            StepOutcome = importlib.import_module("agent_loop").StepOutcome
+            msg = rpc(op, args)
+            return StepOutcome(msg, next_prompt=msg + "\n")
         run.__name__ = name
         return run
 
@@ -315,6 +332,7 @@ def apply(ctx, config):
             return
         table = dict(BOARD_TOOLS)
         table.update(COORD_TOOLS if state["role"] == "coordinator" else MEMBER_TOOLS)
+        state["table"] = table
         names = set(tools.names())
         for name, (schema, op) in table.items():
             if name not in names:
@@ -350,24 +368,55 @@ def apply(ctx, config):
             state["replied"] = True
         return nxt(gactx)
 
-    def prompt(text, nxt):
-        if not state["checked"]:
-            setup()
-        text = nxt(text)
+    def role_prompt(*, full=True, acp=False):
         info = state["info"]
+        context = _board_context(info)
+        if not full:
+            return _team(info) + context
         if state["role"] == "coordinator":
-            out = text + "\n" + COORD_PROMPT
+            out = COORD_PROMPT
+            if acp:
+                out = out.replace("call swarm_end_turn", "finish your reply")
             if info.get("members"):
                 out += "\nCurrent members: " + json.dumps(info["members"], ensure_ascii=False) + "\n"
-            return out + _board_context(info)
+            return out + context
         if state["role"] == "member":
             groups = info.get("groups") or []
-            return text + "\n" + MEMBER_PROMPT.format(
+            template = MEMBER_PROMPT.replace("call swarm_end_turn", "finish your reply") if acp else MEMBER_PROMPT
+            out = template.format(
                 name=info.get("name", "?"), role=info.get("member_role", ""),
                 groups=("Your groups: " + ", ".join("@" + g for g in groups) + "\n") if groups else "",
-                brief=(info.get("brief") or "(none)").strip(),
-                team=_team(info)) + _board_context(info)
-        return text
+                brief=(info.get("brief") or "(none)").strip(), team=_team(info))
+            if info.get("handoff"):
+                out += "Handoff: " + info["handoff"] + "\n"
+            return out + context
+        return ""
+
+    class SwarmBridge:
+        def role(self):
+            if not state["checked"]:
+                setup()
+            return state["role"] if state.get("table") else None
+
+        def tools(self):
+            # Ending a reply ends the ACP turn. END_TURN is native-only.
+            return [schema for schema, _ in state["table"].values()] if self.role() else []
+
+        def call(self, name, args):
+            if not self.role() or name not in state["table"]:
+                return f"[Error] unavailable swarm tool: {name}"
+            return rpc(state["table"][name][1], args)
+
+        def prompt(self, full=True):
+            return role_prompt(full=full, acp=True) if self.role() else ""
+
+    bridge = SwarmBridge()
+    ctx.provide("swarm.bridge", bridge)
+
+    def prompt(text, nxt):
+        role = bridge.role()
+        text = nxt(text)
+        return text + "\n" + role_prompt() if role else text
 
     ctx.on("ga.agent_before", before)
     ctx.on("ga.llm_before", llm_before)

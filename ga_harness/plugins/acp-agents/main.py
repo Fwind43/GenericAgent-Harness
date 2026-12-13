@@ -1062,7 +1062,7 @@ class Turn:
     # ``Run mcp_ga-tools_conductor_say``, or ``MCP Tool conductor_say``. GAH's UI, channels
     # and conductor meta-tool checks key on the bare name.
     CONDUCTOR_TITLE = re.compile(r'(?:[A-Za-z]+:?\s+)*(?:mcp_{1,2}[\w-]+?_{1,2}|[\w-]+[./:]\s*)?'
-                                 r'((?:conductor|autopilot)_[a-z]+(?:_[a-z]+)*)'
+                                 r'((?:conductor|autopilot|swarm|board|task)_[a-z]+(?:_[a-z]+)*)'
                                  r'(?:\s*\(.*\))?')
     GA_TOOLS_TITLE = re.compile(
         r'(?:[A-Za-z]+:?\s+)*'
@@ -1372,6 +1372,25 @@ class WorkerToolsAdapter:
         return ok, text
 
 
+class SwarmToolsAdapter(WorkerToolsAdapter):
+    """Reserve swarm names for the role bridge, including the native-only end tool."""
+
+    def __init__(self, ctx, ga_tools, swarm, disabled):
+        self.swarm = swarm
+        self.schemas = swarm.tools()
+        self.names = set(_schema_tool_names(self.schemas))
+        super().__init__(ctx, ga_tools, disabled | self.names | {'swarm_end_turn'})
+
+    def tools(self):
+        return self.schemas + super().tools()
+
+    def call(self, name, args):
+        if name in self.names:
+            text = self.swarm.call(name, args)
+            return not text.startswith('[Error]'), text
+        return super().call(name, args)
+
+
 class ConductorBridge:
     """Loopback endpoint through which ga_mcp.py reaches this run's worker-side bridged tools
     (either ``conductor.bridge`` in conductor parent mode, or ``WorkerToolsAdapter`` for
@@ -1512,6 +1531,19 @@ CONDUCTOR_NOTE = ('\n[Conductor tools for this session come from the `ga-tools` 
                   'Use them exactly as the conductor instructions above describe.]\n')
 
 
+SWARM_NOTE = ('\n[Swarm tools come from the `ga-tools` MCP server. Sync results with board_post '
+              'or the task tools before finishing your reply. The reply ends your turn.]\n')
+
+
+def swarm_of(ctx):
+    """Optional worker service, resolved at run time just like conductor.bridge."""
+    impl = ctx.get('swarm.bridge')
+    try:
+        return impl if impl is not None and impl.role() in ('member', 'coordinator') else None
+    except Exception:  # swarm unavailable: plain chat
+        return None
+
+
 def conductor_of(ctx):
     """The run's conductor bridge when this session is a conductor parent, else None."""
     impl = ctx.get('conductor.bridge')
@@ -1571,6 +1603,7 @@ def direct_request(ctx, config, request, nxt):
     client = server = None
     try:
         conductor = conductor_of(ctx)
+        swarm = swarm_of(ctx) if conductor is None else None
         ga_tools = ctx.get('ga.tools')
         preset_brief = binding.get('preset') if isinstance(binding.get('preset'), dict) else {}
         disabled_tools = _disabled_tools_of(ga_tools, preset_brief.get('disable_tools') or ())
@@ -1582,8 +1615,9 @@ def direct_request(ctx, config, request, nxt):
             bridged_plugin_names = []
         else:
             bridged_plugin_names = []
-            if ga_tools is not None:
-                adapter = WorkerToolsAdapter(ctx, ga_tools, disabled=disabled_tools)
+            if ga_tools is not None or swarm is not None:
+                adapter = (SwarmToolsAdapter(ctx, ga_tools, swarm, disabled_tools) if swarm is not None
+                           else WorkerToolsAdapter(ctx, ga_tools, disabled=disabled_tools))
                 bridged_schemas = adapter.tools()
                 if bridged_schemas:
                     server = ConductorBridge(adapter)
@@ -1632,6 +1666,8 @@ def direct_request(ctx, config, request, nxt):
             head = conductor.prompt(full=not resumed)
             if head.strip():
                 text = head.rstrip() + (CONDUCTOR_NOTE if not resumed else '\n') + '\n' + text
+        elif swarm is not None:
+            text = swarm.prompt(full=not resumed).rstrip() + SWARM_NOTE + '\n' + text
         response = client.request('session/prompt', {'sessionId': client.session,
                                                       'prompt': [{'type': 'text', 'text': text}]})
         stop_reason = response.get('stopReason')
@@ -1671,11 +1707,19 @@ def apply(ctx, config):
 
     def prompt(text, nxt):
         text = nxt(text)
-        if ctx.has('ga.tools') and 'conductor_dispatch' in ctx.get('ga.tools').names():
+        tools = ctx.get('ga.tools').names() if ctx.has('ga.tools') else ()
+        if 'conductor_dispatch' in tools or 'swarm_add_member' in tools:
             try:
                 found = agents(config)
             except ValueError:
                 found = AGENTS
+            if 'swarm_add_member' in tools:
+                names = ', '.join(f'{key} ({spec["name"]})' for key, spec in found.items())
+                text += ('\nExternal coding agents (ACP): use model "acp:<agent>" or "acp:<agent>:<model>" '
+                         'in swarm_add_member or swarm_set_member_model. Check swarm_models for availability '
+                         'and model IDs. Agents: ' + names + '.\n')
+            if 'conductor_dispatch' not in tools:
+                return text
             rows = []
             for key, spec in found.items():
                 models = cached_models(key)

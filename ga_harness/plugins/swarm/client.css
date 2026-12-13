@@ -236,3 +236,9 @@ html.gah-sw-room-mode, html.gah-sw-room-mode body { overflow: hidden; }
 .gah-sw-room-main .gah-sw-tasks{flex:1}
 .gah-sw-room-main .gah-sw-task-list{max-height:none}
 .gah-sw-room-head{flex-wrap:wrap}
+.gah-sw-playbooks{padding:6px 8px;border-bottom:1px solid var(--border);font-size:12px}
+.gah-sw-playbooks summary{cursor:pointer;color:var(--accent);font-weight:600}
+.gah-sw-playbooks button{display:grid;gap:3px;width:100%;padding:7px 9px;margin-top:6px;text-align:left;font:inherit;color:inherit;background:transparent;border:1px solid var(--border);border-radius:8px;cursor:pointer;white-space:normal;overflow-wrap:anywhere}
+.gah-sw-playbooks button span{color:var(--muted);font-size:11px}
+.gah-sw-playbooks button:enabled:hover{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 6%,transparent)}
+.gah-sw-playbooks button:disabled{opacity:.55;cursor:default}

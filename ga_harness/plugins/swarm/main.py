@@ -88,6 +88,49 @@ def _add_worktree(source, root, key, branch):
     return str(workdir if workdir.is_dir() else target), branch, top, base, str(target)
 
 
+def _seat(name, role, brief, *, groups=(), worktree=False):
+    return {"name": name, "role": role, "brief": brief, "groups": list(groups), "worktree": worktree}
+
+
+TEAM_TEMPLATES = [
+    {"id": "delivery", "name": "Software Delivery Squad", "name_zh": "研发交付小队",
+     "description": "Plan, implement in isolation, review independently and verify the merge.",
+     "description_zh": "拆解需求，隔离开发，独立验收后合流验证。",
+     "workflow": "Architect posts interfaces and acceptance cases. Dev submits a commit and test log to reviewer. "
+                 "After approval, integrator verifies the combined change and reports the final revision.",
+     "pins": ["Dev and reviewer must be different people. Record the base, commit, test commands and remaining risks."],
+     "members": [
+         _seat("architect", "Architect", "Define boundaries, dependency order and executable acceptance cases. Pin interfaces."),
+         _seat("dev", "Developer", "Implement the agreed slice with tests. Share your branch, commit and evidence for review.",
+               worktree=True),
+         _seat("reviewer", "Independent reviewer", "Inspect the submitted diff against acceptance cases. Return defects with reproduction steps."),
+         _seat("integrator", "Integrator", "Check approved changes for conflicts and run the integrated suite. Report rollback points.")]},
+    {"id": "research", "name": "Deep Research Squad", "name_zh": "深度调研小队",
+     "description": "Gather primary sources, cross-check claims and write a cited report.",
+     "description_zh": "多路检索一手资料，交叉核验，形成可追溯的报告。",
+     "workflow": "Lead defines questions and scope. Researchers collect evidence. Fact checker flags contradictions. "
+                 "Writer drafts the report and lead checks coverage against the original questions.",
+     "pins": ["For each claim record the source, date and supporting passage. Label estimates and unresolved disagreements."],
+     "members": [
+         _seat("lead", "Research lead", "Break the question into testable claims. Synthesize the evidence and identify gaps."),
+         _seat("researcher", "Researcher", "Search independent sources and collect primary evidence, dates and counterexamples.",
+               groups=("researchers",)),
+         _seat("fact_checker", "Fact checker", "Verify quotations, denominators and dates against originals. Challenge unsupported inferences."),
+         _seat("writer", "Report writer", "Lead with findings. Link each claim to checked evidence and close with limitations.")]},
+    {"id": "debug", "name": "Bug Investigation Squad", "name_zh": "排障对抗小队",
+     "description": "Reproduce a failure, fix the cause and check for regressions.",
+     "description_zh": "稳定复现并定位根因，最小修复，独立验证边界与回归。",
+     "workflow": "Reproducer shares a failing case and baseline. Fixer submits a minimal patch and regression test. "
+                 "Verifier reruns the original case and adjacent scenarios before sign-off.",
+     "pins": ["Record environment, input, expected and observed results. Require a failing baseline and passing fixed revision."],
+     "members": [
+         _seat("reproducer", "Reproducer", "Minimize the failing input and isolate the first incorrect state. Document a repeatable command."),
+         _seat("fixer", "Fixer", "Explain the root cause, add a failing regression test and fix only the responsible code.",
+               worktree=True),
+         _seat("verifier", "Verifier", "Check both revisions independently. Exercise boundary inputs and report any remaining failures.")]},
+]
+
+
 class Store:
     def __init__(self, path):
         self.path = Path(path)
@@ -205,6 +248,8 @@ def apply(ctx, config):
                                      "last_progress", "worktree_removed")}
         row["stall"] = bool(m.get("status") == "running" and m.get("run_id")
                             and m.get("stall_warned_run") == m["run_id"])
+        if m.get("previous_sessions"):
+            row["previous_sessions"] = list(m["previous_sessions"])
         if m.get("pending_settings"):
             row["pending_settings"] = dict(m["pending_settings"])
         if not brief:
@@ -262,12 +307,51 @@ def apply(ctx, config):
             log.warning("swarm: model catalog unavailable: %s", error)
             return None
 
+    def _acp():
+        """The ACP agents service ({list, bind, binding}) when that plugin runs, else None."""
+        try:
+            return ctx.get("acp.agents")
+        except Exception:
+            return None
+
+    def _acp_split(name):
+        """"acp:<agent>[:<agent model>]" -> (agent, model) or None for ordinary models."""
+        if not isinstance(name, str) or not name.lower().startswith("acp:"):
+            return None
+        agent, _, model = name[4:].partition(":")
+        return agent.strip().lower(), model.strip()
+
+    def _acp_name(value):
+        agent, model = _acp_split(value)
+        service = _acp()
+        if service is None:
+            raise ValueError("ACP agents are unavailable: enable the acp-agents plugin")
+        known = {row["id"]: row for row in service["list"]()}
+        if agent not in known:
+            # A bare model ("acp:gemini-4-neon") is the usual slip: point at its agent.
+            # Model ids may contain ":" ("provider/model:tag"), so also try the whole remainder.
+            wanted = {agent, value.strip()[4:].strip().lower()}
+            owners = [key for key, row in known.items()
+                      if wanted & {str(m).lower() for m in row.get("models") or ()}]
+            owners.sort(key=lambda key: not known[key].get("available"))
+            hint = "; did you mean " + " or ".join(
+                f"acp:{key}:{next(m for m in known[key]['models'] if str(m).lower() in wanted)}"
+                for key in owners) + "?" if owners else ""
+            raise ValueError(f"unknown ACP agent {agent!r}; agents: {', '.join(known) or 'none'}{hint} "
+                             f"(format: acp:<agent>[:<model>])")
+        if not known[agent].get("available"):
+            raise ValueError(f"ACP agent {agent!r} is not installed on this machine "
+                             f"({known[agent].get('command')})")
+        return {"model": f"acp:{agent}" + (f":{model}" if model else ""), "model_key": None}
+
     def _model(value):
         if value in (None, ""):
             return None
         if not isinstance(value, str):
             raise ValueError("model must be a configured model key or name")
         value = value.strip()
+        if _acp_split(value):
+            return _acp_name(value)
         rows = _catalog()
         if rows is None:
             raise RuntimeError("model selection is unavailable (no model catalog)")
@@ -304,9 +388,38 @@ def apply(ctx, config):
             raise ValueError("nothing to change: give model and/or effort")
         return values
 
+    def _write_settings(p, values):
+        """Keep the native picker and the ACP binding mutually exclusive."""
+        sid = p["session"]
+        service = _acp()
+        target = _acp_split(values.get("model", p.get("model")))
+        if target:
+            if not service:
+                raise ValueError("ACP agents are unavailable: enable the acp-agents plugin")
+            agent, model = target
+            effort = values.get("effort", p.get("effort") if "model" not in values else None)
+            service["bind"](sid, agent=agent, model=model, effort=effort or "")
+            sessions.remember_for(sid, model=None, model_key=None, effort=None)
+            p.update(model=values.get("model", p.get("model")), model_key=None, effort=effort)
+        else:
+            if service and _acp_split(p.get("model")):
+                service["bind"](sid, agent="")
+            sessions.remember_for(sid, **values)
+            p.update(values)
+
     def _sync(p):
         """Mirror the session's own model/effort (it may change in the session itself)."""
         try:
+            service = _acp()
+            if service:
+                binding = service["binding"](p["session"]) or {}
+                if binding.get("enabled"):
+                    model = binding.get("model")
+                    p.update(model="acp:" + binding["agent"] + (":" + model if model else ""),
+                             model_key=None, effort=binding.get("effort") or None)
+                    return
+            elif _acp_split(p.get("model")):
+                return  # keep the saved binding if the plugin is temporarily disabled
             state = sessions.state_of(p["session"]) or {}
         except Exception:
             return
@@ -319,8 +432,8 @@ def apply(ctx, config):
         if not values:
             return True
         try:
-            sessions.remember_for(p["session"], **values)
-        except RuntimeError:
+            _write_settings(p, values)
+        except (RuntimeError, LookupError):
             return False
         except Exception:
             log.warning("swarm: applying settings for %s failed", p.get("name"), exc_info=True)
@@ -481,6 +594,12 @@ def apply(ctx, config):
                     "and handle them together in one pass.")
         else:
             head = "[Swarm] You were mentioned on the board."
+        member = _part(sw, name)
+        if member.get("previous_sessions") and not member.get("runs"):
+            context = _context(sw, name)
+            head += "\nFresh session. Handoff: " + (member.get("handoff") or "(none)")
+            head += "\nPins: " + json.dumps(context["pins"], ensure_ascii=False)
+            head += "\nRelated tasks: " + json.dumps(context["my_tasks"], ensure_ascii=False)
         if any(x.get("task_event") for x in mentioned):
             return (head + "\n" + "\n".join(lines) +
                     "\nCheck task_list and board_pins. Use task_claim before starting ready work, "
@@ -1006,6 +1125,7 @@ def apply(ctx, config):
             m = sw["members"][name]
             return {"role": "member", "name": name, "member_role": m.get("role", ""),
                     "brief": m.get("brief", ""), "groups": m.get("groups") or [],
+                    "handoff": m.get("handoff", ""),
                     "members": _roster(sw), **_context(sw, name)}
 
     def post(body, call=None):
@@ -1101,6 +1221,8 @@ def apply(ctx, config):
     def members(body, call=None):
         sw, _ = _swarm_of(_sid(body))
         with lock:
+            for p in _all_parts(sw):
+                _sync(p)
             return {"coordinator": _public_member(sw["coordinator"], brief=True),
                     "members": [_public_member(m) for m in _active_members(sw)],
                     "groups": _groups(sw), "paused": sw.get("paused")}
@@ -1158,8 +1280,12 @@ def apply(ctx, config):
             if effort:
                 values["effort"] = effort
             if values:
-                sessions.remember_for(child["id"], **values)
-                member.update(values)
+                try:
+                    _write_settings(member, values)
+                except LookupError:
+                    if not _acp_split(values.get("model")):
+                        raise
+                    member["pending_settings"] = values
             with lock:
                 if not sw.get("enabled") or swarms.get(coord) is not sw:
                     raise ValueError("swarm disabled during member creation")
@@ -1181,6 +1307,100 @@ def apply(ctx, config):
                     del pending_add[coord]
         _publish()
         return {"member": _public_member(member)}
+
+    def respawn(body, call=None):
+        sid = _sid(body)
+        name = _text(body, "name").lower().lstrip("@")
+        handoff = _text(body, "handoff", False, 4000)
+        with lock:
+            sw, _ = _swarm_of(sid, coordinator=True)
+            old = sw["members"].get(name)
+            if not old or old.get("removed"):
+                raise ValueError("unknown or removed member")
+            previous = old["session"]
+            if old.get("status") in ("running", "starting") or _busy(previous):
+                raise RuntimeError("member is busy: wait for the current turn to finish or cancel it first")
+            # Stage a replacement without mutating the live roster or its pending assignment.
+            fresh = {k: old[k] for k in ("name", "role", "groups", "brief", "created", "worktree", "workdir",
+                                         "branch", "repo", "base", "worktree_removed", "model", "model_key", "effort")
+                     if k in old}
+            if "brief" in body:
+                fresh["brief"] = _text(body, "brief", False, 8000)
+            fresh["session"] = previous
+            _sync(fresh)
+            meta = sessions.get(previous, light=True) or {}
+            title = meta.get("title") or f"@{name} \u00b7 {old['role']}"[:120]
+            workspace = old.get("workdir") or meta.get("workspace") or None
+            try:
+                child = sessions.create(parent_id=sid, title=title, workspace=workspace)
+                fresh.update(session=child["id"], runs=0, status="idle", pending=0,
+                             previous_sessions=[*old.get("previous_sessions", []), previous])
+                values = {k: fresh.get(k) for k in ("model", "model_key", "effort")}
+                values.update(old.get("pending_settings") or {})
+                _write_settings(fresh, values)
+            except Exception as exc:
+                raise RuntimeError(f"could not respawn @{name}: {exc}") from exc
+            if handoff:
+                fresh["handoff"] = handoff
+            sw["members"][name] = fresh
+            _add_post(sw, "system", f"@{name} respawned in a fresh session" +
+                      (f". Handoff: {handoff[:200]}" if handoff else ""), kind="system")
+            fresh["cursor"] = sw["seq"]
+        _publish()
+        return {"member": _public_member(fresh)}
+
+    def templates(body, call=None):
+        if call is not None or body.get("session_id"):
+            _swarm_of(_sid(body), coordinator=True)
+        return {"templates": TEAM_TEMPLATES}
+
+    def apply_template(body, call=None):
+        sid = _sid(body)
+        sw, _ = _swarm_of(sid, coordinator=True)
+        template = next((t for t in TEAM_TEMPLATES if t["id"] == body.get("template")), None)
+        if not template:
+            raise ValueError("unknown team template")
+        for key in ("worktree", "skip_existing"):
+            if key in body and not isinstance(body[key], bool):
+                raise ValueError(f"{key} must be a boolean")
+        choices = body.get("models", {})
+        if not isinstance(choices, dict):
+            raise ValueError("models must map member names or roles to model specs")
+        key = "playbook-" + template["id"]
+        plan, skipped, warnings = [], [], []
+        with lock:
+            if key not in sw["pins"] and len(sw["pins"]) >= 30:
+                raise ValueError("maximum 30 pins")
+            existing = {m["name"] for m in _active_members(sw)}
+        for seat in template["members"]:
+            name = seat["name"]
+            if name in existing:
+                if not body.get("skip_existing", True):
+                    raise ValueError(f"member @{name} already exists")
+                skipped.append(name)
+                continue
+            model = choices.get(name, choices.get(seat["role"]))
+            _model(model)  # reject bad overrides before creating any sessions
+            plan.append({**seat, "session_id": sid, "model": model, "worktree": body.get("worktree", seat["worktree"])})
+        if any(p["worktree"] for p in plan):
+            workspace = (sessions.get(sid, light=True) or {}).get("workspace")
+            try:
+                if not workspace:
+                    raise ValueError("missing workspace")
+                _git(workspace, "rev-parse", "--show-toplevel")
+                _git(workspace, "rev-parse", "HEAD")
+            except (OSError, RuntimeError, ValueError):
+                warnings.append("No Git workspace with a commit. Using shared workspace without worktrees.")
+                for p in plan:
+                    p["worktree"] = False
+        added = [add(p)["member"]["name"] for p in plan]
+        pin({"session_id": sid, "key": key, "title": template["name"],
+             "content": "\n".join([template["workflow"], *template["pins"]])})
+        with lock:
+            text = f"{template['name']}. Added: {', '.join(added) or 'none'}. Skipped: {', '.join(skipped) or 'none'}."
+            _add_post(sw, "system", " ".join([text, *warnings]), kind="system")
+        _publish()
+        return {"added": added, "skipped": skipped, "warnings": warnings}
 
     def worktrees(body, call=None):
         with lock:
@@ -1267,12 +1487,14 @@ def apply(ctx, config):
             m = sw["members"].get(name)
             if m is None or m.get("removed"):
                 raise ValueError(f"no member @{name}")
+            _sync(m)
+            values = {**(m.get("pending_settings") or {}), **values}
             try:
-                sessions.remember_for(m["session"], **values)
+                _write_settings(m, values)
                 deferred = False
-            except RuntimeError:
+            except (RuntimeError, LookupError):
                 # Running: a session's settings are fixed for its turn; apply before the next one.
-                m["pending_settings"] = {**(m.get("pending_settings") or {}), **values}
+                m["pending_settings"] = values
                 deferred = True
             else:
                 m.pop("pending_settings", None)
@@ -1287,10 +1509,10 @@ def apply(ctx, config):
         return {"member": _public_member(m), "deferred": deferred}
 
     def models(body, call=None):
-        rows = _catalog()
-        if rows is None:
+        result = web_models(body)
+        if not result.pop("available"):
             raise RuntimeError("model selection is unavailable (no model catalog)")
-        return {"models": [{"key": r.get("key"), "name": r["name"], "model": r.get("model")} for r in rows]}
+        return result
 
     def await_user(body, call=None):
         summary = _text(body, "summary", limit=4000)
@@ -1306,6 +1528,7 @@ def apply(ctx, config):
         return {"awaiting_user": True}
 
     OPS = {"role": role, "post": post, "read": read, "wait": wait, "members": members,
+           "respawn": respawn, "templates": templates, "apply_template": apply_template,
            "add": add, "remove": remove, "worktrees": worktrees, "models": models, "set_model": set_model,
            "task_create": tasks, "task_list": tasks, "task_claim": tasks,
            "task_update": tasks, "task_review": tasks, "pin": pin, "pins": pins,
@@ -1380,9 +1603,12 @@ def apply(ctx, config):
 
     def web_models(body):
         rows = _catalog()
-        return {"models": [] if rows is None else
-                [{"key": r.get("key"), "name": r["name"], "model": r.get("model")} for r in rows],
-                "available": rows is not None}
+        service = _acp()
+        agents = [{"model": "acp:" + a["id"], "name": a["name"], "available": a.get("available"),
+                   "models": [f"acp:{a['id']}:{m}" for m in a.get("models") or ()]}
+                  for a in (service["list"]() if service else ())]
+        return {"models": [{"key": r.get("key"), "name": r["name"], "model": r.get("model")} for r in rows or ()],
+                "acp_agents": agents, "available": rows is not None or bool(agents)}
 
     def web_cancel(body):
         sw, _ = _swarm_of(_sid(body))
@@ -1595,6 +1821,9 @@ def apply(ctx, config):
                                         ("POST", "post"): _route(user_post),
                                         ("POST", "pin"): _route(lambda body: pin(body, user=True)),
                                         ("POST", "remove"): _route(web_remove),
+                                        ("POST", "templates"): _route(templates),
+                                        ("POST", "apply_template"): _route(apply_template),
+                                        ("POST", "respawn"): _route(respawn),
                                         ("POST", "model"): _route(web_model),
                                         ("POST", "models"): _route(web_models),
                                         ("POST", "cancel"): _route(web_cancel),

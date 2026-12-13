@@ -10,6 +10,11 @@ type Member = {
   pending_settings?: { model?: string | null; model_key?: string | null; effort?: string | null } | null;
 };
 type ModelRow = { key?: string | null; name: string; model?: string | null };
+type AgentRow = { name: string; model: string; available: boolean; models: string[] };
+type Catalog = { models: ModelRow[]; acp_agents?: AgentRow[] };
+type Playbook = {
+  id: string; name: string; name_zh: string; description: string; description_zh: string; members: { name: string }[];
+};
 const EFFORTS = ['low', 'medium', 'high'];
 type Post = { id: number; author: string; text: string; created: number; mentions: string[]; kind: string; reply_to?: number; via?: string };
 type Edge = { from: string; to: string; count: number };
@@ -426,14 +431,15 @@ function Forum({ api, view, run, busy }: { api: PluginAPI; view: View; run: (p: 
 }
 
 function ModelEdit({ m, busy, models, save }: {
-  m: Member; busy: boolean; models: ModelRow[] | null; save: (m: Member, model: string, effort: string) => Promise<boolean>;
+  m: Member; busy: boolean; models: Catalog | null; save: (m: Member, model: string, effort: string) => Promise<boolean>;
 }) {
   const cur = m.pending_settings || m;
   const [model, setModel] = useState(cur.model_key || cur.model || '');
   const [effort, setEffort] = useState(cur.effort || '');
   const efforts = effort && !EFFORTS.includes(effort) ? [...EFFORTS, effort] : EFFORTS;
-  const rows = models || [];
-  const known = !model || rows.some(r => (r.key || r.name) === model || r.name === model);
+  const rows = models?.models || [];
+  const agents = (models?.acp_agents || []).filter(a => a.available);
+  const known = !model || rows.some(r => (r.key || r.name) === model) || agents.some(a => a.model === model || a.models.includes(model));
   const dirty = model !== (cur.model_key || cur.model || '') || effort !== (cur.effort || '');
   return (
     <div className="gah-sw-model">
@@ -442,7 +448,13 @@ function ModelEdit({ m, busy, models, save }: {
         <select value={model} disabled={busy || models === null} onChange={e => setModel(e.target.value)}>
           <option value="">{T('\u9ed8\u8ba4\u6a21\u578b', 'Default model')}</option>
           {!known ? <option value={model}>{model}</option> : null}
-          {rows.map(r => <option key={r.key || r.name} value={r.key || r.name}>{r.name}</option>)}
+          {rows.length ? <optgroup label={T('\u914d\u7f6e\u6a21\u578b', 'Configured models')}>
+            {rows.map(r => <option key={r.key || r.name} value={r.key || r.name}>{r.name}</option>)}
+          </optgroup> : null}
+          {agents.map(a => <optgroup key={a.model} label={T(`ACP \u4ee3\u7406 \xb7 ${a.name}`, `ACP Agent \xb7 ${a.name}`)}>
+            <option value={a.model}>{T(`\u9ed8\u8ba4 \xb7 ${a.model}`, `Default \xb7 ${a.model}`)}</option>
+            {a.models.map(id => <option key={id} value={id}>{id}</option>)}
+          </optgroup>)}
         </select>
       </label>
       <label>
@@ -454,14 +466,39 @@ function ModelEdit({ m, busy, models, save }: {
       </label>
       <button type="button" className="gah-sw-on" disabled={busy || !dirty} onClick={() => void save(m, model, effort)}>{T('\u5e94\u7528', 'Apply')}</button>
       {m.pending_settings ? <div className="gah-sw-model-note">{T('\u5f53\u524d\u8fd0\u884c\u7ed3\u675f\u540e\u751f\u6548', 'Takes effect after the current run')}</div> : null}
-      {models !== null && !models.length ? <div className="gah-sw-model-note">{T('\u6ca1\u6709\u53ef\u9009\u7684\u6a21\u578b\u76ee\u5f55', 'No model catalog available')}</div> : null}
+      {models !== null && !rows.length && !agents.length ? <div className="gah-sw-model-note">{T('\u6ca1\u6709\u53ef\u9009\u7684\u6a21\u578b\u76ee\u5f55', 'No model catalog available')}</div> : null}
     </div>
+  );
+}
+
+function Playbooks({ api, view, run, busy }: { api: PluginAPI; view: View; run: SwarmAction; busy: boolean }) {
+  const [items, setItems] = useState<Playbook[]>([]);
+  const [open, setOpen] = useState(() => !view.members.some(m => !m.removed));
+  useEffect(() => {
+    let active = true;
+    api.post<{ templates: Playbook[] }>('templates', {})
+      .then(res => { if (active) setItems(res.templates); })
+      .catch(error => { if (active) api.notice(errText(error)); });
+    return () => { active = false; };
+  }, [api]);
+  return (
+    <details className="gah-sw-playbooks" open={open} onToggle={e => setOpen(e.currentTarget.open)}>
+      <summary>{T('\u5957\u7528\u56e2\u961f\u6a21\u677f', 'Team playbooks')}</summary>
+      {items.map(item => (
+        <button type="button" key={item.id} disabled={!view.enabled || busy}
+          onClick={() => void run('apply_template', { session_id: view.id, template: item.id })}>
+          <strong>{T(item.name_zh, item.name)}</strong>
+          <span>{item.members.map(m => `@${m.name}`).join(' \xb7 ')}</span>
+          <span>{T(item.description_zh, item.description)}</span>
+        </button>
+      ))}
+    </details>
   );
 }
 
 function MemberRow({ m, me, busy, act, enter, models, loadModels, save }: {
   m: Member; me: string; busy: boolean; act: (path: string, m: Member) => void; enter: (m: Member) => void;
-  models: ModelRow[] | null; loadModels: () => void; save: (m: Member, model: string, effort: string) => Promise<boolean>;
+  models: Catalog | null; loadModels: () => void; save: (m: Member, model: string, effort: string) => Promise<boolean>;
 }) {
   const [open, setOpen] = useState(false);
   const st = m.removed ? 'removed' : m.status || 'idle';
@@ -489,6 +526,11 @@ function MemberRow({ m, me, busy, act, enter, models, loadModels, save }: {
             {T('\u8fd0\u884c', 'Runs')} {m.runs || 0}
             {m.worktree ? <> {'\u00b7'} <code title={m.worktree}>{m.worktree}</code></> : null}
           </div>
+          {!m.removed && m.name !== COORD ? (
+            <button type="button" className="gah-sw-act" disabled={busy || st === 'running' || st === 'starting'} onClick={() => act('respawn', m)}>
+              {T('\u91cd\u7f6e\u4f1a\u8bdd\uff08\u6362\u8840\uff09', 'Respawn')}
+            </button>
+          ) : null}
           {m.error ? <div className="gah-sw-err">{m.error}</div> : null}
           {!m.removed ? <ModelEdit key={`${m.model_key || m.model || ''}|${m.effort || ''}|${JSON.stringify(m.pending_settings || null)}`} m={m} busy={busy} models={models} save={save} /> : null}
         </div>
@@ -595,7 +637,7 @@ function Panel({ api }: { api: PluginAPI }) {
   const pop = useRef<HTMLDivElement>(null);
   const kebab = useRef<HTMLDivElement>(null);
   const [menu, setMenu] = useState(false);
-  const [models, setModels] = useState<ModelRow[] | null>(null);
+  const [models, setModels] = useState<Catalog | null>(null);
   const modelsLoading = useRef(false);
   useLayoutEffect(() => {
     if (!open) return;
@@ -654,8 +696,8 @@ function Panel({ api }: { api: PluginAPI }) {
   const loadModels = () => {
     if (modelsLoading.current) return;
     modelsLoading.current = true;
-    api.post('models', { session_id: sid })
-      .then(res => setModels(((res || {}) as { models?: ModelRow[] }).models || []))
+    api.post<Catalog>('models', { session_id: sid })
+      .then(setModels)
       .catch(error => { api.notice(errText(error)); setModels(null); })
       .finally(() => { modelsLoading.current = false; });
   };
@@ -674,6 +716,12 @@ function Panel({ api }: { api: PluginAPI }) {
   const live = view.members.filter(m => !m.removed);
   const running = live.filter(m => m.status === 'running').length + (view.coordinator?.status === 'running' ? 1 : 0);
   const act = async (path: string, m: Member) => {
+    if (path === 'respawn') {
+      const handoff = window.prompt(T(`\u4e3a @${m.name} \u65b0\u5efa\u4f1a\u8bdd\uff0c\u4fdd\u7559\u65e7\u4f1a\u8bdd\u548c\u4efb\u52a1\u3002\u4ea4\u63a5\u6458\u8981\uff08\u53ef\u9009\uff0c\u6700\u591a 4000 \u5b57\uff09`,
+        `Start a fresh session for @${m.name}, keeping the old session and tasks. Optional handoff (up to 4000 characters)`));
+      if (handoff !== null) await run(path, { session_id: view.id, name: m.name, handoff });
+      return;
+    }
     if (path === 'remove' && !window.confirm(T(`\u786e\u5b9a\u628a @${m.name} \u79fb\u51fa\u8702\u7fa4\uff1f`, `Remove @${m.name} from the swarm?`))) return;
     const removeWorktree = path === 'remove' && !!m.worktree && !m.worktree_removed && window.confirm(
       T('\u540c\u65f6\u56de\u6536\u5e72\u51c0\u7684\u5de5\u4f5c\u6811\u5e76\u4fdd\u7559\u5206\u652f\uff1f\u9009\u62e9\u53d6\u6d88\u4f1a\u4fdd\u7559\u5de5\u4f5c\u6811\u3002', 'Also remove the clean worktree and keep its branch? Cancel to keep the worktree.'),
@@ -743,8 +791,9 @@ function Panel({ api }: { api: PluginAPI }) {
           {tab === 'board' ? <Board key={view.id} api={api} view={view} run={run} busy={busy} /> : null}
           {tab === 'members' ? (
             <div className="gah-sw-list">
+              <Playbooks key={view.id} api={api} view={view} run={run} busy={busy} />
               <MemberRow m={{ ...view.coordinator, name: COORD, role: T('\u534f\u8c03\u8005', 'Coordinator') }} me={view.me} busy={busy} act={act} enter={enter} models={models} loadModels={loadModels} save={save} />
-              {live.map(m => <MemberRow key={m.name} m={m} me={view.me} busy={busy} act={act} enter={enter} models={models} loadModels={loadModels} save={save} />)}
+              {live.map(m => <MemberRow key={m.session || m.name} m={m} me={view.me} busy={busy || !view.enabled} act={act} enter={enter} models={models} loadModels={loadModels} save={save} />)}
               {!live.length ? <Empty compact title={T('\u8fd8\u6ca1\u6709\u62db\u52df\u5176\u4ed6\u6210\u5458', 'No other members yet')} hint={T('\u534f\u8c03\u8005\u4f1a\u6309\u4efb\u52a1\u9700\u8981\u62db\u52df\u89d2\u8272\uff0c\u6bcf\u4e2a\u6210\u5458\u90fd\u6709\u72ec\u7acb\u4f1a\u8bdd', 'The coordinator recruits roles as needed; each member gets its own session.')} /> : null}
               {data.limits ? <div className="gah-sw-facts">{T('\u5168\u5c40\u8fd0\u884c', 'Running globally')} {data.running ?? 0}{data.limits.global_max ? ` / ${data.limits.global_max}` : ''}</div> : null}
             </div>
