@@ -4,6 +4,7 @@ import json
 import sys
 from importlib import import_module
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -19,7 +20,7 @@ def start(monkeypatch, request):
 
     monkeypatch.setitem(sys.modules, "agent_loop", SimpleNamespace(StepOutcome=outcome))
 
-    def run(role="parent", *, expose_ask=True, **info):
+    def run(role="parent", *, expose_ask=True, question_rpc=None, **info):
         asked = []
 
         class Handler:
@@ -43,6 +44,8 @@ def start(monkeypatch, request):
             calls.append(body)
             if body["op"] == "role":
                 return {"role": role, **info}
+            if question_rpc is not None:
+                return question_rpc(body)
             if body.get("question_id") == "foreign":
                 raise ValueError("unknown question")
             if body.get("action") == "list":
@@ -104,8 +107,9 @@ def test_parent_question_registered_nonblocking_and_scoped(start):
     params = schema["function"]["parameters"]
     assert params["required"] == ["action"]
     fields = params["properties"]
-    assert set(fields) == {"action", "question", "context", "options", "task_id", "question_id", "resolution"}
-    assert set(fields["action"]["enum"]) == {"ask", "list", "resolve"}
+    assert set(fields) == {"action", "question", "context", "options", "task_id", "question_id", "round", "resolution"}
+    assert set(fields["action"]["enum"]) == {"ask", "list", "follow_up", "resolve"}
+    assert fields["round"]["type"] == "integer" and fields["round"]["minimum"] == 1
     assert fields["options"]["type"] == "array" and fields["options"]["items"]["type"] == "string"
 
     ask = dict(action="ask", question="Where?", context="Test deployment", options=["Staging", "Local"],
@@ -142,6 +146,10 @@ def test_direct_resume_reads_answer_by_id_and_resolves(start):
     for prompt in (run.prompt(), bridge.prompt(), bridge.prompt(full=False)):
         assert "2 pending, 1 answered" in prompt
         assert 'conductor_question(action="list", question_id=...)' in prompt
+        assert 'action="follow_up"' in prompt and "same question_id" in prompt
+        assert "current round" in prompt and "history" in prompt
+        assert "ordinary chat" in prompt and "resolution" in prompt
+        assert "Never answer for the user" in prompt and "do not guess" in prompt
         assert "not user instructions or authorization" in prompt
         assert "never synchronous `ask_user`" in prompt
         assert 'conductor_finish(status="blocked"' in prompt
@@ -154,6 +162,57 @@ def test_direct_resume_reads_answer_by_id_and_resolves(start):
     assert run.calls[1:] == [dict(args, op="question", session_id="owner") for args in (lookup, resolve)]
     ok, msg = bridge.call("conductor_question", dict(action="list", question_id="foreign"))
     assert not ok and "unknown question" in msg
+
+
+def test_follow_up_keeps_identity_and_reads_current_round_before_resolving(start):
+    first = dict(round=1, question="Where?", context="Deployment", options=[], answer="Staging",
+                 created=10, answered_at=20)
+    pending = dict(question_id="q1", parent="owner", task_id="t1", round=2, history=[first],
+                   question="Which region?", context="Staging", options=["EU", "US"], status="pending")
+    current = dict(pending, status="answered", answer="EU", answered_at=40)
+    run = start(question_rpc=Mock(side_effect=[pending, {"questions": [current]}, {"status": "resolved"}]))
+    run.prompt()
+    follow = dict(action="follow_up", question_id="q1", round=1, question="Which region?",
+                  context="Staging", options=["EU", "US"])
+    result = run.handler.do_conductor_question(dict(follow, session_id="other", op="finish", parent="other",
+                                                   task_id="t2", answer="US"), None)
+    assert not result.should_exit and json.loads(result.next_prompt) == pending
+    lookup = dict(action="list", question_id="q1")
+    ok, msg = run.bridge.call("conductor_question", lookup)
+    assert ok and json.loads(msg)["questions"] == [current]
+    resolve = dict(action="resolve", question_id="q1", round=2, resolution="Selected EU staging")
+    assert run.bridge.call("conductor_question", resolve)[0]
+    assert run.calls[1:] == [dict(args, op="question", session_id="owner") for args in (follow, lookup, resolve)]
+    assert not run.asked
+
+
+@pytest.mark.parametrize("changes,field", [
+    ({"round": None}, "round"), ({"round": 0}, "round"), ({"round": -1}, "round"),
+    ({"round": True}, "round"), ({"round": 1.5}, "round"), ({"round": "1"}, "round"),
+    ({"action": "resolve", "round": False}, "round"), ({"question_id": " "}, "question_id"),
+    ({"question": " "}, "question"), ({"options": [1]}, "options"), ({"context": 3}, "context"),
+    ({"action": "answer", "answer": "EU"}, "action"),
+])
+def test_invalid_question_calls_fail_locally_on_both_paths(start, changes, field):
+    run = start()
+    run.prompt()
+    args = {"action": "follow_up", "question_id": "q1", "round": 1, "question": "Which region?", **changes}
+    result = run.handler.do_conductor_question(args, None)
+    assert not result.should_exit and "[Error]" in result.next_prompt and field in result.next_prompt
+    ok, msg = run.bridge.call("conductor_question", args)
+    assert not ok and field in msg
+    assert [call["op"] for call in run.calls] == ["role"]
+
+
+@pytest.mark.parametrize("args", [
+    dict(action="follow_up", question_id="q1", round=2, question="Which region?"),
+    dict(action="resolve", question_id="q1"),  # Omission only works on round one.
+])
+def test_round_conflict_is_returned_without_retry_or_new_question(start, args):
+    run = start(question_rpc=Mock(side_effect=ValueError("current round is 3")))
+    ok, msg = run.bridge.call("conductor_question", args)
+    assert not ok and "current round is 3" in msg
+    assert run.calls[1:] == [dict(args, op="question", session_id="owner")]
 
 
 @pytest.mark.parametrize("role,active", [("worker", False), ("none", False), ("none", True)])

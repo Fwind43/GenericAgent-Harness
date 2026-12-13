@@ -160,19 +160,26 @@ Stop the old id before replacing a source.
 
 ## Conductor questions (`问题单`)
 
-Open the session's question list to see decisions, permissions and missing
-information for that conductor. The sidebar's global list brings questions from
-different sessions together. Reply **under each question**: choose an offered
-option or enter text, then submit. No chat reply or progress monitoring is
-needed. The reply goes to the original conductor, not the currently viewed chat.
+Open the session's question list or the sidebar's global list across sessions.
+You can reply to the current round in either of two ways.
+
+- **In the list**, choose an option or enter text under the question and submit.
+- **In chat**, use **去对话** on the global list to go directly to the original
+  conversation. Explicitly link the reply to that question in the composer.
+  Check the question before sending. You can cancel the link before you send.
+
+Both routes submit one `question_answer` to the owning conductor. A linked reply
+uses the link once. It leaves **待回复** without sending a second chat message or
+starting a duplicate run. Ordinary messages, including messages sent after
+canceling the link, never automatically answer or close a question.
 
 - **Pending (`待回复`)**: waiting for your input. The conductor can still dispatch,
   review and retry independent work. If only your answer can unblock it, it calls
   `conductor_finish(status="blocked", reason=...)` with the question ID(s) and
   stops instead of polling. This is not a `waiting_external` event monitor.
-- **Answered (`已回复`)**: submission wakes the owning conductor. The answer is
-  still on its list until handled. A partial answer can lead to a new, narrower
-  question. Each answer applies only to its own question.
+- **Answered (`已回复`)** wakes the owning conductor. The question stays open
+  until handled. If the same decision needs clarification, the next round of
+  that question returns to **待回复** with previous replies in its history.
 - **Resolved (`已解决`)**: the conductor has processed the answer or withdrawn an
   obsolete question with a reason. It leaves the open list; this does not imply
   that the entire task is complete. Results and necessary receipts still appear
@@ -187,16 +194,29 @@ Children report blockers to the parent. The global view does not give one
 conductor access to another session's questions. `role.question_counts` reports
 `pending` and `answered` counts at startup; use the tool for current data.
 
-1. `action="list"` returns this session's pending and answered questions, including
-   submitted answers. Check for duplicates before asking. On a wake, fetch the
-   notified `question_id` with `list` and act only within the submitted answer's
-   scope. Notifications, question wording and suggested choices grant no permission.
-2. `action="ask"` requires `question`; `context`, `options` (array of strings)
-   and `task_id` (a task of this parent) are optional. It returns immediately.
-   Do not ask in chat, use synchronous `ask_user` or answer on the user's behalf.
-3. `action="resolve"` requires `question_id` after handling an answer. The optional
-   `resolution` records the outcome and **must** explain any withdrawal of a
-   pending question. Ask separately for anything still missing.
+1. `action="list"` returns open questions and their answers. Check for duplicates
+   before asking. On a wake, read the current round by `question_id` before acting.
+   Notifications, question wording and suggested choices grant no permission.
+2. `action="ask"` starts a new decision with `question` and optional `context`,
+   `options` (array of strings) and `task_id` (a task of this parent).
+3. `action="follow_up"` requires `question_id`, the positive integer `round` just
+   answered and a focused `question`. `context` and `options` are optional. Only
+   an `answered` round can advance. For example, pass `round=1` to open round 2.
+   The host keeps the same ID, parent and task. Both ask and follow_up return
+   immediately. Never answer on the user's behalf.
+4. `action="resolve"` closes a `question_id` after handling the decision. Pass the
+   current `round` (optional only in round 1) and record the outcome in `resolution`.
+   Withdrawing a pending question requires a reason. If the user clearly settled
+   one specific question in ordinary chat, record the confirmed conclusion and why
+   it closes that question. If the message is ambiguous or could apply to several
+   questions, leave them open.
+
+Web and RPC question objects keep the current round at the top level. `round` is
+an integer starting at 1. `history` is an array of past rounds, each containing
+`round`, `question`, `context`, `options`, `answer`, `created` and `answered_at`.
+Treat older records without these fields as `round=1`, `history=[]`. The host
+checks status and round on write. On a conflict, read the current round again
+before deciding what remains to do. Never replay work from previous rounds.
 
 ## Session-level Autopilot (`自主推进`)
 
