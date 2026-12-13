@@ -790,6 +790,73 @@ def test_switch_preview_only_shows_the_latest_target(output_app, browser, proces
         page.close()
 
 
+@pytest.mark.parametrize("process", [False, True])
+def test_history_pages_only_on_demand_and_keeps_position(conductor_app, browser, process):
+    from urllib.parse import parse_qs, urlsplit
+
+    fe, _, base = conductor_app
+    messages = conductor_history(12)
+    if not process:
+        for n in range(0, len(messages), 2):
+            messages[n] = {"role": "user", "status": "done", "text": f"question {n}"}
+    fe.sessions.save(messages)
+    fe.messages = messages
+    page = browser.new_page(viewport={"width": 1100, "height": 560})
+    page.set_default_timeout(5000)
+    pages, errors = [], []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+
+    def record(req):
+        url = urlsplit(req.url)
+        if url.path == "/api/messages":
+            query = parse_qs(url.query)
+            pages.append((int(query["start"][0]), int(query["end"][0])))
+
+    page.on("request", record)
+    try:
+        page.goto(base)
+        page.wait_for_selector("#scroll .msg")
+        if process:
+            open_process(page)
+        box = page.locator("#gah-view-conductor" if process else "#scroll")
+        row = ".gah-proc-run" if process else ".msg"
+        rows = box.locator(row)
+        button = box.locator(".gah-load-earlier")
+        count = 6 if process else 12
+        pw.expect(rows).to_have_count(count)
+        pw.expect(button).to_contain_text("14")
+        assert pages == []
+        # Track the first previously rendered row through an automatic prepend.
+        page.wait_for_function("el => el.scrollTop > 96", arg=box.element_handle())
+        before = box.evaluate("""(el, row) => {
+            el.scrollTop = 48;
+            return el.querySelector(row).getBoundingClientRect().top;
+        }""", row)
+        pw.expect(rows).to_have_count(count * 2)
+        after = rows.nth(count).evaluate("el => el.getBoundingClientRect().top")
+        assert abs(after - before) <= 2, (before, after)
+        assert pages == [(2, 14)]
+        # A live append must not evict the first rows or shift the reader's position.
+        appended = messages + [{"role": "user", "status": "done", "text": "one more"},
+                               {"role": "assistant", "status": "done", "text": "new reply",
+                                "turns": [{"turn": 1, "status": "done", "reply": "new reply", "tools": []}]}]
+        fe.sessions.save(appended)
+        fe.messages = appended
+        fe.broadcast("snapshot", fe.snapshot())
+        pw.expect(rows).to_have_count(13 if process else 26)
+        top = rows.nth(count).evaluate("el => el.getBoundingClientRect().top")
+        assert abs(top - after) <= 2, (after, top)
+        assert pages == [(2, 14)]
+        # Activate without scrolling to exercise the keyboard/button path independently.
+        button.evaluate("el => el.click()")
+        pw.expect(rows).to_have_count(14 if process else 28)
+        pw.expect(button).to_have_count(0)
+        assert pages == [(2, 14), (0, 2)]
+        assert not errors, errors
+    finally:
+        page.close()
+
+
 def test_conductor_process_shows_last_run_after_switching_view(conductor_app, browser):
     fe, _, base = conductor_app
     fe.messages = conductor_history()

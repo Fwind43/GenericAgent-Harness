@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { host, useHost, useMessageNotice, T, defineReact, pages, ProcessLog, ViewPanel, type HostState, type Message, type PluginAPI } from '@gah/sdk';
+import { useHost, useMessageWindow, useMessageNotice, T, defineReact, pages, ProcessLog, ViewPanel, type HostState, type Message, type PluginAPI } from '@gah/sdk';
 
 type ReceiptState = 'pending' | 'received' | 'unused' | 'unconfirmed';
 function receiptLabel(state: ReceiptState) {
@@ -555,16 +555,13 @@ function scrollParent(el: HTMLElement | null) {
   return null;
 }
 
-function ProcessHistory({ messages }: { messages: Message[] }) {
+function ProcessHistory({ sid, messages }: { sid: string; messages: Message[] }) {
   const notice = useMessageNotice();
-  // Show every run plus the user/event messages that woke it, in conversation order.
-  const items = messages.map((message, index) => ({ message, index })).filter(({ message }) =>
+  const root = useRef<HTMLDivElement>(null), stick = useRef(true);
+  const { first, earlier } = useMessageWindow(sid, messages, root, stick);
+  const items = messages.slice(first).map((message, i) => ({ message, index: first + i })).filter(({ message }) =>
     message.role === 'user' ? !!(message.text || message.partial) : message.role === 'assistant' && !!(message.turns?.length || message.partial));
   const runs = items.filter(({ message }) => message.role === 'assistant');
-  const partial = items.filter(({ message }) => message.partial).map(({ index }) => index);
-  const first = partial.length ? Math.min(...partial) : -1, last = partial.length ? Math.max(...partial) : -1;
-  useEffect(() => { if (first >= 0) host.loadMessages(first, last + 1); }, [first, last]);
-  const root = useRef<HTMLDivElement>(null), stick = useRef(true);
   const tail = runs.at(-1)?.message, steps = tail?.turns?.length ?? 0;
   const pin = () => {
     const box = scrollParent(root.current);
@@ -582,11 +579,13 @@ function ProcessHistory({ messages }: { messages: Message[] }) {
     ro.observe(box);
     pin();
     return () => { box.removeEventListener('scroll', onScroll); ro.disconnect(); };
-  }, [items.length > 0]);
+  }, [items.length > 0 || first > 0]);
   useEffect(pin, [items.length, steps, tail?.status]);
-  if (!items.length) return <div className="gah-proc-empty">{T('\u6682\u65e0\u6267\u884c\u8fc7\u7a0b', 'No execution steps yet')}</div>;
-  let run = 0;
+  if (!items.length && !first) return <div className="gah-proc-empty">{T('\u6682\u65e0\u6267\u884c\u8fc7\u7a0b', 'No execution steps yet')}</div>;
+  // Keep run numbers stable as earlier pages are inserted.
+  let run = messages.slice(0, first).filter(m => m.role === 'assistant' && (m.stats?.steps ?? m.turns?.length)).length;
   return <div className="gah-proc" ref={root}>
+    {earlier}
     {items.map(({ message, index }) => {
       if (message.role !== 'assistant') {
         const text = message.text ?? '';
@@ -610,7 +609,7 @@ function ConductorProcessView({ api }: { api: PluginAPI }) {
   const sid = state.session_id;
   if (!sid || !conductor?.enabled?.includes(sid)) return null;
   return <ViewPanel api={api} label={T('指挥家执行过程', 'Conductor execution process')} order={5} className="gah-proc-view">
-    <ProcessHistory key={sid} messages={state.messages ?? []} />
+    <ProcessHistory key={sid} sid={sid} messages={state.messages ?? []} />
   </ViewPanel>;
 }
 

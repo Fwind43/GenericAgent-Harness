@@ -43,6 +43,15 @@ export function sessionStats(messages: Message[], now?: number) {
     if (m.role !== 'assistant') continue;
     runs += 1;
     const turns = m.turns ?? [];
+    if (m.page_stub && m.stats) {
+      const s = m.stats;
+      steps += num(s.steps); llm += num(s.llm); tools += num(s.tools);
+      ttft += num(s.ttft); ttftN += num(s.ttft_n);
+      genOut += num(s.gen_out); genSec += num(s.gen_sec);
+      input += num(s.input); output += num(s.output); cached += num(s.cached);
+      usageSeen ||= s.usage_seen;
+      continue;
+    }
     steps += turns.length;
     let turnUsage = false;
     for (const t of turns) {

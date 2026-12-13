@@ -3,15 +3,18 @@ import { isServerSnapshot, markServerSnapshot, request, setViewing, viewing } fr
 import { T, errorText } from './i18n';
 import type { HostSnapshot, HostState, Message, NoticeAction, Session, Turn, Usage, WebManifest, RunEvent } from './types';
 
-/** Keep messages already loaded in full when a fresh snapshot only carries outline stubs for them. */
+/** Branch changes can reuse an absolute index and even the same clipped preview. */
+function matchesOutline(item: Message, full: Message) {
+  if (!item?.partial || !full || full.partial || full.role !== item.role
+      || (full.run_id ?? '') !== (item.run_id ?? '') || full.created_at !== item.created_at
+      || full.status !== item.status) return false;
+  if (item.text_digest) return item.text_digest === full.text_digest;
+  return item.role !== 'user' || (item.text ?? '') === (full.text ?? '');
+}
+
+/** Keep previously hydrated messages across snapshots of the same session. */
 export function keepLoaded(prev: Message[], next: Message[]): Message[] {
-  return next.map((item, i) => {
-    const old = prev[i];
-    // Outlines clip assistant text, so match on identity fields; user text is never clipped.
-    return item?.partial && old && !old.partial && old.role === item.role
-      && (old.run_id ?? '') === (item.run_id ?? '') && old.created_at === item.created_at
-      && (item.role !== 'user' || (old.text ?? '') === (item.text ?? '')) ? old : item;
-  });
+  return next.map((item, i) => matchesOutline(item, prev[i]) ? prev[i] : item);
 }
 
 const PARTS = ['summary', 'reply', 'thinking'] as const;
@@ -364,31 +367,36 @@ export class HostStore {
     return flight.promise;
   }
   report(error: unknown) { this.notice(errorText(error)); }
-  private loadingPages = new Set<string>();
-  /** Replace outline stubs in ``[start, end)`` with full messages from ``/api/messages``. */
-  loadMessages(start: number, end: number) {
-    const sid = this.snapshot.state.session_id ?? '';
+  private loadingPages = new Map<string, Promise<boolean>>();
+  /** Share the same in-flight page across views. Only expose a fully hydrated range. */
+  loadMessages(start: number, end: number): Promise<boolean> {
+    const { session_id: sid = '', messages } = this.snapshot.state;
+    if (start < 0 || end <= start || end > messages.length) return Promise.resolve(false);
+    if (!messages.slice(start, end).some(m => m.partial)) return Promise.resolve(true);
     const key = `${sid}:${start}:${end}`;
-    if (end <= start || this.loadingPages.has(key)) return;
-    this.loadingPages.add(key);
+    const pending = this.loadingPages.get(key);
+    if (pending) return pending;
     const query = new URLSearchParams({ start: String(start), end: String(end) });
     if (sid) query.set('session_id', sid);
-    let replaced = false;
-    request<{ session_id?: string; start: number; total: number; messages: Message[] }>(`/api/messages?${query}`).then(page => {
+    const load = request<{ session_id?: string; start: number; messages: Message[] }>(`/api/messages?${query}`).then(page => {
       const state = this.snapshot.state;
-      if ((state.session_id ?? '') !== sid || !Array.isArray(page.messages)) return;
-      const messages = state.messages.map((item, i) => {
-        const full = page.messages[i - page.start];
-        if (!item?.partial || !full || full.partial || full.role !== item.role || (full.run_id ?? '') !== (item.run_id ?? '')) return item;
-        replaced = true;
-        return full;
-      });
-      if (replaced) this.update({ state: { ...state, messages } });
-    }, error => this.report(error)).finally(() => {
-      // Back off failed or mismatched pages so a re-render loop cannot hammer the server.
-      if (replaced) this.loadingPages.delete(key);
-      else setTimeout(() => this.loadingPages.delete(key), 5000);
-    });
+      if ((state.session_id ?? '') !== sid || (page.session_id ?? '') !== sid || page.start !== start
+          || !Array.isArray(page.messages) || page.messages.length !== end - start || end > state.messages.length) return false;
+      const next = state.messages.slice();
+      for (const [offset, full] of page.messages.entries()) {
+        const index = start + offset;
+        if (!next[index].partial) continue;
+        if (!matchesOutline(next[index], full)) return false;
+        next[index] = full;
+      }
+      this.update({ state: { ...state, messages: next } });
+      return true;
+    }, error => {
+      if ((this.snapshot.state.session_id ?? '') === sid) this.report(error);
+      return false;
+    }).finally(() => this.loadingPages.delete(key));
+    this.loadingPages.set(key, load);
+    return load;
   }
 }
 export const host = new HostStore();

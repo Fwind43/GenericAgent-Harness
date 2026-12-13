@@ -611,20 +611,16 @@
     }
     return null;
   }
-  function ProcessHistory({ messages }) {
+  function ProcessHistory({ sid, messages }) {
     var _a, _b;
     const notice = sdk.useMessageNotice();
-    const items = messages.map((message, index) => ({ message, index })).filter(({ message }) => {
+    const root = react.useRef(null), stick = react.useRef(true);
+    const { first, earlier } = sdk.useMessageWindow(sid, messages, root, stick);
+    const items = messages.slice(first).map((message, i) => ({ message, index: first + i })).filter(({ message }) => {
       var _a2;
       return message.role === "user" ? !!(message.text || message.partial) : message.role === "assistant" && !!(((_a2 = message.turns) == null ? void 0 : _a2.length) || message.partial);
     });
     const runs = items.filter(({ message }) => message.role === "assistant");
-    const partial = items.filter(({ message }) => message.partial).map(({ index }) => index);
-    const first = partial.length ? Math.min(...partial) : -1, last = partial.length ? Math.max(...partial) : -1;
-    react.useEffect(() => {
-      if (first >= 0) sdk.host.loadMessages(first, last + 1);
-    }, [first, last]);
-    const root = react.useRef(null), stick = react.useRef(true);
     const tail = (_a = runs.at(-1)) == null ? void 0 : _a.message, steps = ((_b = tail == null ? void 0 : tail.turns) == null ? void 0 : _b.length) ?? 0;
     const pin = () => {
       const box = scrollParent(root.current);
@@ -650,33 +646,39 @@
         box.removeEventListener("scroll", onScroll);
         ro.disconnect();
       };
-    }, [items.length > 0]);
+    }, [items.length > 0 || first > 0]);
     react.useEffect(pin, [items.length, steps, tail == null ? void 0 : tail.status]);
-    if (!items.length) return /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-proc-empty", children: sdk.T("暂无执行过程", "No execution steps yet") });
-    let run = 0;
-    return /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-proc", ref: root, children: items.map(({ message, index }) => {
+    if (!items.length && !first) return /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-proc-empty", children: sdk.T("暂无执行过程", "No execution steps yet") });
+    let run = messages.slice(0, first).filter((m) => {
       var _a2, _b2;
-      if (message.role !== "assistant") {
-        const text = message.text ?? "";
-        return /* @__PURE__ */ jsxRuntime.jsxs("details", { className: "gah-proc-event", children: [
-          /* @__PURE__ */ jsxRuntime.jsxs("summary", { children: [
-            /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-proc-event-tag", children: ((_a2 = notice(message)) == null ? void 0 : _a2.label) ?? eventLabel(message) }),
-            /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-proc-event-text", children: text.replace(/\s+/g, " ").trim().slice(0, 240) })
+      return m.role === "assistant" && (((_a2 = m.stats) == null ? void 0 : _a2.steps) ?? ((_b2 = m.turns) == null ? void 0 : _b2.length));
+    }).length;
+    return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-proc", ref: root, children: [
+      earlier,
+      items.map(({ message, index }) => {
+        var _a2, _b2;
+        if (message.role !== "assistant") {
+          const text = message.text ?? "";
+          return /* @__PURE__ */ jsxRuntime.jsxs("details", { className: "gah-proc-event", children: [
+            /* @__PURE__ */ jsxRuntime.jsxs("summary", { children: [
+              /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-proc-event-tag", children: ((_a2 = notice(message)) == null ? void 0 : _a2.label) ?? eventLabel(message) }),
+              /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-proc-event-text", children: text.replace(/\s+/g, " ").trim().slice(0, 240) })
+            ] }),
+            /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-proc-event-body", children: text })
+          ] }, index);
+        }
+        run += 1;
+        return /* @__PURE__ */ jsxRuntime.jsxs("section", { className: "gah-proc-run", children: [
+          /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-proc-head", children: [
+            message.status === "running" ? sdk.T("后台工作中", "Working") : `${sdk.T("第 ", "Run ")}${run}${sdk.T(" 轮", "")}`,
+            " · ",
+            ((_b2 = message.turns) == null ? void 0 : _b2.length) ?? 0,
+            sdk.T(" 步", " steps")
           ] }),
-          /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-proc-event-body", children: text })
+          /* @__PURE__ */ jsxRuntime.jsx(sdk.ProcessLog, { message })
         ] }, index);
-      }
-      run += 1;
-      return /* @__PURE__ */ jsxRuntime.jsxs("section", { className: "gah-proc-run", children: [
-        /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-proc-head", children: [
-          message.status === "running" ? sdk.T("后台工作中", "Working") : `${sdk.T("第 ", "Run ")}${run}${sdk.T(" 轮", "")}`,
-          " · ",
-          ((_b2 = message.turns) == null ? void 0 : _b2.length) ?? 0,
-          sdk.T(" 步", " steps")
-        ] }),
-        /* @__PURE__ */ jsxRuntime.jsx(sdk.ProcessLog, { message })
-      ] }, index);
-    }) });
+      })
+    ] });
   }
   function ConductorProcessView({ api }) {
     var _a;
@@ -684,7 +686,7 @@
     const conductor = state.conductor;
     const sid = state.session_id;
     if (!sid || !((_a = conductor == null ? void 0 : conductor.enabled) == null ? void 0 : _a.includes(sid))) return null;
-    return /* @__PURE__ */ jsxRuntime.jsx(sdk.ViewPanel, { api, label: sdk.T("指挥家执行过程", "Conductor execution process"), order: 5, className: "gah-proc-view", children: /* @__PURE__ */ jsxRuntime.jsx(ProcessHistory, { messages: state.messages ?? [] }, sid) });
+    return /* @__PURE__ */ jsxRuntime.jsx(sdk.ViewPanel, { api, label: sdk.T("指挥家执行过程", "Conductor execution process"), order: 5, className: "gah-proc-view", children: /* @__PURE__ */ jsxRuntime.jsx(ProcessHistory, { sid, messages: state.messages ?? [] }, sid) });
   }
   function ConductorPlugin({ api }) {
     react.useEffect(() => api.mount("composer-menu", /* @__PURE__ */ jsxRuntime.jsx(Toggle, { api })), [api]);

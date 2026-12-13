@@ -49,6 +49,25 @@ def test_long_tool_args_become_lazy_preview_but_receipt_tools_stay_whole():
     assert main._slim_tool(small) is small
 
 
+def test_snapshot_pages_old_turns_without_losing_identity_or_totals():
+    prefix = "a" * main.OUTLINE_TEXT
+    old = _assistant(prefix + " end", tools=[{"seconds": 2, "data": "x" * 50_000}], usage={"output": 99})
+    old["turns"][0].update(llm={"seconds": 5, "ttft": 1}, usage={"input": 8, "output": 4, "cache_read": 3})
+    history = [{"role": "user", "text": prefix + tail} for tail in (" first", " second")] + [old]
+    recent = [_assistant(f"recent {i}") for i in range(12)]
+    snapshot = main._snapshot_messages(history + recent)
+    assert len(snapshot) == len(history) + len(recent)
+    assert all(m["page_stub"] and m["partial"] and "turns" not in m for m in snapshot[:3])
+    assert all(m["turns"] and not m.get("partial") for m in snapshot[3:])
+    assert snapshot[0]["text"] == snapshot[1]["text"] == prefix
+    assert snapshot[0]["text_digest"] != snapshot[1]["text_digest"]
+    page = main._slim_messages(history)
+    assert [m["text_digest"] for m in snapshot[:3]] == [m["text_digest"] for m in page]
+    assert snapshot[2]["stats"] == dict(steps=1, llm=5, tools=2, ttft=1, ttft_n=1,
+                                        gen_out=4, gen_sec=4, input=8, output=4, cached=3, usage_seen=True)
+    assert main._json_bytes(snapshot[:3]) < main._json_bytes(history) // 10
+
+
 def test_outline_keeps_tail_within_byte_budget():
     msgs = [{"role": "user", "text": f"u{i}"} for i in range(60)]
     out = main._outline_messages(msgs)

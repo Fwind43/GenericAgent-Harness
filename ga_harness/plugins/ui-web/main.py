@@ -198,8 +198,22 @@ def _slim_message(message, *, keep_text=False):
     return out
 
 
+def _text_digest(message):
+    text = message.get("text")
+    if isinstance(text, str):
+        return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _page_message(message, *, keep_text=False):
+    """Hash the original text, even if the wire copy elides a duplicate reply."""
+    slim = _slim_message(message, keep_text=keep_text)
+    if not isinstance(message, dict) or (digest := _text_digest(message)) is None:
+        return slim
+    return dict(slim, text_digest=digest)
+
+
 def _slim_messages(messages, *, keep_text=False):
-    return [_slim_message(m, keep_text=keep_text) for m in messages] if isinstance(messages, list) else messages
+    return [_page_message(m, keep_text=keep_text) for m in messages] if isinstance(messages, list) else messages
 
 
 # Opening a long conversation used to ship every turn of every message. Pages render only
@@ -208,7 +222,7 @@ def _slim_messages(messages, *, keep_text=False):
 # signatures, while the bodies come from ``GET /api/messages`` once they are scrolled to.
 # In addition to the item cap (MESSAGES_FULL_TAIL), snapshots enforce a per-message and total
 # byte budget so a burst of huge replies cannot stall remote /api/state or select transfers.
-MESSAGES_FULL_TAIL = 40
+MESSAGES_FULL_TAIL = 12
 MESSAGES_FULL_BYTES = 256 * 1024
 MESSAGE_FULL_MAX_BYTES = 128 * 1024
 OUTLINE_TEXT = 200
@@ -262,6 +276,54 @@ def _outline_message(message):
     return out
 
 
+def _page_stub(message):
+    """Keep absolute message positions and totals without transferring historical turns."""
+    if not isinstance(message, dict) or message.get("status") == "running":
+        return message
+    out = {k: message[k] for k in ("role", "run_id", "created_at", "status", "source", "model")
+           if k in message}
+    out.update(partial=True, page_stub=True)
+    for key in ("text", "error"):
+        if key in message:
+            out[key] = _clip_outline(message[key])
+    # A head still has the complete text. Use it to identify user messages whose
+    # previews may be identical, including old transcripts without created_at.
+    if (digest := _text_digest(message)) is not None:
+        out["text_digest"] = digest
+    if message.get("role") != "assistant":
+        return out
+    stats = dict(steps=0, llm=0, tools=0, ttft=0, ttft_n=0,
+                 gen_out=0, gen_sec=0, input=0, output=0, cached=0, usage_seen=False)
+    turns = message.get("turns") or []
+    stats["steps"] = len(turns)
+    turn_usage = False
+    for turn in turns:
+        if not isinstance(turn, dict):
+            continue
+        stats["tools"] += sum(tool.get("seconds") or 0 for tool in turn.get("tools", []) if isinstance(tool, dict))
+        timing = turn.get("llm") or {}
+        seconds, first = timing.get("seconds") or 0, timing.get("ttft")
+        stats["llm"] += seconds
+        if isinstance(first, (int, float)):
+            stats["ttft"] += first
+            stats["ttft_n"] += 1
+        usage = turn.get("usage")
+        if isinstance(usage, dict):
+            turn_usage = stats["usage_seen"] = True
+            for target, source in (("input", "input"), ("output", "output"), ("cached", "cache_read")):
+                stats[target] += usage.get(source) or 0
+            generated = seconds - (first if isinstance(first, (int, float)) else 0)
+            if seconds > 0 and generated > 0:
+                stats["gen_out"] += usage.get("output") or 0
+                stats["gen_sec"] += generated
+    if not turn_usage and isinstance(message.get("usage"), dict):
+        stats["usage_seen"] = True
+        for target, source in (("input", "input"), ("output", "output"), ("cached", "cache_read")):
+            stats[target] += message["usage"].get(source) or 0
+    out["stats"] = stats
+    return out
+
+
 def _outline_messages(messages, tail=MESSAGES_FULL_TAIL,
                       max_bytes=MESSAGES_FULL_BYTES,
                       max_item_bytes=MESSAGE_FULL_MAX_BYTES):
@@ -269,7 +331,7 @@ def _outline_messages(messages, tail=MESSAGES_FULL_TAIL,
     if not isinstance(messages, list) or not messages:
         return messages
     cut = max(0, len(messages) - max(0, tail))
-    out = [_outline_message(m) for m in messages[:cut]]
+    out = [_page_stub(m) for m in messages[:cut]]
     tail_items = messages[cut:]
     kept = [None] * len(tail_items)
     used = 0
@@ -299,13 +361,22 @@ def _outline_messages(messages, tail=MESSAGES_FULL_TAIL,
     return out + kept
 
 
+def _snapshot_messages(messages):
+    if not isinstance(messages, list):
+        return messages
+    # Do not visit old tool payloads or trim text before deriving the page identities.
+    cut = max(0, len(messages) - MESSAGES_FULL_TAIL)
+    history = [_page_stub(m) for m in messages[:cut]]
+    return history + _outline_messages(_slim_messages(messages[cut:]))
+
+
 def _slim_event(data):
     """A run event as sent to pages: same envelope, prompt text left out."""
     if not isinstance(data, dict):
         return data
     out = dict(data)
     if "messages" in out:
-        out["messages"] = _outline_messages(_slim_messages(out["messages"]))
+        out["messages"] = _snapshot_messages(out["messages"])
     if "message" in out:
         out["message"] = _slim_message(out["message"])
     patch = out.get("patch")
@@ -837,7 +908,7 @@ class WebFrontend:
             data["messages"] = fresh
         data["web_plugins"] = self.web.manifest()
         data = self.ctx.waterfall("web.snapshot", data)
-        data["messages"] = _outline_messages(_slim_messages(data.get("messages")))
+        data["messages"] = _snapshot_messages(data.get("messages"))
         # HTTP replies and their SSE broadcast share this identity. A new snapshot
         # always gets a new id, including after reconnect or a backend restart.
         data["_snapshot_id"] = os.urandom(16).hex()

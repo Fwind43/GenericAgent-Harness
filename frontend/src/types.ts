@@ -12,7 +12,15 @@ export interface Turn {
 }
 /** ``started`` (Unix seconds) is set while the call is in flight; ``seconds``/``ttft`` once it ends. */
 export interface LlmTiming { seconds?: number; ttft?: number | null; started?: number }
+export interface MessageStatsSummary {
+  steps: number; llm: number; tools: number; ttft: number; ttft_n: number;
+  gen_out: number; gen_sec: number; input: number; output: number; cached: number; usage_seen: boolean;
+}
 export interface Message {
+  /** Historical index entry. The body is fetched only when this page is visible. */
+  page_stub?: boolean;
+  text_digest?: string;
+  stats?: MessageStatsSummary;
   role: 'user' | 'assistant'; text?: string; status?: Status; error?: string;
   turns?: Turn[]; usage?: Usage; model?: string; reasoning_effort?: string; run_id?: string;
   /** Outline-only stub for an older message; fetch `/api/messages` for full turns. */

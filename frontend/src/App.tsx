@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import { SessionLoading } from './components/SessionLoading';
+import { useMessageWindow } from './message-pagination';
 import { sessionDrafts } from './session-drafts';
 import { HttpError, request } from './api';
 import { PendingStrip } from './components/Attachments';
@@ -45,7 +46,6 @@ const clampSide = (value: number) => Math.min(SIDE_MAX, Math.max(SIDE_MIN, Math.
 const savedSide = () => { const value = Number(saved('gah-side-width')); return value ? clampSide(value) : SIDE_DEFAULT; };
 // The backend stores this default chat title untranslated; it is localized only for display.
 const NEW_TITLE = '\u65b0\u4f1a\u8bdd';
-const WINDOW = 40;
 
 // Composer "+" menu: attaching files plus plugin items mounted into the `composer-menu` slot.
 // The slot stays in the DOM while closed so plugins can mount at startup; any button click inside closes it.
@@ -116,9 +116,7 @@ export function App() {
   // Only gates hint vs. stats bar: recompute when the transcript changes, not on every keystroke.
   const hasStats = useMemo(() => sessionStats(state.messages ?? []).length > 0, [state.messages]);
   // Render only the newest messages; switching to a long session otherwise mounts every turn at once.
-  const [win, setWin] = useState({ sid: state.session_id, limit: WINDOW });
-  const limit = win.sid === state.session_id ? win.limit : WINDOW;
-  const first = Math.max(0, (state.messages?.length ?? 0) - limit);
+  const { first, earlier } = useMessageWindow(state.session_id, state.messages, scroll, stick);
   // Repeated failures in a row collapse into the last one; a run is keyed by where it starts.
   const runs = useMemo(() => failureRuns(state.messages ?? [], isHiddenMessage), [state.messages]);
   const [openRuns, setOpenRuns] = useState<string[]>([]);
@@ -126,17 +124,6 @@ export function App() {
   const activeSession = state.sessions?.find((session) => session.id === state.session_id);
   const currentSession = switchingSession ?? activeSession;
   const sessionTitle = !currentSession ? '' : !currentSession.title || currentSession.title === NEW_TITLE ? T(NEW_TITLE, 'New chat') : currentSession.title;
-  // Older or budget-degraded messages arrive as outline stubs; fetch full bodies newest-first
-  // in bounded batches so oversized turns inside the visible window hydrate without blocking switch.
-  useEffect(() => {
-    const messages = state.messages ?? [];
-    let from = -1, to = -1;
-    for (let i = messages.length - 1; i >= first; i--) {
-      if (messages[i]?.partial) { if (to < 0) to = i + 1; from = i; }
-      else if (to >= 0) break;
-    }
-    if (from >= 0) host.loadMessages(Math.max(from, to - 20), to);
-  }, [state.messages, first]);
   // Confirm optimistic draft clearing as soon as the matching run.started / start event arrives.
   useEffect(() => {
     const confirmStart = (sid: string | undefined, text: string | undefined) => {
@@ -386,7 +373,7 @@ export function App() {
       {!page && <SessionLoading current={activeSession} target={switchingSession} view={view} title={sessionTitle}
         sessions={state.sessions} />}
       <main id="scroll" ref={scroll} className={switching ? undefined : 'gah-session-ready'} hidden={!!page || view !== CHAT_VIEW || switching} inert={switching} aria-busy={switching} onScroll={() => { const node = scroll.current; if (node && !host.getSnapshot().switchingSession) stick.current = node.scrollHeight - node.scrollTop - node.clientHeight < 100; }}>
-        {first > 0 && <button type="button" className="gah-load-earlier" onClick={() => setWin({ sid: state.session_id, limit: limit + WINDOW })}>{T(`显示更早的 ${Math.min(first, WINDOW)} 条消息（还有 ${first} 条）`, `Show ${Math.min(first, WINDOW)} earlier messages (${first} hidden)`)}</button>}
+        {earlier}
         <div id="thread">{state.messages.length ? state.messages.slice(first).map((message, i) => { const index = first + i, run = runs.get(index), foldKey = run ? `${state.session_id ?? ''}:${run.first}` : undefined, foldOpen = !!foldKey && openRuns.includes(foldKey); return <ChatMessage key={`${state.session_id ?? ''}:${index}`} message={message} index={index} last={index === state.messages.length - 1} foldKey={foldKey} foldCount={run && index === run.last ? run.size - 1 : 0} foldOpen={foldOpen} foldHidden={!!run && index !== run.last && !foldOpen} onFold={toggleRun} />; }) : <EmptyState />}</div>
       </main>
       {!page && !switching && view === CHAT_VIEW && <MessageNav messages={state.messages} scroll={scroll} offset={first} />}

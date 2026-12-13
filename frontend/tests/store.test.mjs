@@ -51,6 +51,49 @@ afterEach(() => {
   }
 });
 
+test('history retries failed pages, shares requests and preserves loaded rows on append', async () => {
+  const store = new HostStore();
+  const stub = { role: 'user', partial: true, text: 'same preview', text_digest: 'v1' };
+  const full = { role: 'user', text: 'same preview + detail', text_digest: 'v1' };
+  store.setState(state('a', { messages: [stub] }));
+  const failed = store.loadMessages(0, 1);
+  requests[0].reject(new Error('offline'));
+  assert.equal(await failed, false);
+  assert.equal(store.getSnapshot().state.messages[0].partial, true);
+  const retry = store.loadMessages(0, 1);
+  assert.equal(store.loadMessages(0, 1), retry);
+  assert.equal(requests.length, 2);
+  await answer(1, { session_id: 'a', start: 0, messages: [full] });
+  assert.equal(await retry, true);
+  store.setState(state('a', { messages: [stub, { role: 'assistant', text: 'new' }] }));
+  assert.deepEqual(store.getSnapshot().state.messages[0], full);
+  assert.equal(await store.loadMessages(0, 1), true);
+  assert.equal(requests.length, 2);
+  store.setState(state('a', { messages: [{ ...stub, text_digest: 'v2' }] }));
+  assert.equal(store.getSnapshot().state.messages[0].partial, true);
+});
+
+test('late history never fills a different chat or a changed branch, even in part', async () => {
+  const store = new HostStore();
+  const stub = { role: 'user', partial: true, text: 'preview', text_digest: 'v1' };
+  const messages = [stub, stub];
+  const full = { role: 'user', text: 'preview + old', text_digest: 'v1' };
+  const page = { session_id: 'a', start: 0, messages: [full, full] };
+  store.setState(state('a', { messages }));
+  const old = store.loadMessages(0, 2);
+  store.setState(state('b', { messages }));
+  await answer(0, page);
+  assert.equal(await old, false);
+  assert.deepEqual(store.getSnapshot().state.messages, messages);
+  store.setState(state('a', { messages }));
+  const previousBranch = store.loadMessages(0, 2);
+  const changed = [stub, { ...stub, text_digest: 'v2' }];
+  store.setState(state('a', { messages: changed }));
+  await answer(1, page);
+  assert.equal(await previousBranch, false);
+  assert.deepEqual(store.getSnapshot().state.messages, changed);
+});
+
 test('session-switch feedback is immediate without changing the viewed chat or its draft key', () => {
   const store = new HostStore(); store.setState(state());
   let updates = 0; const off = store.subscribe(() => ++updates);
