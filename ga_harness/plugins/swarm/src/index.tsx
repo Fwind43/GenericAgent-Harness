@@ -1,4 +1,4 @@
-import { createRef, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { createRef, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import {
   CHAT_VIEW, ProcessLog, T, ViewPanel, defineReact, errorText, pages, useHost, useMessageWindow, useViews, views,
   type HostState, type Message, type MessageWindowPosition, type PluginAPI,
@@ -52,6 +52,46 @@ const CheckIcon = () => (
     <path d="m3.5 8.5 3 3 6-7" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
   </svg>
 );
+const PauseIcon = () => (
+  <svg className="gah-sw-btn-ico" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" fill="currentColor">
+    <rect x="3.5" y="3" width="3" height="10" rx="1" /><rect x="9.5" y="3" width="3" height="10" rx="1" />
+  </svg>
+);
+const PlayIcon = () => (
+  <svg className="gah-sw-btn-ico" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" fill="currentColor">
+    <path d="M4.5 3.3a.8.8 0 0 1 1.2-.68l7.3 4.7a.8.8 0 0 1 0 1.36l-7.3 4.7a.8.8 0 0 1-1.2-.68V3.3Z" />
+  </svg>
+);
+const JumpIcon = () => (
+  <svg className="gah-sw-btn-ico" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M6 3.5h6.5V10M12.5 3.5 5 11" />
+  </svg>
+);
+const BackIcon = () => (
+  <svg className="gah-sw-btn-ico" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M9.5 3.5 5 8l4.5 4.5" />
+  </svg>
+);
+const SystemDotIcon = () => (
+  <svg className="gah-sw-sys-ico" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+    <circle cx="8" cy="8" r="5.5" />
+    <path d="M8 5.5v2.6l1.7 1.1" />
+  </svg>
+);
+
+const SwarmMarkdown = memo(function SwarmMarkdown({ text, className = '' }: { text: string; className?: string }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const node = ref.current;
+    if (!node) return;
+    if (typeof window !== 'undefined' && window.GAHOutput?.setMarkdown) {
+      window.GAHOutput.setMarkdown(node, text);
+    } else {
+      node.textContent = text;
+    }
+  }, [text]);
+  return <div ref={ref} className={`${className} md`.trim()} />;
+});
 
 const STATUS_LABEL: Record<string, [string, string]> = {
   running: ['运行中', 'Running'],
@@ -71,6 +111,20 @@ const actorLabel = (name: string) => {
   if (name === 'system') return T('系统', 'System');
   return name;
 };
+const actorTone = (name: string) => {
+  if (name === 'boss') return 'boss';
+  if (name === 'user') return 'user';
+  if (name === 'system') return 'system';
+  let hash = 0;
+  for (let i = 0; i < name.length; i++) hash = ((hash << 5) - hash + name.charCodeAt(i)) | 0;
+  return `p${Math.abs(hash) % 5}`;
+};
+const actorInitial = (name: string) => {
+  const label = actorLabel(name).trim();
+  if (!label) return '?';
+  const ch = Array.from(label)[0] || '?';
+  return /[a-z]/i.test(ch) ? ch.toUpperCase() : ch;
+};
 const fmtTime = (t: number) => {
   const d = new Date(t * 1000);
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
@@ -81,6 +135,19 @@ const fmtInterval = (secs: number) => {
   const h = secs / 3600;
   return `${Number.isInteger(h) ? h : h.toFixed(1)}${T('小时', 'h')}`;
 };
+
+function renderSystemText(text: string) {
+  const modelMatch = text.match(/^(.*?)\s*·\s*model:\s*(.+)$/);
+  if (modelMatch) {
+    return (
+      <>
+        <span className="gah-sw-sys-main">{modelMatch[1]}</span>
+        <span className="gah-sw-sys-model">{modelMatch[2]}</span>
+      </>
+    );
+  }
+  return <span className="gah-sw-sys-main">{text}</span>;
+}
 
 function useSwarm(api: PluginAPI) {
   const { state } = useHost();
@@ -155,7 +222,7 @@ function QuestionCard({ q, busy, onAnswer }: { q: Question; busy: boolean; onAns
         <span className="gah-sw-badge warn">{T('老板请示', 'Boss asks')}</span>
         <span className="gah-sw-qid">#{q.id}</span>
       </div>
-      <div className="gah-sw-qtext">{q.question}</div>
+      <SwarmMarkdown text={q.question} className="gah-sw-qtext" />
       {q.options?.length ? (
         <div className="gah-sw-qopts">
           {q.options.map((opt, idx) => (
@@ -165,16 +232,24 @@ function QuestionCard({ q, busy, onAnswer }: { q: Question; busy: boolean; onAns
           ))}
         </div>
       ) : null}
-      <form className="gah-sw-qform" onSubmit={e => { e.preventDefault(); void submit(draft); }}>
+      <div className="gah-sw-qform">
         <input
           type="text"
           value={draft}
           disabled={busy}
           onChange={e => setDraft(e.target.value)}
+          onKeyDown={e => {
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              void submit(draft);
+            }
+          }}
           placeholder={T('输入你的答复，回车发送给老板（不会打断其他员工）…', 'Reply to boss (teammates keep working)…')}
         />
-        <button type="submit" className="primary" disabled={busy || !draft.trim()}>{T('回复', 'Reply')}</button>
-      </form>
+        <button type="button" className="primary" disabled={busy || !draft.trim()} onClick={() => void submit(draft)}>
+          {T('回复', 'Reply')}
+        </button>
+      </div>
     </div>
   );
 }
@@ -195,7 +270,8 @@ function ComposerTop({ api }: { api: PluginAPI }) {
           {view.my_thread ? ` · ${T('事项', 'Thread')}: ${view.my_thread}` : ''}
         </span>
         <button type="button" onClick={() => void openSession(view.id, T('老板会话', 'Boss session'))}>
-          {T('返回老板会话', 'Back to Boss')}
+          <BackIcon />
+          <span>{T('返回老板会话', 'Back to Boss')}</span>
         </button>
       </div>
     );
@@ -296,6 +372,11 @@ function BossProcessLog({ sid, messages, position }: {
 function ActivityFeed({ view, openSession }: { view: View; openSession: (id: string, title?: string) => Promise<void> }) {
   const [threadFilter, setThreadFilter] = useState<string>('all');
   const feedRef = useRef<HTMLDivElement>(null);
+  const threadCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const m of view.messages) counts.set(m.thread, (counts.get(m.thread) || 0) + 1);
+    return counts;
+  }, [view.messages]);
   const filtered = useMemo(
     () => (threadFilter === 'all' ? view.messages : view.messages.filter(m => m.thread === threadFilter)),
     [view.messages, threadFilter],
@@ -310,7 +391,7 @@ function ActivityFeed({ view, openSession }: { view: View; openSession: (id: str
     switch (kind) {
       case 'report': return <span className="gah-sw-badge ok">{T('汇报', 'Report')}</span>;
       case 'question': return <span className="gah-sw-badge warn">{T('请示', 'Question')}</span>;
-      case 'answer': return <span className="gah-sw-badge ok">{T('答复', 'Answer')}</span>;
+      case 'answer': return <span className="gah-sw-badge info">{T('答复', 'Answer')}</span>;
       case 'schedule': return <span className="gah-sw-badge info">{T('定时', 'Schedule')}</span>;
       case 'system': return <span className="gah-sw-badge muted">{T('动态', 'System')}</span>;
       default: return null;
@@ -320,48 +401,86 @@ function ActivityFeed({ view, openSession }: { view: View; openSession: (id: str
   return (
     <div className="gah-sw-feed-wrap">
       {view.threads.length > 1 ? (
-        <div className="gah-sw-threads">
-          <button type="button" className={threadFilter === 'all' ? 'active' : ''} onClick={() => setThreadFilter('all')}>
-            {T('全部事项', 'All threads')} ({view.messages.length})
-          </button>
-          {view.threads.map(t => (
-            <button key={t.id} type="button" className={threadFilter === t.id ? 'active' : ''} onClick={() => setThreadFilter(t.id)}>
-              {t.title || t.id}
+        <div className="gah-sw-threads-bar">
+          <div className="gah-sw-threads" role="group" aria-label={T('按事项筛选', 'Filter by thread')}>
+            <button type="button" className={threadFilter === 'all' ? 'active' : ''} onClick={() => setThreadFilter('all')}>
+              <span>{T('全部事项', 'All threads')}</span>
+              <span className="gah-sw-chip-n">{view.messages.length}</span>
             </button>
-          ))}
+            {view.threads.map(t => {
+              const cnt = threadCounts.get(t.id) || 0;
+              return (
+                <button key={t.id} type="button" className={threadFilter === t.id ? 'active' : ''} onClick={() => setThreadFilter(t.id)}>
+                  <span>{t.title || t.id}</span>
+                  {cnt > 0 ? <span className="gah-sw-chip-n">{cnt}</span> : null}
+                </button>
+              );
+            })}
+          </div>
         </div>
       ) : null}
       <div className="gah-sw-feed" ref={feedRef}>
-        {!filtered.length ? (
-          <div className="gah-sw-empty">
-            <b>{T('暂无协作流水账', 'No team activity yet')}</b>
-            <span>{T('给老板下达目标后，招人、派活以及员工之间的直接交接都会实时直播在这里。', 'Once you give the Boss a goal, hiring, delegation, and employee-to-employee handoffs stream live here.')}</span>
-          </div>
-        ) : filtered.map(m => (
-          <article key={m.id} className={`gah-sw-msg kind-${m.kind}`}>
-            <header className="gah-sw-msg-head">
-              <span className="gah-sw-actor from">{actorLabel(m.from)}</span>
-              <span className="gah-sw-arrow">→</span>
-              <span className="gah-sw-actor to">{actorLabel(m.to)}</span>
-              {kindTag(m.kind)}
-              {m.thread && m.thread !== 'main' ? <span className="gah-sw-thread-chip">#{m.thread}</span> : null}
-              <span className="gah-sw-time">{fmtTime(m.created)}</span>
-              <div className="gah-sw-msg-jumps">
-                {m.from_session && m.from !== 'boss' && m.from !== 'user' && m.from !== 'system' ? (
-                  <button type="button" onClick={() => void openSession(m.from_session!, m.from)}>
-                    {T(`看 ${m.from}`, `Open ${m.from}`)}
-                  </button>
-                ) : null}
-                {m.to_session && m.to !== 'boss' && m.to !== 'user' && m.to !== 'system' ? (
-                  <button type="button" onClick={() => void openSession(m.to_session!, m.to)}>
-                    {T(`看 ${m.to}`, `Open ${m.to}`)}
-                  </button>
-                ) : null}
-              </div>
-            </header>
-            <div className="gah-sw-msg-body">{m.text}</div>
-          </article>
-        ))}
+        <div className="gah-sw-feed-inner">
+          {!filtered.length ? (
+            <div className="gah-sw-empty">
+              <b>{T('暂无协作流水账', 'No team activity yet')}</b>
+              <span>{T('给老板下达目标后，招人、派活以及员工之间的直接交接都会实时直播在这里。', 'Once you give the Boss a goal, hiring, delegation, and employee-to-employee handoffs stream live here.')}</span>
+            </div>
+          ) : filtered.map(m => {
+            if (m.kind === 'system') {
+              return (
+                <article key={m.id} className="gah-sw-msg kind-system">
+                  <div className="gah-sw-sys-row">
+                    <SystemDotIcon />
+                    <div className="gah-sw-sys-content">
+                      <span className="gah-sw-sys-actor">{actorLabel(m.from)}</span>
+                      <span className="gah-sw-sys-sep" aria-hidden="true">·</span>
+                      <div className="gah-sw-sys-text">{renderSystemText(m.text)}</div>
+                      {m.thread && m.thread !== 'main' ? <span className="gah-sw-thread-chip">#{m.thread}</span> : null}
+                    </div>
+                    <time className="gah-sw-time">{fmtTime(m.created)}</time>
+                  </div>
+                </article>
+              );
+            }
+            const showFromJump = Boolean(m.from_session && m.from !== 'boss' && m.from !== 'user' && m.from !== 'system');
+            const showToJump = Boolean(m.to_session && m.to !== 'boss' && m.to !== 'user' && m.to !== 'system');
+            return (
+              <article key={m.id} className={`gah-sw-msg kind-${m.kind}`}>
+                <div className="gah-sw-msg-head">
+                  <div className="gah-sw-msg-route">
+                    <span className={`gah-sw-avatar tone-${actorTone(m.from)}`} aria-hidden="true">{actorInitial(m.from)}</span>
+                    <span className="gah-sw-actor from">{actorLabel(m.from)}</span>
+                    <span className="gah-sw-arrow" aria-hidden="true">→</span>
+                    <span className={`gah-sw-actor to tone-${actorTone(m.to)}`}>{actorLabel(m.to)}</span>
+                    {kindTag(m.kind)}
+                    {m.thread && m.thread !== 'main' ? <span className="gah-sw-thread-chip">#{m.thread}</span> : null}
+                  </div>
+                  <div className="gah-sw-msg-meta">
+                    {(showFromJump || showToJump) ? (
+                      <div className="gah-sw-msg-jumps">
+                        {showFromJump ? (
+                          <button type="button" onClick={() => void openSession(m.from_session!, m.from)}>
+                            <span>{T(`看 ${m.from}`, `Open ${m.from}`)}</span>
+                            <JumpIcon />
+                          </button>
+                        ) : null}
+                        {showToJump ? (
+                          <button type="button" onClick={() => void openSession(m.to_session!, m.to)}>
+                            <span>{T(`看 ${m.to}`, `Open ${m.to}`)}</span>
+                            <JumpIcon />
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : null}
+                    <time className="gah-sw-time">{fmtTime(m.created)}</time>
+                  </div>
+                </div>
+                <SwarmMarkdown text={m.text} className="gah-sw-msg-body" />
+              </article>
+            );
+          })}
+        </div>
       </div>
     </div>
   );
@@ -382,86 +501,108 @@ function RosterPanel({ view, busy, api, post, openSession }: {
   }, [api, view.id]);
 
   return (
-    <div className="gah-sw-roster">
-      <div className="gah-sw-card boss-card">
-        <div className="gah-sw-card-head">
-          <span className={`gah-sw-dot ${view.boss.status}`} />
-          <strong>{T('老板（本会话）', 'Boss (this session)')}</strong>
-          <span className="gah-sw-status">{statusText(view.boss.status)}</span>
-          <span className="gah-sw-runs">{T(`${view.boss.runs} 轮`, `${view.boss.runs} runs`)}</span>
-          {view.me !== 'boss' ? (
-            <button type="button" onClick={() => void openSession(view.id, T('老板会话', 'Boss'))}>{T('打开会话', 'Open')}</button>
-          ) : null}
-        </div>
-        {view.boss.error ? <div className="gah-sw-err">{view.boss.error}</div> : null}
-      </div>
-
-      {!view.members.length ? (
-        <div className="gah-sw-empty">
-          <b>{T('老板还没有招募员工', 'No employees hired yet')}</b>
-          <span>{T('直接告诉老板你的目标，老板会根据需要自行招募员工并分工。', 'Tell the Boss your goal and they will hire employees as needed.')}</span>
-        </div>
-      ) : view.members.map(m => {
-        const currentModel = m.model_key || m.model || '';
-        return (
-          <div key={m.name} className="gah-sw-card" data-member={m.name}>
-            <div className="gah-sw-card-head">
-              <span className={`gah-sw-dot ${m.status}`} />
-              <strong>{m.name}</strong>
-              <span className="gah-sw-role">{m.role}</span>
-              <span className="gah-sw-status">{statusText(m.status)}</span>
-              <div className="gah-sw-card-actions">
-                {catalog ? (
-                  <select
-                    aria-label={T(`为 ${m.name} 选择模型`, `Model for ${m.name}`)}
-                    value={currentModel}
-                    disabled={busy}
-                    onChange={e => void post('model', { name: m.name, model: e.target.value })}
-                  >
-                    <option value="">{T('跟随老板默认模型', 'Inherit Boss model')}</option>
-                    {catalog.models.map(r => (
-                      <option key={r.key || r.name} value={r.key || r.name}>{r.name}</option>
-                    ))}
-                    {(catalog.acp_agents || []).filter(a => a.available).map(a => (
-                      <option key={a.model} value={a.model}>{`ACP: ${a.name}`}</option>
-                    ))}
-                  </select>
-                ) : (
-                  <span className="gah-sw-model-tag">{m.model || T('默认模型', 'Default')}</span>
-                )}
-                {m.running_threads > 0 ? (
-                  <button type="button" className="danger" disabled={busy} onClick={() => void post('cancel', { member: m.name })}>
-                    {T('停止', 'Stop')}
-                  </button>
-                ) : null}
-                <button type="button" className="danger" disabled={busy} onClick={() => void post('remove', { name: m.name })}>
-                  {T('移除', 'Remove')}
-                </button>
+    <div className="gah-sw-pane">
+      <div className="gah-sw-roster">
+        <div className="gah-sw-card boss-card">
+          <div className="gah-sw-card-head">
+            <span className="gah-sw-avatar tone-boss" aria-hidden="true">{actorInitial('boss')}</span>
+            <div className="gah-sw-card-title">
+              <div className="gah-sw-card-name">
+                <strong>{T('老板（本会话）', 'Boss (this session)')}</strong>
+                <span className={`gah-sw-status-pill state-${view.boss.status}`}>
+                  <span className={`gah-sw-dot ${view.boss.status}`} />
+                  {statusText(view.boss.status)}
+                </span>
               </div>
+              <span className="gah-sw-runs">{T(`已执行 ${view.boss.runs} 轮`, `${view.boss.runs} runs`)}</span>
             </div>
-            {m.summary && m.summary !== m.role ? <div className="gah-sw-summary">{m.summary}</div> : null}
-            {m.threads.length ? (
-              <div className="gah-sw-member-threads">
-                {m.threads.map(slot => (
-                  <button
-                    key={slot.thread}
-                    type="button"
-                    className={`gah-sw-slot ${slot.status}`}
-                    onClick={() => void openSession(slot.session, `${m.name} · ${slot.title}`)}
-                    title={slot.error || T('点击进入该员工在这个事项中的完整会话', 'Open this employee session')}
-                  >
-                    <span className={`gah-sw-dot ${slot.status}`} />
-                    <span>{slot.title || slot.thread}</span>
-                    <small>{statusText(slot.status)} · {slot.runs}</small>
-                  </button>
-                ))}
-              </div>
-            ) : (
-              <div className="gah-sw-muted">{T('尚未派活', 'No tasks assigned yet')}</div>
-            )}
+            <div className="gah-sw-card-actions">
+              {view.me !== 'boss' ? (
+                <button type="button" onClick={() => void openSession(view.id, T('老板会话', 'Boss'))}>
+                  <span>{T('打开会话', 'Open')}</span>
+                  <JumpIcon />
+                </button>
+              ) : null}
+            </div>
           </div>
-        );
-      })}
+          {view.boss.error ? <div className="gah-sw-err">{view.boss.error}</div> : null}
+        </div>
+
+        {!view.members.length ? (
+          <div className="gah-sw-empty">
+            <b>{T('老板还没有招募员工', 'No employees hired yet')}</b>
+            <span>{T('直接告诉老板你的目标，老板会根据需要自行招募员工并分工。', 'Tell the Boss your goal and they will hire employees as needed.')}</span>
+          </div>
+        ) : view.members.map(m => {
+          const currentModel = m.model_key || m.model || '';
+          return (
+            <div key={m.name} className="gah-sw-card" data-member={m.name}>
+              <div className="gah-sw-card-head">
+                <span className={`gah-sw-avatar tone-${actorTone(m.name)}`} aria-hidden="true">{actorInitial(m.name)}</span>
+                <div className="gah-sw-card-title">
+                  <div className="gah-sw-card-name">
+                    <strong>{m.name}</strong>
+                    <span className="gah-sw-role">{m.role}</span>
+                    <span className={`gah-sw-status-pill state-${m.status}`}>
+                      <span className={`gah-sw-dot ${m.status}`} />
+                      {statusText(m.status)}
+                    </span>
+                  </div>
+                </div>
+                <div className="gah-sw-card-actions">
+                  {catalog ? (
+                    <select
+                      aria-label={T(`为 ${m.name} 选择模型`, `Model for ${m.name}`)}
+                      value={currentModel}
+                      disabled={busy}
+                      onChange={e => void post('model', { name: m.name, model: e.target.value })}
+                    >
+                      <option value="">{T('跟随老板默认模型', 'Inherit Boss model')}</option>
+                      {catalog.models.map(r => (
+                        <option key={r.key || r.name} value={r.key || r.name}>{r.name}</option>
+                      ))}
+                      {(catalog.acp_agents || []).filter(a => a.available).map(a => (
+                        <option key={a.model} value={a.model}>{`ACP: ${a.name}`}</option>
+                      ))}
+                    </select>
+                  ) : (
+                    <span className="gah-sw-model-tag">{m.model || T('默认模型', 'Default')}</span>
+                  )}
+                  {m.running_threads > 0 ? (
+                    <button type="button" className="danger" disabled={busy} onClick={() => void post('cancel', { member: m.name })}>
+                      {T('停止', 'Stop')}
+                    </button>
+                  ) : null}
+                  <button type="button" className="danger" disabled={busy} onClick={() => void post('remove', { name: m.name })}>
+                    {T('移除', 'Remove')}
+                  </button>
+                </div>
+              </div>
+              {m.summary && m.summary !== m.role ? <div className="gah-sw-summary">{m.summary}</div> : null}
+              {m.threads.length ? (
+                <div className="gah-sw-member-threads">
+                  {m.threads.map(slot => (
+                    <button
+                      key={slot.thread}
+                      type="button"
+                      className={`gah-sw-slot ${slot.status}`}
+                      onClick={() => void openSession(slot.session, `${m.name} · ${slot.title}`)}
+                      title={slot.error || T('点击进入该员工在这个事项中的完整会话', 'Open this employee session')}
+                    >
+                      <span className={`gah-sw-dot ${slot.status}`} />
+                      <span className="gah-sw-slot-title">{slot.title || slot.thread}</span>
+                      <small>{statusText(slot.status)} · {slot.runs}</small>
+                      <JumpIcon />
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <div className="gah-sw-muted">{T('尚未派活', 'No tasks assigned yet')}</div>
+              )}
+            </div>
+          );
+        })}
+      </div>
     </div>
   );
 }
@@ -472,33 +613,41 @@ function SchedulesPanel({ view, busy, post }: {
 }) {
   if (!view.schedules.length) {
     return (
-      <div className="gah-sw-empty">
-        <b>{T('暂无定时巡检', 'No recurring schedules')}</b>
-        <span>{T('老板可按业务需要自行设定定时巡检或定期复盘。', 'The Boss can set self-driving schedules for periodic check-ins or retrospectives.')}</span>
+      <div className="gah-sw-pane">
+        <div className="gah-sw-empty">
+          <b>{T('暂无定时巡检', 'No recurring schedules')}</b>
+          <span>{T('老板可按业务需要自行设定定时巡检或定期复盘。', 'The Boss can set self-driving schedules for periodic check-ins or retrospectives.')}</span>
+        </div>
       </div>
     );
   }
   return (
-    <div className="gah-sw-schedules">
-      {view.schedules.map(s => (
-        <div key={s.id} className={`gah-sw-card${s.enabled ? '' : ' disabled'}`}>
-          <div className="gah-sw-card-head">
-            <span className={`gah-sw-dot ${s.enabled ? 'running' : 'idle'}`} />
-            <strong>{s.title}</strong>
-            <span className="gah-sw-badge info">{T(`每 ${fmtInterval(s.interval_seconds)}`, `Every ${fmtInterval(s.interval_seconds)}`)}</span>
-            <span className="gah-sw-runs">{T(`已触发 ${s.runs} 次`, `${s.runs} run(s)`)}</span>
-            <div className="gah-sw-card-actions">
-              <button type="button" disabled={busy} onClick={() => void post('schedule', { action: 'toggle', id: s.id, enabled: !s.enabled })}>
-                {s.enabled ? T('停用', 'Pause') : T('启用', 'Enable')}
-              </button>
-              <button type="button" className="danger" disabled={busy} onClick={() => void post('schedule', { action: 'remove', id: s.id })}>
-                {T('删除', 'Delete')}
-              </button>
+    <div className="gah-sw-pane">
+      <div className="gah-sw-schedules">
+        {view.schedules.map(s => (
+          <div key={s.id} className={`gah-sw-card${s.enabled ? '' : ' disabled'}`}>
+            <div className="gah-sw-card-head">
+              <span className={`gah-sw-dot ${s.enabled ? 'running' : 'idle'}`} />
+              <div className="gah-sw-card-title">
+                <div className="gah-sw-card-name">
+                  <strong>{s.title}</strong>
+                  <span className="gah-sw-badge info">{T(`每 ${fmtInterval(s.interval_seconds)}`, `Every ${fmtInterval(s.interval_seconds)}`)}</span>
+                  <span className="gah-sw-runs">{T(`已触发 ${s.runs} 次`, `${s.runs} run(s)`)}</span>
+                </div>
+              </div>
+              <div className="gah-sw-card-actions">
+                <button type="button" disabled={busy} onClick={() => void post('schedule', { action: 'toggle', id: s.id, enabled: !s.enabled })}>
+                  {s.enabled ? T('停用', 'Pause') : T('启用', 'Enable')}
+                </button>
+                <button type="button" className="danger" disabled={busy} onClick={() => void post('schedule', { action: 'remove', id: s.id })}>
+                  {T('删除', 'Delete')}
+                </button>
+              </div>
             </div>
+            <div className="gah-sw-schedule-prompt">{s.prompt}</div>
           </div>
-          <div className="gah-sw-summary">{s.prompt}</div>
-        </div>
-      ))}
+        ))}
+      </div>
     </div>
   );
 }
@@ -520,31 +669,43 @@ function TeamActivityView({ api }: { api: PluginAPI }) {
     <ViewPanel api={api} label={label} order={6} className="gah-sw-view">
       <div className="gah-sw-shell">
         <div className="gah-sw-toolbar">
-          <div className="gah-sw-subtabs" role="tablist">
-            <button type="button" role="tab" aria-selected={tab === 'feed'} className={tab === 'feed' ? 'active' : ''} onClick={() => setTab('feed')}>
-              {T('协作流水账', 'Activity')} ({view.messages.length})
-            </button>
-            <button type="button" role="tab" aria-selected={tab === 'roster'} className={tab === 'roster' ? 'active' : ''} onClick={() => setTab('roster')}>
-              {T('员工花名册', 'Roster')} ({view.members.length})
-            </button>
-            {view.me === 'boss' ? (
-              <button type="button" role="tab" aria-selected={tab === 'boss'} className={tab === 'boss' ? 'active' : ''} onClick={() => setTab('boss')}>
-                {T('老板执行过程', 'Boss Log')}
+          <div className="gah-sw-toolbar-inner">
+            <div className="gah-sw-subtabs" role="tablist">
+              <button type="button" role="tab" aria-selected={tab === 'feed'} className={tab === 'feed' ? 'active' : ''} onClick={() => setTab('feed')}>
+                <span>{T('协作流水账', 'Activity')}</span>
+                <span className="gah-sw-tab-count">{view.messages.length}</span>
               </button>
-            ) : null}
-            <button type="button" role="tab" aria-selected={tab === 'schedules'} className={tab === 'schedules' ? 'active' : ''} onClick={() => setTab('schedules')}>
-              {T('定时巡检', 'Schedules')} ({view.schedules.length})
-            </button>
-          </div>
-          <div className="gah-sw-controls">
-            {view.me !== 'boss' ? (
-              <button type="button" onClick={() => void openSession(view.id, T('老板会话', 'Boss'))}>
-                {T('返回老板会话', 'Back to Boss')}
+              <button type="button" role="tab" aria-selected={tab === 'roster'} className={tab === 'roster' ? 'active' : ''} onClick={() => setTab('roster')}>
+                <span>{T('员工花名册', 'Roster')}</span>
+                <span className="gah-sw-tab-count">{view.members.length}</span>
               </button>
-            ) : null}
-            <button type="button" disabled={busy} onClick={() => void post('pause', { paused: !view.paused })}>
-              {view.paused ? T('恢复团队', 'Resume team') : T('暂停团队', 'Pause team')}
-            </button>
+              {view.me === 'boss' ? (
+                <button type="button" role="tab" aria-selected={tab === 'boss'} className={tab === 'boss' ? 'active' : ''} onClick={() => setTab('boss')}>
+                  <span>{T('老板执行过程', 'Boss Log')}</span>
+                </button>
+              ) : null}
+              <button type="button" role="tab" aria-selected={tab === 'schedules'} className={tab === 'schedules' ? 'active' : ''} onClick={() => setTab('schedules')}>
+                <span>{T('定时巡检', 'Schedules')}</span>
+                <span className="gah-sw-tab-count">{view.schedules.length}</span>
+              </button>
+            </div>
+            <div className="gah-sw-controls">
+              {view.me !== 'boss' ? (
+                <button type="button" className="gah-sw-ctrl-btn" onClick={() => void openSession(view.id, T('老板会话', 'Boss'))}>
+                  <BackIcon />
+                  <span>{T('返回老板会话', 'Back to Boss')}</span>
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className={`gah-sw-ctrl-btn${view.paused ? ' is-paused' : ''}`}
+                disabled={busy}
+                onClick={() => void post('pause', { paused: !view.paused })}
+              >
+                {view.paused ? <PlayIcon /> : <PauseIcon />}
+                <span>{view.paused ? T('恢复团队', 'Resume team') : T('暂停团队', 'Pause team')}</span>
+              </button>
+            </div>
           </div>
         </div>
 
@@ -552,7 +713,9 @@ function TeamActivityView({ api }: { api: PluginAPI }) {
           {tab === 'feed' ? <ActivityFeed view={view} openSession={openSession} /> : null}
           {tab === 'roster' ? <RosterPanel view={view} busy={busy} api={api} post={post} openSession={openSession} /> : null}
           {tab === 'boss' && view.me === 'boss' ? (
-            <BossProcessLog key={sid} sid={sid} messages={state.messages ?? []} position={position} />
+            <div className="gah-sw-pane gah-sw-pane-proc">
+              <BossProcessLog key={sid} sid={sid} messages={state.messages ?? []} position={position} />
+            </div>
           ) : null}
           {tab === 'schedules' ? <SchedulesPanel view={view} busy={busy} post={post} /> : null}
         </div>
