@@ -72,6 +72,28 @@
     idle: ["空闲", "Idle"],
     error: ["出错", "Error"]
   };
+  const REFLECT_STATUS_LABEL = {
+    starting: ["启动中", "Starting"],
+    sleeping: ["守望中", "Watching"],
+    pending: ["已触发", "Triggered"],
+    submitting: ["唤醒中", "Waking"],
+    waiting: ["处理中", "Handling"],
+    callback: ["回调中", "Callback"],
+    done: ["已完成", "Done"],
+    stopped: ["已停止", "Stopped"],
+    error: ["出错", "Error"],
+    interrupted: ["已中断", "Interrupted"]
+  };
+  const reflectStatusText = (s) => {
+    const pair = REFLECT_STATUS_LABEL[s || "sleeping"];
+    return pair ? sdk.T(pair[0], pair[1]) : s || "";
+  };
+  const reflectDotClass = (s) => {
+    if (s === "sleeping" || s === "starting") return "running";
+    if (s === "pending" || s === "submitting" || s === "waiting" || s === "callback") return "queued";
+    if (s === "error" || s === "interrupted") return "error";
+    return "idle";
+  };
   const statusText = (s) => {
     const pair = STATUS_LABEL[s || "idle"];
     return pair ? sdk.T(pair[0], pair[1]) : s || "";
@@ -246,7 +268,8 @@
     const pendingQuestions = (view.questions || []).filter((q) => q.status === "pending");
     const runningWorkers = view.members.reduce((sum, m) => sum + (m.running_threads || 0), 0);
     const anyRunning = runningWorkers > 0 || view.boss.status === "running";
-    const latest = [...view.messages || []].reverse().find((m) => m.kind === "message" || m.kind === "schedule");
+    const reflectCount = (view.reflections || []).length;
+    const latest = [...view.messages || []].reverse().find((m) => m.kind === "message" || m.kind === "schedule" || m.kind === "reflect");
     return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-top", children: [
       pendingQuestions.map((q) => /* @__PURE__ */ jsxRuntime.jsx(
         QuestionCard,
@@ -265,6 +288,7 @@
         /* @__PURE__ */ jsxRuntime.jsxs("span", { className: "gah-sw-strip-meta", children: [
           sdk.T(`${view.members.length} 名员工`, `${view.members.length} member(s)`),
           runningWorkers > 0 ? sdk.T(` · ${runningWorkers} 干活中`, ` · ${runningWorkers} active`) : "",
+          reflectCount > 0 ? sdk.T(` · ${reflectCount} 个监听`, ` · ${reflectCount} monitor(s)`) : "",
           view.total_messages > 0 ? sdk.T(` · ${view.total_messages} 条动态`, ` · ${view.total_messages} msgs`) : ""
         ] }),
         latest ? /* @__PURE__ */ jsxRuntime.jsxs("span", { className: "gah-sw-strip-latest", title: latest.text, children: [
@@ -350,6 +374,8 @@
           return /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-badge info", children: sdk.T("答复", "Answer") });
         case "schedule":
           return /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-badge info", children: sdk.T("定时", "Schedule") });
+        case "reflect":
+          return /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-badge reflect", children: sdk.T("监听", "Reflect") });
         case "system":
           return /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-badge muted", children: sdk.T("动态", "System") });
         default:
@@ -549,29 +575,77 @@
     ] }) });
   }
   function SchedulesPanel({ view, busy, post }) {
-    if (!view.schedules.length) {
+    const reflections = view.reflections || [];
+    const schedules = view.schedules || [];
+    if (!reflections.length && !schedules.length) {
       return /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-pane", children: /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-empty", children: [
-        /* @__PURE__ */ jsxRuntime.jsx("b", { children: sdk.T("暂无定时巡检", "No recurring schedules") }),
-        /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("老板可按业务需要自行设定定时巡检或定期复盘。", "The Boss can set self-driving schedules for periodic check-ins or retrospectives.") })
+        /* @__PURE__ */ jsxRuntime.jsx("b", { children: sdk.T("暂无事件监听与定时巡检", "No event monitors or schedules") }),
+        /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("老板可通过事件监听（零 token 守望外部条件，命中才唤醒）或定时巡检（固定周期复盘）驱动团队自动运转。", "The Boss can register zero-token event monitors (swarm_reflect) or recurring schedules (swarm_schedule) to keep the team self-driving.") })
       ] }) });
     }
-    return /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-pane", children: /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-schedules", children: view.schedules.map((s) => /* @__PURE__ */ jsxRuntime.jsxs("div", { className: `gah-sw-card${s.enabled ? "" : " disabled"}`, children: [
-      /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-card-head", children: [
-        /* @__PURE__ */ jsxRuntime.jsx("span", { className: `gah-sw-dot ${s.enabled ? "running" : "idle"}` }),
-        /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-card-title", children: /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-card-name", children: [
-          /* @__PURE__ */ jsxRuntime.jsx("strong", { children: s.title }),
-          /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-badge info", children: sdk.T(`每 ${fmtInterval(s.interval_seconds)}`, `Every ${fmtInterval(s.interval_seconds)}`) }),
-          /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-runs", children: sdk.T(`已触发 ${s.runs} 次`, `${s.runs} run(s)`) })
-        ] }) }),
-        /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-card-actions", children: [
-          /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", disabled: busy, onClick: () => void post("schedule", { action: "toggle", id: s.id, enabled: !s.enabled }), children: s.enabled ? sdk.T("停用", "Pause") : sdk.T("启用", "Enable") }),
-          /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "danger", disabled: busy, onClick: () => void post("schedule", { action: "remove", id: s.id }), children: sdk.T("删除", "Delete") })
-        ] })
-      ] }),
-      /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-schedule-prompt", children: s.prompt })
-    ] }, s.id)) }) });
+    const showSections = reflections.length > 0 && schedules.length > 0;
+    return /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-pane", children: /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-schedules", children: [
+      reflections.length ? /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
+        showSections ? /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-sec-head", children: [
+          /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("事件监听 (Reflect)", "Event Monitors (Reflect)") }),
+          /* @__PURE__ */ jsxRuntime.jsx("small", { children: reflections.length })
+        ] }) : null,
+        reflections.map((r) => /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-card", "data-reflect": r.id, children: [
+          /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-card-head", children: [
+            /* @__PURE__ */ jsxRuntime.jsx("span", { className: `gah-sw-dot ${reflectDotClass(r.status)}` }),
+            /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-card-title", children: [
+              /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-card-name", children: [
+                /* @__PURE__ */ jsxRuntime.jsx("strong", { children: r.title }),
+                /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-badge reflect", children: sdk.T("事件监听", "Reflect") }),
+                /* @__PURE__ */ jsxRuntime.jsxs("span", { className: "gah-sw-meta-pill", children: [
+                  "→ ",
+                  actorLabel(r.target || "boss")
+                ] }),
+                r.thread && r.thread !== "main" ? /* @__PURE__ */ jsxRuntime.jsxs("span", { className: "gah-sw-thread-chip", children: [
+                  "#",
+                  r.thread
+                ] }) : null
+              ] }),
+              /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-boss-meta", children: [
+                /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-runs", children: reflectStatusText(r.status) }),
+                /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-runs", children: sdk.T(`每 ${fmtInterval(r.interval || 5)} 检查`, `Check every ${fmtInterval(r.interval || 5)}`) }),
+                /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-runs", children: sdk.T(`已触发 ${r.triggers || 0} 次`, `${r.triggers || 0} trigger(s)`) }),
+                r.once ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-meta-pill", children: sdk.T("单次", "Once") }) : null,
+                !r.expires ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-meta-pill", children: sdk.T("长期", "Permanent") }) : null,
+                /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-qid", children: r.id })
+              ] })
+            ] }),
+            /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-card-actions", children: /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "danger", disabled: busy, onClick: () => void post("reflect", { action: "stop", reflect_id: r.id }), children: sdk.T("停止", "Stop") }) })
+          ] }),
+          r.instruction ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-schedule-prompt", children: r.instruction }) : null,
+          r.error ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-err", children: r.error }) : null
+        ] }, r.id))
+      ] }) : null,
+      schedules.length ? /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
+        showSections ? /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-sec-head", children: [
+          /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("定时巡检 (Schedule)", "Recurring Schedules") }),
+          /* @__PURE__ */ jsxRuntime.jsx("small", { children: schedules.length })
+        ] }) : null,
+        schedules.map((s) => /* @__PURE__ */ jsxRuntime.jsxs("div", { className: `gah-sw-card${s.enabled ? "" : " disabled"}`, children: [
+          /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-card-head", children: [
+            /* @__PURE__ */ jsxRuntime.jsx("span", { className: `gah-sw-dot ${s.enabled ? "running" : "idle"}` }),
+            /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-card-title", children: /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-card-name", children: [
+              /* @__PURE__ */ jsxRuntime.jsx("strong", { children: s.title }),
+              /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-badge info", children: sdk.T(`每 ${fmtInterval(s.interval_seconds)}`, `Every ${fmtInterval(s.interval_seconds)}`) }),
+              /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-runs", children: sdk.T(`已触发 ${s.runs} 次`, `${s.runs} run(s)`) })
+            ] }) }),
+            /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-card-actions", children: [
+              /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", disabled: busy, onClick: () => void post("schedule", { action: "toggle", id: s.id, enabled: !s.enabled }), children: s.enabled ? sdk.T("停用", "Pause") : sdk.T("启用", "Enable") }),
+              /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "danger", disabled: busy, onClick: () => void post("schedule", { action: "remove", id: s.id }), children: sdk.T("删除", "Delete") })
+            ] })
+          ] }),
+          /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-schedule-prompt", children: s.prompt })
+        ] }, s.id))
+      ] }) : null
+    ] }) });
   }
   function TeamActivityView({ api }) {
+    var _a;
     const { state, data, sid, busy, post, openSession } = useSwarm(api);
     const [tab, setTab] = react.useState("feed");
     const position = react.useMemo(() => react.createRef(), [sid]);
@@ -592,8 +666,8 @@
           ] }),
           view.me === "boss" ? /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", role: "tab", "aria-selected": tab === "boss", className: tab === "boss" ? "active" : "", onClick: () => setTab("boss"), children: /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("老板执行过程", "Boss Log") }) }) : null,
           /* @__PURE__ */ jsxRuntime.jsxs("button", { type: "button", role: "tab", "aria-selected": tab === "schedules", className: tab === "schedules" ? "active" : "", onClick: () => setTab("schedules"), children: [
-            /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("定时巡检", "Schedules") }),
-            /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-tab-count", children: view.schedules.length })
+            /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("定时与监听", "Monitors & Schedules") }),
+            /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-tab-count", children: view.schedules.length + (((_a = view.reflections) == null ? void 0 : _a.length) || 0) })
           ] })
         ] }),
         /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-controls", children: [

@@ -16,7 +16,7 @@ type Member = {
 type ThreadInfo = { id: string; title: string; created: number; updated: number; peer_hops: number; escalated?: boolean };
 type FeedMessage = {
   id: number; thread: string; from: string; to: string; text: string;
-  kind: 'message' | 'report' | 'question' | 'answer' | 'system' | 'schedule';
+  kind: 'message' | 'report' | 'question' | 'answer' | 'system' | 'schedule' | 'reflect';
   created: number; from_session?: string; to_session?: string;
 };
 type Question = {
@@ -27,11 +27,16 @@ type Schedule = {
   id: string; title: string; prompt: string; interval_seconds: number;
   enabled: boolean; created: number; next_run?: number | null; last_run?: number | null; runs: number;
 };
+type Reflection = {
+  id: string; title: string; status: string; interval: number; once?: boolean;
+  triggers: number; target?: string; thread?: string; instruction?: string;
+  created?: number; expires?: number | null; triggered?: number; error?: string;
+};
 type View = {
   id: string; me: string; my_thread?: string | null; enabled: boolean; paused: boolean; workspace: string;
   boss: { session: string; status: string; runs: number; error?: string; pending: number };
   members: Member[]; threads: ThreadInfo[]; messages: FeedMessage[]; total_messages: number;
-  questions: Question[]; schedules: Schedule[];
+  questions: Question[]; schedules: Schedule[]; reflections?: Reflection[];
 };
 type SwarmState = {
   enabled: string[]; members: Record<string, { swarm: string; name: string; thread?: string }>;
@@ -140,6 +145,28 @@ const STATUS_LABEL: Record<string, [string, string]> = {
   recovering: ['重试中', 'Retrying'],
   idle: ['空闲', 'Idle'],
   error: ['出错', 'Error'],
+};
+const REFLECT_STATUS_LABEL: Record<string, [string, string]> = {
+  starting: ['启动中', 'Starting'],
+  sleeping: ['守望中', 'Watching'],
+  pending: ['已触发', 'Triggered'],
+  submitting: ['唤醒中', 'Waking'],
+  waiting: ['处理中', 'Handling'],
+  callback: ['回调中', 'Callback'],
+  done: ['已完成', 'Done'],
+  stopped: ['已停止', 'Stopped'],
+  error: ['出错', 'Error'],
+  interrupted: ['已中断', 'Interrupted'],
+};
+const reflectStatusText = (s?: string) => {
+  const pair = REFLECT_STATUS_LABEL[s || 'sleeping'];
+  return pair ? T(pair[0], pair[1]) : (s || '');
+};
+const reflectDotClass = (s?: string) => {
+  if (s === 'sleeping' || s === 'starting') return 'running';
+  if (s === 'pending' || s === 'submitting' || s === 'waiting' || s === 'callback') return 'queued';
+  if (s === 'error' || s === 'interrupted') return 'error';
+  return 'idle';
 };
 const statusText = (s?: string) => {
   const pair = STATUS_LABEL[s || 'idle'];
@@ -337,7 +364,8 @@ function ComposerTop({ api }: { api: PluginAPI }) {
   const pendingQuestions = (view.questions || []).filter(q => q.status === 'pending');
   const runningWorkers = view.members.reduce((sum, m) => sum + (m.running_threads || 0), 0);
   const anyRunning = runningWorkers > 0 || view.boss.status === 'running';
-  const latest = [...(view.messages || [])].reverse().find(m => m.kind === 'message' || m.kind === 'schedule');
+  const reflectCount = (view.reflections || []).length;
+  const latest = [...(view.messages || [])].reverse().find(m => m.kind === 'message' || m.kind === 'schedule' || m.kind === 'reflect');
 
   return (
     <div className="gah-sw-top">
@@ -357,6 +385,7 @@ function ComposerTop({ api }: { api: PluginAPI }) {
         <span className="gah-sw-strip-meta">
           {T(`${view.members.length} 名员工`, `${view.members.length} member(s)`)}
           {runningWorkers > 0 ? T(` · ${runningWorkers} 干活中`, ` · ${runningWorkers} active`) : ''}
+          {reflectCount > 0 ? T(` · ${reflectCount} 个监听`, ` · ${reflectCount} monitor(s)`) : ''}
           {view.total_messages > 0 ? T(` · ${view.total_messages} 条动态`, ` · ${view.total_messages} msgs`) : ''}
         </span>
         {latest ? (
@@ -448,6 +477,7 @@ function ActivityFeed({ view, openSession }: { view: View; openSession: (id: str
       case 'question': return <span className="gah-sw-badge warn">{T('请示', 'Question')}</span>;
       case 'answer': return <span className="gah-sw-badge info">{T('答复', 'Answer')}</span>;
       case 'schedule': return <span className="gah-sw-badge info">{T('定时', 'Schedule')}</span>;
+      case 'reflect': return <span className="gah-sw-badge reflect">{T('监听', 'Reflect')}</span>;
       case 'system': return <span className="gah-sw-badge muted">{T('动态', 'System')}</span>;
       default: return null;
     }
@@ -703,42 +733,96 @@ function SchedulesPanel({ view, busy, post }: {
   view: View; busy: boolean;
   post: <T = unknown>(path: string, body?: Record<string, unknown>) => Promise<T | null>;
 }) {
-  if (!view.schedules.length) {
+  const reflections = view.reflections || [];
+  const schedules = view.schedules || [];
+  if (!reflections.length && !schedules.length) {
     return (
       <div className="gah-sw-pane">
         <div className="gah-sw-empty">
-          <b>{T('暂无定时巡检', 'No recurring schedules')}</b>
-          <span>{T('老板可按业务需要自行设定定时巡检或定期复盘。', 'The Boss can set self-driving schedules for periodic check-ins or retrospectives.')}</span>
+          <b>{T('暂无事件监听与定时巡检', 'No event monitors or schedules')}</b>
+          <span>{T('老板可通过事件监听（零 token 守望外部条件，命中才唤醒）或定时巡检（固定周期复盘）驱动团队自动运转。', 'The Boss can register zero-token event monitors (swarm_reflect) or recurring schedules (swarm_schedule) to keep the team self-driving.')}</span>
         </div>
       </div>
     );
   }
+  const showSections = reflections.length > 0 && schedules.length > 0;
   return (
     <div className="gah-sw-pane">
       <div className="gah-sw-schedules">
-        {view.schedules.map(s => (
-          <div key={s.id} className={`gah-sw-card${s.enabled ? '' : ' disabled'}`}>
-            <div className="gah-sw-card-head">
-              <span className={`gah-sw-dot ${s.enabled ? 'running' : 'idle'}`} />
-              <div className="gah-sw-card-title">
-                <div className="gah-sw-card-name">
-                  <strong>{s.title}</strong>
-                  <span className="gah-sw-badge info">{T(`每 ${fmtInterval(s.interval_seconds)}`, `Every ${fmtInterval(s.interval_seconds)}`)}</span>
-                  <span className="gah-sw-runs">{T(`已触发 ${s.runs} 次`, `${s.runs} run(s)`)}</span>
+        {reflections.length ? (
+          <>
+            {showSections ? (
+              <div className="gah-sw-sec-head">
+                <span>{T('事件监听 (Reflect)', 'Event Monitors (Reflect)')}</span>
+                <small>{reflections.length}</small>
+              </div>
+            ) : null}
+            {reflections.map(r => (
+              <div key={r.id} className="gah-sw-card" data-reflect={r.id}>
+                <div className="gah-sw-card-head">
+                  <span className={`gah-sw-dot ${reflectDotClass(r.status)}`} />
+                  <div className="gah-sw-card-title">
+                    <div className="gah-sw-card-name">
+                      <strong>{r.title}</strong>
+                      <span className="gah-sw-badge reflect">{T('事件监听', 'Reflect')}</span>
+                      <span className="gah-sw-meta-pill">→ {actorLabel(r.target || 'boss')}</span>
+                      {r.thread && r.thread !== 'main' ? <span className="gah-sw-thread-chip">#{r.thread}</span> : null}
+                    </div>
+                    <div className="gah-sw-boss-meta">
+                      <span className="gah-sw-runs">{reflectStatusText(r.status)}</span>
+                      <span className="gah-sw-runs">{T(`每 ${fmtInterval(r.interval || 5)} 检查`, `Check every ${fmtInterval(r.interval || 5)}`)}</span>
+                      <span className="gah-sw-runs">{T(`已触发 ${r.triggers || 0} 次`, `${r.triggers || 0} trigger(s)`)}</span>
+                      {r.once ? <span className="gah-sw-meta-pill">{T('单次', 'Once')}</span> : null}
+                      {!r.expires ? <span className="gah-sw-meta-pill">{T('长期', 'Permanent')}</span> : null}
+                      <span className="gah-sw-qid">{r.id}</span>
+                    </div>
+                  </div>
+                  <div className="gah-sw-card-actions">
+                    <button type="button" className="danger" disabled={busy} onClick={() => void post('reflect', { action: 'stop', reflect_id: r.id })}>
+                      {T('停止', 'Stop')}
+                    </button>
+                  </div>
                 </div>
+                {r.instruction ? <div className="gah-sw-schedule-prompt">{r.instruction}</div> : null}
+                {r.error ? <div className="gah-sw-err">{r.error}</div> : null}
               </div>
-              <div className="gah-sw-card-actions">
-                <button type="button" disabled={busy} onClick={() => void post('schedule', { action: 'toggle', id: s.id, enabled: !s.enabled })}>
-                  {s.enabled ? T('停用', 'Pause') : T('启用', 'Enable')}
-                </button>
-                <button type="button" className="danger" disabled={busy} onClick={() => void post('schedule', { action: 'remove', id: s.id })}>
-                  {T('删除', 'Delete')}
-                </button>
+            ))}
+          </>
+        ) : null}
+
+        {schedules.length ? (
+          <>
+            {showSections ? (
+              <div className="gah-sw-sec-head">
+                <span>{T('定时巡检 (Schedule)', 'Recurring Schedules')}</span>
+                <small>{schedules.length}</small>
               </div>
-            </div>
-            <div className="gah-sw-schedule-prompt">{s.prompt}</div>
-          </div>
-        ))}
+            ) : null}
+            {schedules.map(s => (
+              <div key={s.id} className={`gah-sw-card${s.enabled ? '' : ' disabled'}`}>
+                <div className="gah-sw-card-head">
+                  <span className={`gah-sw-dot ${s.enabled ? 'running' : 'idle'}`} />
+                  <div className="gah-sw-card-title">
+                    <div className="gah-sw-card-name">
+                      <strong>{s.title}</strong>
+                      <span className="gah-sw-badge info">{T(`每 ${fmtInterval(s.interval_seconds)}`, `Every ${fmtInterval(s.interval_seconds)}`)}</span>
+                      <span className="gah-sw-runs">{T(`已触发 ${s.runs} 次`, `${s.runs} run(s)`)}</span>
+                    </div>
+                  </div>
+                  <div className="gah-sw-card-actions">
+                    <button type="button" disabled={busy} onClick={() => void post('schedule', { action: 'toggle', id: s.id, enabled: !s.enabled })}>
+                      {s.enabled ? T('停用', 'Pause') : T('启用', 'Enable')}
+                    </button>
+                    <button type="button" className="danger" disabled={busy} onClick={() => void post('schedule', { action: 'remove', id: s.id })}>
+                      {T('删除', 'Delete')}
+                    </button>
+                  </div>
+                </div>
+                <div className="gah-sw-schedule-prompt">{s.prompt}</div>
+              </div>
+            ))}
+          </>
+        ) : null}
       </div>
     </div>
   );
@@ -777,8 +861,8 @@ function TeamActivityView({ api }: { api: PluginAPI }) {
                 </button>
               ) : null}
               <button type="button" role="tab" aria-selected={tab === 'schedules'} className={tab === 'schedules' ? 'active' : ''} onClick={() => setTab('schedules')}>
-                <span>{T('定时巡检', 'Schedules')}</span>
-                <span className="gah-sw-tab-count">{view.schedules.length}</span>
+                <span>{T('定时与监听', 'Monitors & Schedules')}</span>
+                <span className="gah-sw-tab-count">{view.schedules.length + (view.reflections?.length || 0)}</span>
               </button>
             </div>
             <div className="gah-sw-controls">

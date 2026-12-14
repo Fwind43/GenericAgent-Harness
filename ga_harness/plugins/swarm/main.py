@@ -30,6 +30,7 @@ from ga_harness.worker import EMPTY_REPLY, LLM_FAILED
 log = logging.getLogger(__name__)
 HERE = Path(__file__).resolve().parent
 SOURCE = "swarm"
+REFLECT_SOURCE = "conductor-reflect"
 BOSS = "boss"
 RESERVED = {BOSS, "coordinator", "all", "user", "system", "here", "everyone"}
 FORBIDDEN_NAME = re.compile(r'[\s/\\:*?"<>|@]')
@@ -116,10 +117,11 @@ class Store:
             raw = {}
         if raw.get("version") == 2 and isinstance(raw.get("teams"), dict):
             self.data = raw
+            self.data.setdefault("reflections", {})
         else:
             # Retire v1 board swarms without deleting their history.
             legacy = raw.get("swarms") if isinstance(raw.get("swarms"), dict) else {}
-            self.data = {"version": 2, "teams": {}}
+            self.data = {"version": 2, "teams": {}, "reflections": {}}
             if legacy:
                 self.data["legacy_v1_swarms"] = legacy
 
@@ -185,8 +187,11 @@ def apply(ctx, config):
     stop = threading.Event()
     store = Store(_store_path(sessions))
     teams = store.data["teams"]  # boss_session_id -> team
+    reflections_data = store.data.setdefault("reflections", {})
     settings = {k: _num(config, k) for k in DEFAULTS}
     fallback_root = store.path.with_name("swarm-teams")
+    ReflectionsCls = ctx.get("conductor.reflect") if ctx.has("conductor.reflect") else None
+    reflections = None
 
     # Normalize persisted state on startup (clean up crashed starting states).
     for team in teams.values():
@@ -546,6 +551,8 @@ def apply(ctx, config):
             tag = f"[thread:{m['thread']}]" if m.get("thread") else ""
             if m["kind"] == "schedule":
                 lines.append(f"#{m['id']} [Schedule] {m['text']}")
+            elif m["kind"] == "reflect":
+                lines.append(f"#{m['id']} [Event Reflect] {tag}\n{m['text']}")
             elif m["kind"] == "answer":
                 lines.append(f"#{m['id']} [User Answer] {m['text']}")
             elif m["kind"] == "system":
@@ -566,8 +573,36 @@ def apply(ctx, config):
         )
         return head + "\n\n" + "\n\n".join(lines) + "\n" + tail
 
-    def _discard_assignment(slot):
-        slot.pop("assignment", None)
+    def _last_reply(sid):
+        try:
+            rec = sessions.get(sid) or {}
+            for msg in reversed(rec.get("messages") or []):
+                if msg.get("role") == "assistant":
+                    text = (msg.get("text") or "").strip()
+                    if not text:
+                        for turn in reversed(msg.get("turns") or []):
+                            reply = (turn.get("reply") or "").strip()
+                            if reply:
+                                text = reply
+                                break
+                    if text:
+                        return text[:20000]
+        except Exception:
+            pass
+        return ""
+
+    def _fail_unsubmitted_reflects(rids, reason):
+        if not rids or reflections is None:
+            return
+        for rid in rids:
+            item = reflections.records.get(rid)
+            if item is not None and (item.get("status") == "submitting" or item.get("notify_error") == "submitting"):
+                reflections.failed(item, reason, 0, 0)
+
+    def _discard_assignment(slot, *, fail_reason="assignment discarded"):
+        job = slot.pop("assignment", None)
+        if job and job.get("reflect_ids"):
+            _fail_unsubmitted_reflects(job["reflect_ids"], fail_reason)
         if slot.get("status") == "recovering":
             slot["status"] = "idle"
 
@@ -597,6 +632,8 @@ def apply(ctx, config):
     def _settle(team, actor, thread_id, slot, record):
         status = record.get("status") or "done"
         error = record.get("error") or ""
+        finished_run_id = record.get("id") or slot.get("run_id")
+        run_reflects = list(slot.pop("run_reflects", None) or [])
         slot.update(
             status="idle",
             run_id=None,
@@ -611,7 +648,10 @@ def apply(ctx, config):
         if retryable and slot.get("assignment") and team.get("enabled") and not team.get("paused"):
             _retry(team, actor, thread_id, slot, new_request=True)
         else:
-            _discard_assignment(slot)
+            _discard_assignment(slot, fail_reason=error or status)
+            if run_reflects and reflections is not None and finished_run_id:
+                reply = _last_reply(slot["session"])
+                reflections.finished(team["id"], finished_run_id, {**record, "source": REFLECT_SOURCE}, reply)
             if status == "error" and actor != BOSS and error:
                 note = _add_message(
                     team, "system", BOSS,
@@ -627,11 +667,13 @@ def apply(ctx, config):
             if not msg_ids:
                 return None
             slot["pending_inbox"] = []
+            reflect_ids = list(slot.pop("pending_reflects", None) or [])
             job = slot["assignment"] = {
                 "msg_ids": msg_ids,
                 "text": _wake_text(team, actor, thread_id, msg_ids),
                 "request_id": uuid.uuid4().hex,
                 "retries": 0,
+                "reflect_ids": reflect_ids,
             }
         slot["status"] = "starting"
         store.save()
@@ -678,6 +720,14 @@ def apply(ctx, config):
         with lock:
             cancelled = slot.get("assignment") is not job
             now = time.time()
+            reflect_ids = list(job.get("reflect_ids") or [])
+            if reflect_ids and reflections is not None:
+                job["reflect_ids"] = []
+                for rid in reflect_ids:
+                    item = reflections.records.get(rid)
+                    if item is not None:
+                        reflections.submitted(item, record["id"])
+                slot["run_reflects"] = reflect_ids
             slot.update(
                 status="running",
                 run_id=record["id"],
@@ -822,11 +872,60 @@ def apply(ctx, config):
         if dirty:
             _publish()
 
+    def _drain_reflections():
+        if reflections is None or reflections.closed:
+            return
+        dirty = False
+        with lock:
+            for team in teams.values():
+                if not team.get("enabled") or team.get("paused"):
+                    continue
+                item = reflections.ready(team["id"])
+                if item is None:
+                    continue
+                is_err = item.get("notify_error") == "pending"
+                tid = "main" if is_err else (item.get("thread") or "main")
+                wanted = BOSS if is_err else (item.get("target") or BOSS)
+                target = BOSS
+                target_slot = team["boss"]
+                if wanted != BOSS:
+                    member = team["members"].get(wanted)
+                    if member is not None and not member.get("removed"):
+                        _ensure_thread(team, tid)
+                        target_slot = _ensure_employee_slot(team, member, tid)
+                        target = member["name"]
+                if (target_slot.get("status") in ("running", "starting")
+                        or target_slot.get("assignment") is not None
+                        or _busy(target_slot["session"])):
+                    continue
+                raw_text = reflections.claim(item)
+                if raw_text.startswith("[Conductor event"):
+                    raw_text = "[Swarm reflect" + raw_text[len("[Conductor event"):]
+                note = _add_message(
+                    team, "system", target,
+                    raw_text,
+                    thread=tid, kind="reflect", to_session=target_slot["session"],
+                )
+                target_slot["pending_inbox"].append(note["id"])
+                target_slot.setdefault("pending_reflects", []).append(item["id"])
+                dirty = True
+        if dirty:
+            _publish()
+
+    def _wake_from_reflect(_parent):
+        if stop.is_set():
+            return
+        def _go():
+            _drain_reflections()
+            _pump()
+        threading.Thread(target=_go, daemon=True, name="swarm-reflect-wake").start()
+
     def _monitor():
         while not stop.wait(2.0):
             try:
                 _reconcile()
                 _check_schedules_and_stalls()
+                _drain_reflections()
                 _pump()
             except Exception:
                 log.warning("swarm: monitor failed", exc_info=True)
@@ -911,9 +1010,14 @@ def apply(ctx, config):
                         except Exception:
                             pass
                     _ensure_team_files(team)
+                elif reflections is not None:
+                    reflections.stop_parent(sid, "Swarm mode turned off")
         _publish()
         if enabled:
-            threading.Thread(target=_pump, daemon=True, name="swarm-pump").start()
+            def _go():
+                _drain_reflections()
+                _pump()
+            threading.Thread(target=_go, daemon=True, name="swarm-pump").start()
         return {"enabled": enabled}
 
     def pause(body):
@@ -926,7 +1030,10 @@ def apply(ctx, config):
             team["paused"] = paused
         _publish()
         if not paused:
-            threading.Thread(target=_pump, daemon=True, name="swarm-pump").start()
+            def _go():
+                _drain_reflections()
+                _pump()
+            threading.Thread(target=_go, daemon=True, name="swarm-pump").start()
         return {"paused": paused}
 
     def role_info(body):
@@ -962,6 +1069,12 @@ def apply(ctx, config):
                     {"id": s["id"], "title": s["title"], "interval_seconds": s["interval_seconds"],
                      "enabled": s.get("enabled", True)}
                     for s in team.get("schedules") or []
+                ]
+                base["reflections"] = [
+                    {"id": r["id"], "title": r.get("title", ""), "target": r.get("target") or BOSS,
+                     "thread": r.get("thread") or "main", "interval": r.get("interval", 5),
+                     "status": r.get("status", ""), "triggers": r.get("triggers", 0)}
+                    for r in (reflections.listing(team["id"]) if reflections is not None else [])
                 ]
                 base["pending_questions"] = [
                     {"id": q["id"], "question": q["question"]}
@@ -1082,6 +1195,10 @@ def apply(ctx, config):
                 if slot.get("status") == "running" and slot.get("run_id"):
                     to_cancel.append(slot["run_id"])
                 slot["status"] = "idle"
+            if reflections is not None:
+                for item in reflections.records.values():
+                    if item.get("parent") == team["id"] and item.get("target") == member["name"]:
+                        item["target"] = BOSS
             _add_message(team, BOSS, "system", f"Removed employee {member['name']}",
                          thread="main", kind="system", from_session=team["id"])
         for rid in to_cancel:
@@ -1287,6 +1404,74 @@ def apply(ctx, config):
         _publish()
         return {"ok": True, "schedules": list(team["schedules"])}
 
+    def reflect_op(body):
+        if reflections is None:
+            raise RuntimeError("event reflection is unavailable: enable the conductor-reflect plugin")
+        sid = _sid(body)
+        action = (body.get("action") or "list").strip().lower()
+        with lock:
+            team, actor, _, _ = _locate_any(sid)
+            if team is None:
+                raise ValueError("no swarm found for this session")
+            if body.get("_rpc") and (not team.get("enabled") or actor != BOSS):
+                raise RuntimeError("only the boss can manage event monitors")
+            team_id = team["id"]
+            if action == "list":
+                return {"reflections": reflections.listing(team_id)}
+            if action == "start":
+                raw_to = body.get("to")
+                if raw_to is None or not str(raw_to).strip() or str(raw_to).strip().lower() in (BOSS, "coordinator"):
+                    target = BOSS
+                else:
+                    member = _resolve_member(team, str(raw_to))
+                    if member is None:
+                        raise ValueError(f"unknown employee {raw_to!r}")
+                    target = member["name"]
+                raw_thread = body.get("thread")
+                tid = _clean_thread(raw_thread) if (raw_thread is not None and str(raw_thread).strip()) else "main"
+            elif action != "stop":
+                raise ValueError("action must be start, list or stop")
+
+        if action == "start":
+            op_body = {
+                k: v for k, v in body.items()
+                if k not in ("_rpc", "op", "to", "thread")
+            }
+            op_body["session_id"] = team_id
+            result = reflections.operation(op_body)
+            with lock:
+                team = teams.get(team_id)
+                rec = reflections.records.get(result["id"])
+                if rec is not None:
+                    rec["target"] = target
+                    rec["thread"] = tid
+                if team is not None:
+                    _ensure_thread(team, tid)
+                    _add_message(
+                        team, BOSS, "system",
+                        f"Started monitor {result['id']}: {result['title']} (→ {target})",
+                        thread=tid, kind="system", from_session=team_id,
+                    )
+            result = {**result, "target": target, "thread": tid}
+        else:
+            op_body = {
+                "session_id": team_id,
+                "action": "stop",
+                "reflect_id": body.get("reflect_id") or body.get("id"),
+            }
+            result = reflections.operation(op_body)
+            with lock:
+                team = teams.get(team_id)
+                if team is not None:
+                    label = f"{result.get('id') or op_body['reflect_id']}: {result.get('title') or ''}".strip(": ")
+                    _add_message(
+                        team, BOSS, "system",
+                        f"Stopped monitor {label}",
+                        thread="main", kind="system", from_session=team_id,
+                    )
+        _publish()
+        return result
+
     def roster_op(body):
         sid = _sid(body)
         team, _, _, _ = _require_team(sid)
@@ -1305,6 +1490,7 @@ def apply(ctx, config):
                 "recent_messages": team["messages"][-limit:],
                 "pending_questions": [q for q in team["questions"] if q.get("status") == "pending"],
                 "schedules": list(team["schedules"]),
+                "reflections": reflections.listing(team["id"]) if reflections is not None else [],
             }
 
     def inspect_member(body):
@@ -1425,6 +1611,7 @@ def apply(ctx, config):
         "report": report_to_user,
         "ask_user": ask_user,
         "schedule": lambda b: schedule_op({**b, "_rpc": True}),
+        "reflect": lambda b: reflect_op({**b, "_rpc": True}),
         "inspect": inspect_member,
         "cancel": lambda b: cancel_member({**b, "_rpc": True}),
         "models": models_catalog,
@@ -1493,7 +1680,10 @@ def apply(ctx, config):
                             wake = True
             if wake:
                 _publish()
-                threading.Thread(target=_pump, daemon=True, name="swarm-pump").start()
+                def _go():
+                    _drain_reflections()
+                    _pump()
+                threading.Thread(target=_go, daemon=True, name="swarm-pump").start()
         except Exception:
             log.warning("swarm: on_finished failed", exc_info=True)
         return nxt(data) if nxt else None
@@ -1540,6 +1730,7 @@ def apply(ctx, config):
                         "total_messages": team.get("msg_seq", 0),
                         "questions": list(team.get("questions") or []),
                         "schedules": list(team.get("schedules") or []),
+                        "reflections": reflections.listing(team["id"]) if reflections is not None else [],
                     }
                 member_sessions = {}
                 for t in teams.values():
@@ -1582,6 +1773,15 @@ def apply(ctx, config):
         sessions.cascades.append(_cascade)
         ctx.scope.add(lambda: sessions.cascades.remove(_cascade) if _cascade in sessions.cascades else None)
 
+    if ReflectionsCls is not None:
+        reflections = ReflectionsCls(
+            reflections_data,
+            store.path.parent / "swarm-reflect",
+            lock,
+            _publish,
+            _wake_from_reflect,
+        )
+
     store.save()
     ctx.scope.add(runs.register_rpc("swarm", rpc))
     ctx.scope.add(runs.register_worker_plugin("swarm-worker"))
@@ -1591,6 +1791,11 @@ def apply(ctx, config):
     ctx.on("run.finished", on_finished)
     ctx.on("run.event", on_event)
     _reconcile()
+    if reflections is not None:
+        def _reflect_allowed(parent_sid):
+            with lock:
+                return bool((teams.get(parent_sid) or {}).get("enabled"))
+        reflections.resume(allow=_reflect_allowed)
 
     def is_enabled(sid):
         with lock:
@@ -1633,6 +1838,7 @@ def apply(ctx, config):
             ("POST", "pause"): _route(pause),
             ("POST", "answer"): _route(answer_question),
             ("POST", "schedule"): _route(schedule_op),
+            ("POST", "reflect"): _route(reflect_op),
             ("POST", "model"): _route(web_set_model),
             ("POST", "models"): _route(models_catalog),
             ("POST", "cancel"): _route(cancel_member),
@@ -1645,6 +1851,8 @@ def apply(ctx, config):
 
     def close():
         stop.set()
+        if reflections is not None:
+            reflections.close()
         with lock:
             store.save()
 

@@ -81,6 +81,14 @@ def _mock_swarm_snapshot(sid: str) -> dict:
                     "interval_seconds": 7200, "enabled": True, "created": 1700000000, "runs": 2,
                 }
             ],
+            "reflections": [
+                {
+                    "id": "ref-123456", "title": "盯新直播开播", "status": "sleeping",
+                    "interval": 30, "once": False, "triggers": 1,
+                    "target": "下载员", "thread": "0614-live",
+                    "instruction": "检测到开播立即开始录制", "expires": None,
+                }
+            ],
         },
     }
 
@@ -91,6 +99,7 @@ def test_boss_chat_hides_bg_wakes_and_team_activity_shows_peer_feed(output_app, 
     sid = fe.sessions.current(light=True)["id"]
     answered = []
     model_updates = []
+    reflect_ops = []
 
     fe.web.register(
         "swarm",
@@ -104,6 +113,7 @@ def test_boss_chat_hides_bg_wakes_and_team_activity_shows_peer_feed(output_app, 
                 "acp_agents": [],
             }),
             ("POST", "model"): lambda req: (model_updates.append(req.get("body") or {}), (200, {"ok": True}))[1],
+            ("POST", "reflect"): lambda req: (reflect_ops.append(req.get("body") or {}), (200, {"ok": True}))[1],
             ("POST", "answer"): lambda req: (answered.append(req.get("body") or {}), (200, {"ok": True}))[1],
             ("POST", "pause"): lambda req: (200, {"paused": True}),
         },
@@ -175,8 +185,13 @@ def test_boss_chat_hides_bg_wakes_and_team_activity_shows_peer_feed(output_app, 
         page.wait_for_timeout(150)
         assert model_updates and model_updates[0]["name"] == "剪辑师" and model_updates[0]["effort"] == "xhigh"
 
-        page.get_by_role("tab", name="定时巡检").click()
-        assert "每2小时巡检" in page.locator(".gah-sw-schedules").inner_text()
+        page.get_by_role("tab", name="定时与监听").click()
+        sched_text = page.locator(".gah-sw-schedules").inner_text()
+        assert "每2小时巡检" in sched_text
+        assert "盯新直播开播" in sched_text and "下载员" in sched_text
+        page.locator(".gah-sw-card[data-reflect='ref-123456'] button", has_text="停止").click()
+        page.wait_for_timeout(150)
+        assert reflect_ops and reflect_ops[0]["action"] == "stop" and reflect_ops[0]["reflect_id"] == "ref-123456"
         assert not errors, errors
     finally:
         page.close()

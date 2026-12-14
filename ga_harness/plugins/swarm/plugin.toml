@@ -1,7 +1,7 @@
 name = "swarm"
 category = "extension"
 entry = "main:apply"
-description = "Swarm mode: recruit a boss session that hires employees, delegates work, schedules check-ins, and lets teammates collaborate directly."
-description_zh = "蜂群模式：本会话作为老板，自行招募员工、派发任务、设定定时巡检，员工之间可直接点对点协作交接。"
-inject = ["web.host", "runs", "sessions", "models?", "acp.agents?"]
+description = "Swarm mode: recruit a boss session that hires employees, delegates work, schedules check-ins, watches external events via reflect, and lets teammates collaborate directly."
+description_zh = "蜂群模式：本会话作为老板，自行招募员工、派发任务、设定定时巡检与事件监听，员工之间可直接点对点协作交接。"
+inject = ["web.host", "runs", "sessions", "models?", "acp.agents?", "conductor.reflect?"]
 provides = ["swarm.mode", "swarm.attention"]

@@ -17,6 +17,7 @@ from ga_harness.worker import EMPTY_REPLY, LLM_FAILED
 ROOT = Path(__file__).resolve().parent.parent
 SWARM_MAIN = ROOT / "ga_harness" / "plugins" / "swarm" / "main.py"
 SWARM_WORKER = ROOT / "ga_harness" / "plugins" / "swarm-worker" / "main.py"
+REFLECT_MOD = ROOT / "ga_harness" / "plugins" / "conductor-reflect" / "reflections.py"
 
 
 def _load(name, path):
@@ -28,6 +29,7 @@ def _load(name, path):
 
 swarm_mod = _load("gah_swarm_boss_test_host", SWARM_MAIN)
 worker_mod = _load("gah_swarm_boss_test_worker", SWARM_WORKER)
+reflect_mod = _load("gah_swarm_reflect_test_mod", REFLECT_MOD)
 
 
 class FakeRuns:
@@ -190,6 +192,7 @@ def env(tmp_path):
         "sessions": sessions,
         "models": models_service,
         "acp.agents": acp_service,
+        "conductor.reflect": reflect_mod.Reflections,
     })
     swarm_mod.apply(ctx, {"max_peer_hops": 3, "stall_warn": 10})
     yield SimpleNamespace(
@@ -397,7 +400,7 @@ def test_worker_plugin_roles_bridge_and_end_turn_guards(monkeypatch):
     })
     bridge_b = ctx_b.get("swarm.bridge")
     assert bridge_b.role() == "boss"
-    assert "swarm_hire" in tools_b and "swarm_report" in tools_b and "swarm_schedule" in tools_b
+    assert "swarm_hire" in tools_b and "swarm_report" in tools_b and "swarm_schedule" in tools_b and "swarm_reflect" in tools_b
     assert "swarm_end_turn" not in [s["function"]["name"] for s in bridge_b.tools()]
     assert "You are the Boss" in bridge_b.prompt(full=True)
 
@@ -431,3 +434,71 @@ def test_worker_plugin_roles_bridge_and_end_turn_guards(monkeypatch):
     tools_m["swarm_send"][1](None, {"to": "审片员", "message": "剪好了"}, SimpleNamespace(content="", tool_calls=[1]))
     m2 = tools_m["swarm_end_turn"][1](None, {}, SimpleNamespace(content="", tool_calls=[1]))
     assert m2.next_prompt is None
+
+
+def test_swarm_reflect_wakes_target_employee_and_runs_on_done(env, tmp_path):
+    rpc = env.rpc
+    boss_id = env.boss_id
+    env.ctx.get("swarm.mode").toggle(boss_id, True)
+    rpc({"op": "hire", "session_id": boss_id, "name": "editor", "role": "剪辑师", "sop": "处理新成片"})
+
+    flag = tmp_path / "new_clip.flag"
+    done_marker = tmp_path / "on_done.txt"
+    code = (
+        "from pathlib import Path\n"
+        "INTERVAL = 1\n"
+        "ONCE = True\n"
+        f"FLAG = Path({str(flag)!r})\n"
+        f"DONE = Path({str(done_marker)!r})\n"
+        "def check():\n"
+        "    if FLAG.exists():\n"
+        "        return 'New clip ready: ' + FLAG.read_text(encoding='utf-8').strip()\n"
+        "    return None\n"
+        "def on_done(result):\n"
+        "    DONE.write_text('cb:' + (result or 'ok'), encoding='utf-8')\n"
+    )
+    started = rpc({
+        "op": "reflect", "session_id": boss_id, "action": "start",
+        "title": "盯新成片", "to": "editor", "thread": "clip-watch",
+        "instruction": "复核并精剪该新素材", "code": code,
+    })
+    assert started["id"].startswith("ref-")
+    assert started["target"] == "editor" and started["thread"] == "clip-watch"
+
+    # Snapshot exposes the active monitor
+    snap = env.ctx.emit("web.snapshot", {"session_id": boss_id})
+    assert len(snap["swarm"]["view"]["reflections"]) == 1
+    assert snap["swarm"]["view"]["reflections"][0]["target"] == "editor"
+
+    # Before condition is met: zero LLM runs started
+    time.sleep(0.2)
+    assert len(env.runs.started) == 0
+
+    # Trigger external condition -> directly wakes editor (not boss!)
+    flag.write_text("review/clip_01.mp4", encoding="utf-8")
+    assert _wait_until(lambda: len(env.runs.started) == 1, timeout=6.0)
+    run = env.runs.started[0]
+    assert run["session_id"] != boss_id
+    assert "review/clip_01.mp4" in run["text"]
+    assert "复核并精剪该新素材" in run["text"]
+
+    # Feed recorded a 'reflect' message addressed to editor
+    snap2 = env.ctx.emit("web.snapshot", {"session_id": boss_id})
+    reflect_msgs = [m for m in snap2["swarm"]["view"]["messages"] if m["kind"] == "reflect"]
+    assert len(reflect_msgs) == 1 and reflect_msgs[0]["to"] == "editor"
+
+    # Finishing the employee run delivers result to on_done() and finishes the ONCE monitor
+    env.runs.finish(env.ctx, run["id"], status="done")
+    assert _wait_until(lambda: done_marker.exists(), timeout=6.0)
+    assert done_marker.read_text(encoding="utf-8").startswith("cb:")
+    assert _wait_until(
+        lambda: len(env.ctx.emit("web.snapshot", {"session_id": boss_id})["swarm"]["view"]["reflections"]) == 0,
+        timeout=6.0,
+    )
+
+    # Persistent monitor can be stopped from web route
+    code2 = "INTERVAL = 60\ndef check():\n    return None\n"
+    m2 = rpc({"op": "reflect", "session_id": boss_id, "action": "start", "title": "常驻守望", "code": code2, "lifetime": 0})
+    st, res = env.routes[("POST", "reflect")]({"body": {"session_id": boss_id, "action": "stop", "reflect_id": m2["id"]}})
+    assert st == 200 and res["status"] == "stopped"
+    assert env.ctx.emit("web.snapshot", {"session_id": boss_id})["swarm"]["view"]["reflections"] == []
