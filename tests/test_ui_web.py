@@ -644,3 +644,134 @@ def test_ui_web_sse_stalled_client_queue_is_bounded(tmp_path, monkeypatch):
     finally:
         off()
         rt.dispose()
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _raw(url, data=None, headers=None):
+    """Single HTTP request without following redirects; returns (status, headers, body_bytes)."""
+    opener = urllib.request.build_opener(_NoRedirect())
+    body = None if data is None else json.dumps(data).encode()
+    req = urllib.request.Request(url, data=body, headers=headers or {},
+                                 method="POST" if data is not None else "GET")
+    try:
+        with opener.open(req, timeout=5) as resp:
+            return resp.status, resp.headers, resp.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers, e.read()
+
+
+def _ensure_dist(fe, tmp_path, monkeypatch):
+    import sys
+    handler_mod = sys.modules[fe.server.RequestHandlerClass.__base__.__module__]
+    if not (handler_mod.DIST / "index.html").is_file():
+        dist = tmp_path / "dist"
+        dist.mkdir(exist_ok=True)
+        (dist / "index.html").write_text('<!doctype html><html><head></head><body><div id="root"></div></body></html>',
+                                         encoding="utf-8")
+        monkeypatch.setattr(handler_mod, "DIST", dist)
+
+
+def test_ui_web_token_cookie_uses_samesite_lax_and_preserves_security(tmp_path, monkeypatch):
+    rt, fe, off, base = _start(tmp_path)
+    _ensure_dist(fe, tmp_path, monkeypatch)
+    token = "t" * 32
+    fe.set_token(token)
+    try:
+        for entry in (f"{base}?gah_token={token}", f"{base}index.html?gah_token={token}"):
+            status, headers, body = _raw(entry)
+            assert status == 303 and body == b""
+            assert headers["Location"] == "/"
+            assert headers["Cache-Control"] == "no-store"
+            cookie = headers["Set-Cookie"]
+            assert cookie.startswith(f"{fe.cookie_name}={token};")
+            assert "Path=/" in cookie
+            assert "HttpOnly" in cookie
+            assert "SameSite=Lax" in cookie
+            assert "SameSite=Strict" not in cookie
+            assert "; Secure" not in cookie
+
+        # HTTPS reverse proxy adds Secure while keeping HttpOnly and SameSite=Lax.
+        status, headers, _ = _raw(f"{base}?gah_token={token}", headers={"X-Forwarded-Proto": "https"})
+        assert status == 303
+        assert "; Secure" in headers["Set-Cookie"]
+        assert "SameSite=Lax" in headers["Set-Cookie"]
+
+        cookie_pair = headers["Set-Cookie"].split(";", 1)[0]
+        # Presenting the cookie loads the page and slides expiry with SameSite=Lax.
+        status, headers, body = _raw(base, headers={"Cookie": cookie_pair})
+        assert status == 200 and headers["Content-Type"].startswith("text/html")
+        assert b'<div id="root">' in body
+        renewed = headers["Set-Cookie"]
+        assert "HttpOnly" in renewed and "SameSite=Lax" in renewed and "SameSite=Strict" not in renewed
+
+        # Cookie authorizes same-origin API reads/writes, while cross-origin POST stays 403.
+        assert _req(base + "api/state", headers={"Cookie": cookie_pair})[0] == 200
+        assert _req(base + "api/run", {"task": "hi"},
+                    headers={"Cookie": cookie_pair, "Origin": base.rstrip("/")})[0] == 202
+        _wait_idle_auth = None
+        for _ in range(100):
+            _, st = _req(base + "api/state", headers={"Cookie": cookie_pair})
+            if not st["running"]:
+                _wait_idle_auth = st
+                break
+            time.sleep(0.05)
+        assert _wait_idle_auth is not None
+        assert _req(base + "api/run", {"task": "evil"},
+                    headers={"Cookie": cookie_pair, "Origin": "http://evil.example"})[0] == 403
+    finally:
+        off()
+        rt.dispose()
+
+
+def test_ui_web_unauthorized_returns_html_for_pages_and_json_for_api(tmp_path):
+    rt, fe, off, base = _start(tmp_path)
+    fe.set_token("s" * 32)
+    try:
+        # Page requests (browser Accept or bare GET / and /index.html) return explanatory 401 HTML.
+        for path, hdrs in [
+            ("", {"Accept": "text/html,application/xhtml+xml,*/*;q=0.8"}),
+            ("", {}),
+            ("index.html", {}),
+            ("web/demo/panel.html", {"Accept": "text/html"}),
+        ]:
+            status, headers, body = _raw(base + path, headers=hdrs)
+            text = body.decode("utf-8")
+            assert status == 401, (path, hdrs)
+            assert headers["Content-Type"].startswith("text/html")
+            assert headers["Cache-Control"] == "no-store"
+            assert headers["X-Content-Type-Options"] == "nosniff"
+            assert headers.get("Set-Cookie") is None
+            assert '<form method="get" action="/">' in text and 'name="gah_token"' in text
+            assert '{"error": "unauthorized"}' not in text
+
+        # Invalid token shows an error hint without reflecting user input or setting a cookie.
+        bad = "wrong-token-value-123456"
+        status, headers, body = _raw(f"{base}?gah_token={bad}", headers={"Accept": "text/html"})
+        text = body.decode("utf-8")
+        assert status == 401 and headers["Content-Type"].startswith("text/html")
+        assert headers.get("Set-Cookie") is None
+        assert 'class="err"' in text and bad not in text
+
+        # API routes always return 401 JSON, even when Accept: text/html is sent.
+        for path in ("api/state", "api/ping", "api/events", "api/p/demo/ping"):
+            status, headers, body = _raw(base + path, headers={"Accept": "text/html"})
+            assert status == 401
+            assert headers["Content-Type"].startswith("application/json")
+            assert json.loads(body) == {"error": "unauthorized"}
+
+        # Explicit JSON Accept on / and all POSTs also return 401 JSON.
+        status, headers, body = _raw(base, headers={"Accept": "application/json"})
+        assert status == 401 and headers["Content-Type"].startswith("application/json")
+        assert json.loads(body) == {"error": "unauthorized"}
+
+        for path in ("api/run", ""):
+            status, headers, body = _raw(base + path, data={"task": "x"}, headers={"Accept": "text/html"})
+            assert status == 401 and headers["Content-Type"].startswith("application/json")
+            assert json.loads(body) == {"error": "unauthorized"}
+    finally:
+        off()
+        rt.dispose()

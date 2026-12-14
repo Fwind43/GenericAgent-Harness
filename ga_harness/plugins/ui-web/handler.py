@@ -22,6 +22,48 @@ from ga_harness import uploads
 DIST = Path(__file__).with_name("dist")
 UNBUILT = ("<!doctype html><meta charset=\"utf-8\"><title>GenericAgent-Harness</title>"
            "<p>Web UI is not built. Run <code>npm install</code> and <code>npm run build</code> in <code>frontend/</code>.</p>")
+
+
+def _unauthorized_html(invalid_token=False):
+    notice = (
+        '<p class="err">访问令牌无效或已过期，请核对后重试。 / The access token is invalid or expired.</p>'
+        if invalid_token else ""
+    )
+    return (
+        '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        '<meta name="color-scheme" content="light dark">'
+        '<meta name="referrer" content="no-referrer">'
+        '<title>GenericAgent-Harness — Unauthorized</title>'
+        '<style>'
+        'body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;margin:0;min-height:100vh;'
+        'display:grid;place-items:center;padding:24px;box-sizing:border-box;line-height:1.6}'
+        'main{max-width:460px;width:100%;padding:24px;border-radius:12px;'
+        'border:1px solid color-mix(in srgb,currentColor 16%,transparent)}'
+        'h1{margin:0 0 12px;font-size:1.2rem}p{margin:0 0 12px;font-size:.95rem;opacity:.9}'
+        '.err{color:#c62828;opacity:1;font-weight:500}'
+        '@media (prefers-color-scheme:dark){.err{color:#ff8a80}}'
+        'form{display:flex;flex-direction:column;gap:10px;margin-top:16px}'
+        'label{font-size:.88rem;opacity:.85}'
+        'input{font:inherit;padding:9px 11px;border-radius:8px;'
+        'border:1px solid color-mix(in srgb,currentColor 24%,transparent);background:transparent;color:inherit}'
+        'button{font:inherit;padding:9px 14px;border-radius:8px;border:0;cursor:pointer;'
+        'background:#2563eb;color:#fff;font-weight:500}'
+        'code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.9em}'
+        '</style></head><body><main>'
+        '<h1>需要访问令牌 / Authentication Required</h1>'
+        f'{notice}'
+        '<p>当前会话未授权。请使用带 <code>?gah_token=...</code> 的入口链接打开，或在下方输入访问令牌；'
+        '若在桌面端遇到此页面，请尝试重启应用。</p>'
+        '<p>This session is not authorized. Open the entry link with <code>?gah_token=...</code>, '
+        'or enter your access token below. In the desktop app, try restarting the application.</p>'
+        '<form method="get" action="/">'
+        '<label for="gah_token">访问令牌 / Access Token</label>'
+        '<input id="gah_token" name="gah_token" type="password" autocomplete="off" required '
+        'placeholder="输入 gah_token / Enter gah_token">'
+        '<button type="submit">继续 / Continue</button>'
+        '</form></main></body></html>'
+    )
 MAX_BODY = 1 << 20
 COOKIE_MAX_AGE = 30 * 24 * 3600  # login cookie lifetime; renewed on each page load
 
@@ -435,7 +477,26 @@ class _Handler(BaseHTTPRequestHandler):
     def _cookie_header(self):
         token = self.frontend.token
         secure = "; Secure" if (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower() == "https" else ""
-        return f"{self.frontend.cookie_name}={token}; Path=/; Max-Age={COOKIE_MAX_AGE}; HttpOnly; SameSite=Strict{secure}"
+        # Lax (not Strict) is required so cross-site top-level navigations into /?gah_token=...
+        # (e.g. Tauri's tauri://localhost startup page on macOS WKWebView, or external links)
+        # still send the cookie after the 303 redirect to /. State-changing POSTs stay protected
+        # by both SameSite=Lax and _same_origin(), and cross-site subrequests receive no cookie.
+        return f"{self.frontend.cookie_name}={token}; Path=/; Max-Age={COOKIE_MAX_AGE}; HttpOnly; SameSite=Lax{secure}"
+
+    def _wants_html(self, path):
+        if path.startswith("/api/"):
+            return False
+        accept = (self.headers.get("Accept") or "").lower()
+        if "text/html" in accept:
+            return True
+        return path in ("/", "/index.html") and "application/json" not in accept
+
+    def _unauthorized(self, path):
+        if not self._wants_html(path):
+            return self._json(401, {"error": "unauthorized"})
+        invalid = bool(parse_qs(urlsplit(self.path).query).get("gah_token", [""])[0])
+        return self._bytes(401, _unauthorized_html(invalid_token=invalid).encode("utf-8"),
+                           "text/html; charset=utf-8")
 
     def end_headers(self):
         if getattr(self, "_renew_cookie", False):
@@ -482,7 +543,7 @@ class _Handler(BaseHTTPRequestHandler):
         if self._enter_with_token(path):
             return
         if not self._authorized():
-            return self._json(401, {"error": "unauthorized"})
+            return self._unauthorized(path)
         if path in ("/", "/index.html"):
             # The React host and plugin client.js bundles both come from the frontend build.
             built_page = DIST / "index.html"
