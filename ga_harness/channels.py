@@ -808,7 +808,7 @@ class Hub:
         # as an ordinary chat message on every adapter, not only as progress.
         # Its tool.call/tool.result are not forwarded as progress, so the same words
         # do not also show up in a progress card.
-        if name in ("tool.call", "tool.result") and data.get("name") == "conductor_say":
+        if name in ("tool.call", "tool.result") and data.get("name") in ("conductor_say", "swarm_report"):
             args = data.get("args") if isinstance(data.get("args"), dict) else {}
             say = str(args.get("text") or "").strip() if name == "tool.call" else ""
             if not say:

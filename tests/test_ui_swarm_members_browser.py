@@ -125,7 +125,13 @@ def test_boss_chat_hides_bg_wakes_and_team_activity_shows_peer_feed(output_app, 
 
     fe.ctx.on("web.snapshot", snapshot)
 
-    # Seed a user turn + a background [Swarm] wake with swarm_report
+    long_report = (
+        "今日 3 条切片已全部完成！" + "详细说明与复核记录：" * 50
+        + " 拆台 04 与金秘书 02 完整解说稿尾段验证通过。"
+    )
+    assert len(long_report) > 450
+
+    # Seed a user turn + a background [Swarm] wake with a long (>400 chars) swarm_report
     fe.messages = [
         {"role": "user", "status": "done", "text": "组建切片组处理今天的直播"},
         {
@@ -140,7 +146,7 @@ def test_boss_chat_hides_bg_wakes_and_team_activity_shows_peer_feed(output_app, 
             "role": "assistant", "status": "done", "text": "",
             "turns": [
                 {"turn": 1, "status": "done", "reply": "internal filler that stays hidden", "tools": [
-                    {"name": "swarm_report", "args": {"text": "今日 3 条切片已全部完成！"}, "status": "done", "ok": True},
+                    {"name": "swarm_report", "args": {"text": long_report}, "status": "done", "ok": True},
                 ]},
             ],
         },
@@ -157,6 +163,7 @@ def test_boss_chat_hides_bg_wakes_and_team_activity_shows_peer_feed(output_app, 
         chat_text = page.locator("#thread").inner_text()
         assert "已经招好下载员和剪辑师" in chat_text
         assert "今日 3 条切片已全部完成！" in chat_text
+        assert "拆台 04 与金秘书 02 完整解说稿尾段验证通过。" in chat_text
         assert "internal filler that stays hidden" not in chat_text
 
         # Live status strip shows latest employee-to-employee collaboration right in main chat

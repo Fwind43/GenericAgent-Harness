@@ -76,13 +76,13 @@ PROMPT_KEYS = ("kind", "chars", "injected", "text")
 # TOOL_DATA_INLINE is sent as its first TOOL_DATA_PREVIEW characters with ``data_lazy`` and
 # ``data_chars`` (full length); arguments longer than TOOL_ARGS_INLINE are sent as a compact
 # preview (preserving receipt summary keys when a dict) with ``args_lazy`` and ``args_chars``.
-# ``/api/tool-data`` serves the rest. ask_user payloads and conductor_say speech stay whole.
+# ``/api/tool-data`` serves the rest. ask_user payloads and conductor_say/swarm_report speech stay whole.
 TOOL_DATA_INLINE = 400
 TOOL_DATA_PREVIEW = 300
 TOOL_ARGS_INLINE = 400
 TOOL_ARGS_PREVIEW = 300
 TOOL_ARGS_KEY_PREVIEW = 160
-TOOL_ARGS_FULL_NAMES = frozenset({"ask_user", "conductor_say"})
+TOOL_ARGS_FULL_NAMES = frozenset({"ask_user", "conductor_say", "swarm_report", "swarm_ask_user"})
 TOOL_ARGS_SUMMARY_KEYS = ("path", "file", "type", "cwd", "start", "count", "tabs_only", "url", "command", "query", "pattern")
 
 # When an assistant message already carries structured ``turns``, its raw ``text`` duplicates

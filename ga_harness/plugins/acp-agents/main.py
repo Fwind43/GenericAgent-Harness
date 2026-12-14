@@ -1149,7 +1149,7 @@ class Turn:
         """
         if tool.get('status') in cls.DONE:
             return True
-        if cls.tool_name(tool) == 'conductor_say':
+        if cls.tool_name(tool) in ('conductor_say', 'swarm_report'):
             args = cls.tool_args(tool)
             return isinstance(args, dict) and bool(str(args.get('text') or '').strip())
         raw = tool.get('rawInput')
