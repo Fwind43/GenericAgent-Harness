@@ -33,6 +33,37 @@
     }, [text]);
     return /* @__PURE__ */ jsxRuntime.jsx("div", { ref, className: `${className} md`.trim() });
   });
+  const FOLD_HEIGHT = 200;
+  const FeedBody = react.memo(function FeedBody2({ text }) {
+    const wrapRef = react.useRef(null);
+    const [overflows, setOverflows] = react.useState(false);
+    const [expanded, setExpanded] = react.useState(false);
+    react.useLayoutEffect(() => {
+      const el = wrapRef.current;
+      if (!el) return;
+      const measure = () => setOverflows(el.scrollHeight > FOLD_HEIGHT + 24);
+      measure();
+      if (typeof ResizeObserver !== "undefined") {
+        const ro = new ResizeObserver(measure);
+        ro.observe(el);
+        return () => ro.disconnect();
+      }
+    }, [text]);
+    const collapsed = overflows && !expanded;
+    return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: `gah-sw-msg-body-wrap${collapsed ? " is-collapsed" : ""}`, children: [
+      /* @__PURE__ */ jsxRuntime.jsx("div", { ref: wrapRef, className: "gah-sw-msg-clip", children: /* @__PURE__ */ jsxRuntime.jsx(SwarmMarkdown, { text, className: "gah-sw-msg-body" }) }),
+      overflows ? /* @__PURE__ */ jsxRuntime.jsx(
+        "button",
+        {
+          type: "button",
+          className: "gah-sw-fold-btn",
+          "aria-expanded": expanded,
+          onClick: () => setExpanded((v) => !v),
+          children: expanded ? sdk.T("收起", "Show less") : sdk.T("展开全文", "Show more")
+        }
+      ) : null
+    ] });
+  });
   const STATUS_LABEL = {
     running: ["运行中", "Running"],
     starting: ["启动中", "Starting"],
@@ -387,7 +418,7 @@
               /* @__PURE__ */ jsxRuntime.jsx("time", { className: "gah-sw-time", children: fmtTime(m.created) })
             ] })
           ] }),
-          /* @__PURE__ */ jsxRuntime.jsx(SwarmMarkdown, { text: m.text, className: "gah-sw-msg-body" })
+          /* @__PURE__ */ jsxRuntime.jsx(FeedBody, { text: m.text })
         ] }, m.id);
       }) }) })
     ] });

@@ -94,6 +94,45 @@ const SwarmMarkdown = memo(function SwarmMarkdown({ text, className = '' }: { te
   return <div ref={ref} className={`${className} md`.trim()} />;
 });
 
+const FOLD_HEIGHT = 200;
+
+const FeedBody = memo(function FeedBody({ text }: { text: string }) {
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const [overflows, setOverflows] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+
+  useLayoutEffect(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+    const measure = () => setOverflows(el.scrollHeight > FOLD_HEIGHT + 24);
+    measure();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(measure);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+  }, [text]);
+
+  const collapsed = overflows && !expanded;
+  return (
+    <div className={`gah-sw-msg-body-wrap${collapsed ? ' is-collapsed' : ''}`}>
+      <div ref={wrapRef} className="gah-sw-msg-clip">
+        <SwarmMarkdown text={text} className="gah-sw-msg-body" />
+      </div>
+      {overflows ? (
+        <button
+          type="button"
+          className="gah-sw-fold-btn"
+          aria-expanded={expanded}
+          onClick={() => setExpanded(v => !v)}
+        >
+          {expanded ? T('收起', 'Show less') : T('展开全文', 'Show more')}
+        </button>
+      ) : null}
+    </div>
+  );
+});
+
 const STATUS_LABEL: Record<string, [string, string]> = {
   running: ['运行中', 'Running'],
   starting: ['启动中', 'Starting'],
@@ -492,7 +531,7 @@ function ActivityFeed({ view, openSession }: { view: View; openSession: (id: str
                     <time className="gah-sw-time">{fmtTime(m.created)}</time>
                   </div>
                 </div>
-                <SwarmMarkdown text={m.text} className="gah-sw-msg-body" />
+                <FeedBody text={m.text} />
               </article>
             );
           })}
