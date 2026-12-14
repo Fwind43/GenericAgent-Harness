@@ -709,15 +709,217 @@ html[data-theme="dark"] .gah-sw-avatar.tone-p4 { color: #fb7185; }
   padding: 0;
 }
 
-.gah-sw-roster,
+.gah-sw-roster {
+  max-width: 900px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 12px 20px 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
 .gah-sw-schedules {
   max-width: 900px;
   width: 100%;
   margin: 0 auto;
-  padding: 16px 20px 28px;
+  padding: 14px 20px 28px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
+}
+
+/* Boss compact summary strip */
+.gah-sw-boss-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--surface-muted);
+  border: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+}
+.gah-sw-boss-left,
+.gah-sw-boss-right {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.gah-sw-boss-name { font-size: 13.5px; font-weight: 600; color: var(--text); }
+.gah-sw-boss-tag { font-size: 11.5px; color: var(--muted); }
+.gah-sw-roster-sum {
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Compact flat hairline-divided employee directory */
+.gah-sw-roster-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+.gah-sw-card.gah-sw-member-row {
+  padding: 10px 6px;
+  border: 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 68%, transparent);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  gap: 5px;
+  transition: background 0.14s ease;
+}
+.gah-sw-card.gah-sw-member-row:last-child { border-bottom: 0; }
+.gah-sw-card.gah-sw-member-row:hover { background: color-mix(in srgb, var(--text) 2%, transparent); }
+
+.gah-sw-member-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+}
+.gah-sw-member-id {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+.gah-sw-avatar-wrap {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+}
+.gah-sw-avatar-wrap .gah-sw-avatar {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  font-size: 11.5px;
+}
+.gah-sw-avatar-wrap .gah-sw-dot {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 8px;
+  height: 8px;
+  border: 1.5px solid var(--bg);
+  opacity: 1;
+}
+.gah-sw-avatar-wrap .gah-sw-dot.idle { background: var(--border); }
+.gah-sw-member-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.gah-sw-member-role {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.gah-sw-member-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+/* Unified connected Model + Effort selector pill */
+.gah-sw-model-group {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  overflow: hidden;
+  transition: border-color 0.14s ease;
+}
+.gah-sw-model-group:hover,
+.gah-sw-model-group:focus-within {
+  border-color: color-mix(in srgb, var(--text) 24%, var(--border));
+}
+.gah-sw-model-group select {
+  font: inherit;
+  font-size: 12px;
+  height: 100%;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  outline: none;
+}
+.gah-sw-model-group select:hover:not(:disabled) { background: var(--sw-hover); }
+.gah-sw-model-group select.gah-sw-model-select { width: 162px; }
+.gah-sw-model-group select.gah-sw-effort-select {
+  width: 108px;
+  color: var(--muted);
+}
+.gah-sw-model-group select.gah-sw-effort-select.is-set {
+  background: var(--sw-info-bg);
+  color: var(--sw-info);
+  font-weight: 500;
+}
+.gah-sw-model-group .gah-sw-model-tag {
+  padding: 0 9px;
+  white-space: nowrap;
+}
+.gah-sw-model-div {
+  width: 1px;
+  height: 14px;
+  background: var(--border);
+  flex: none;
+}
+
+.gah-sw-row-btn {
+  height: 28px;
+  padding: 0 9px;
+  font-size: 12px;
+}
+.gah-sw-card button.gah-sw-ghost-danger {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  opacity: 0.6;
+}
+.gah-sw-card button.gah-sw-ghost-danger:hover:not(:disabled),
+.gah-sw-card button.gah-sw-ghost-danger:focus-visible {
+  opacity: 1;
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+}
+
+.gah-sw-member-sub {
+  margin-left: 34px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 10px;
+}
+.gah-sw-member-summary {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--muted);
+  flex: 1 1 240px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .gah-sw-sec-head {
@@ -886,17 +1088,18 @@ html[data-theme="dark"] .gah-sw-avatar.tone-p4 { color: #fb7185; }
   word-break: break-word;
 }
 
-.gah-sw-member-threads { display: flex; flex-wrap: wrap; gap: 6px; }
+.gah-sw-member-threads { display: flex; flex-wrap: wrap; gap: 5px; }
+.gah-sw-card button.gah-sw-slot,
 .gah-sw-slot {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 30px;
-  padding: 0 10px;
-  border-radius: 8px;
-  font-size: 12px;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
   background: var(--surface-muted);
-  border: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
+  border: 1px solid color-mix(in srgb, var(--border) 78%, transparent);
   color: var(--text);
 }
 .gah-sw-slot:hover:not(:disabled) {
@@ -945,30 +1148,14 @@ html[data-theme="dark"] .gah-sw-avatar.tone-p4 { color: #fb7185; }
   .gah-sw-msg.kind-answer .gah-sw-msg-body-wrap,
   .gah-sw-msg.kind-schedule .gah-sw-msg-body-wrap,
   .gah-sw-msg.kind-reflect .gah-sw-msg-body-wrap { margin-left: 2px; padding-left: 11px; }
-  .gah-sw-sec-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 4px;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--muted);
-  letter-spacing: 0.01em;
-}
-.gah-sw-sec-head small {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 18px;
-  height: 17px;
-  padding: 0 5px;
-  border-radius: 999px;
-  background: var(--surface-muted);
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-}
-
-.gah-sw-card { padding: 12px; }
+  .gah-sw-card { padding: 12px; }
+  .gah-sw-card.gah-sw-member-row { padding: 10px 2px; }
+  .gah-sw-member-controls { width: 100%; margin-left: 0; }
+  .gah-sw-model-group { flex: 1; min-width: 0; }
+  .gah-sw-model-group select.gah-sw-model-select { width: auto; flex: 1; max-width: none; min-width: 0; }
+  .gah-sw-model-group select.gah-sw-effort-select { width: auto; max-width: 112px; }
+  .gah-sw-member-sub { margin-left: 0; }
+  .gah-sw-member-summary { white-space: normal; }
   .gah-sw-card-actions { width: 100%; margin-left: 0; }
   .gah-sw-card-actions select { flex: 1; max-width: none; }
 }

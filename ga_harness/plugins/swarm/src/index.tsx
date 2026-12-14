@@ -84,6 +84,16 @@ const SystemDotIcon = () => (
     <path d="M8 5.5v2.6l1.7 1.1" />
   </svg>
 );
+const TrashIcon = () => (
+  <svg className="gah-sw-btn-ico" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M2.5 4.2h11M6 4.2V2.8a.8.8 0 0 1 .8-.8h2.4a.8.8 0 0 1 .8.8v1.4M12 4.2l-.6 8.6a1.2 1.2 0 0 1-1.2 1.1H5.8a1.2 1.2 0 0 1-1.2-1.1L4 4.2" />
+  </svg>
+);
+const StopIcon = () => (
+  <svg className="gah-sw-btn-ico" viewBox="0 0 16 16" width="11" height="11" aria-hidden="true" fill="currentColor">
+    <rect x="3.5" y="3.5" width="9" height="9" rx="1.5" />
+  </svg>
+);
 
 const SwarmMarkdown = memo(function SwarmMarkdown({ text, className = '' }: { text: string; className?: string }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -594,34 +604,35 @@ function RosterPanel({ view, state, busy, api, post, openSession }: {
   const bossModelName = bossModelItem?.name || bossModelItem?.model || '';
   const bossEffort = view.me === 'boss' ? (state.effort?.current || '') : '';
 
+  const runningCount = view.members.filter(m => m.running_threads > 0 || m.status === 'running').length;
+
   return (
     <div className="gah-sw-pane">
       <div className="gah-sw-roster">
-        <div className="gah-sw-card boss-card">
-          <div className="gah-sw-card-head">
+        <div className="gah-sw-boss-bar">
+          <div className="gah-sw-boss-left">
             <span className="gah-sw-avatar tone-boss" aria-hidden="true">{actorInitial('boss')}</span>
-            <div className="gah-sw-card-title">
-              <div className="gah-sw-card-name">
-                <strong>{T('老板（本会话）', 'Boss (this session)')}</strong>
-                <span className={`gah-sw-status-pill state-${view.boss.status}`}>
-                  <span className={`gah-sw-dot ${view.boss.status}`} />
-                  {statusText(view.boss.status)}
-                </span>
-              </div>
-              <div className="gah-sw-boss-meta">
-                <span className="gah-sw-runs">{T(`已执行 ${view.boss.runs} 轮`, `${view.boss.runs} runs`)}</span>
-                {bossModelName ? <span className="gah-sw-meta-pill">{bossModelName}</span> : null}
-                {bossEffort ? <span className="gah-sw-meta-pill accent">{T(`强度: ${bossEffort}`, `Effort: ${bossEffort}`)}</span> : null}
-              </div>
-            </div>
-            <div className="gah-sw-card-actions">
-              {view.me !== 'boss' ? (
-                <button type="button" onClick={() => void openSession(view.id, T('老板会话', 'Boss'))}>
-                  <span>{T('打开会话', 'Open')}</span>
-                  <JumpIcon />
-                </button>
-              ) : null}
-            </div>
+            <strong className="gah-sw-boss-name">{T('老板', 'Boss')}</strong>
+            <span className="gah-sw-boss-tag">{T('本会话', 'this session')}</span>
+            <span className={`gah-sw-status-pill state-${view.boss.status}`}>
+              <span className={`gah-sw-dot ${view.boss.status}`} />
+              {statusText(view.boss.status)}
+            </span>
+            <span className="gah-sw-runs">{T(`${view.boss.runs} 轮`, `${view.boss.runs} runs`)}</span>
+            {bossModelName ? <span className="gah-sw-meta-pill">{bossModelName}</span> : null}
+            {bossEffort ? <span className="gah-sw-meta-pill accent">{T(`强度 ${bossEffort}`, `effort ${bossEffort}`)}</span> : null}
+          </div>
+          <div className="gah-sw-boss-right">
+            <span className="gah-sw-roster-sum">
+              {T(`${view.members.length} 名员工`, `${view.members.length} member(s)`)}
+              {runningCount > 0 ? T(` · ${runningCount} 运行中`, ` · ${runningCount} active`) : ''}
+            </span>
+            {view.me !== 'boss' ? (
+              <button type="button" className="gah-sw-ctrl-btn" onClick={() => void openSession(view.id, T('老板会话', 'Boss'))}>
+                <span>{T('打开会话', 'Open')}</span>
+                <JumpIcon />
+              </button>
+            ) : null}
           </div>
           {view.boss.error ? <div className="gah-sw-err">{view.boss.error}</div> : null}
         </div>
@@ -631,99 +642,128 @@ function RosterPanel({ view, state, busy, api, post, openSession }: {
             <b>{T('老板还没有招募员工', 'No employees hired yet')}</b>
             <span>{T('直接告诉老板你的目标，老板会根据需要自行招募员工并分工。', 'Tell the Boss your goal and they will hire employees as needed.')}</span>
           </div>
-        ) : view.members.map(m => {
-          const currentModel = m.model_key || m.model || '';
-          const availableAcp = (catalog?.acp_agents || []).filter(a => a.available);
-          const knownModel = !currentModel
-            || Boolean(catalog?.models.some(r => (r.key || r.name) === currentModel))
-            || availableAcp.some(a => a.model === currentModel);
-          const effortOptions = m.effort && !baseEfforts.includes(m.effort)
-            ? [...baseEfforts, m.effort]
-            : baseEfforts;
-          return (
-            <div key={m.name} className="gah-sw-card" data-member={m.name}>
-              <div className="gah-sw-card-head">
-                <span className={`gah-sw-avatar tone-${actorTone(m.name)}`} aria-hidden="true">{actorInitial(m.name)}</span>
-                <div className="gah-sw-card-title">
-                  <div className="gah-sw-card-name">
-                    <strong>{m.name}</strong>
-                    <span className="gah-sw-role">{m.role}</span>
-                    <span className={`gah-sw-status-pill state-${m.status}`}>
-                      <span className={`gah-sw-dot ${m.status}`} />
-                      {statusText(m.status)}
-                    </span>
-                  </div>
-                </div>
-                <div className="gah-sw-card-actions">
-                  {catalog ? (
-                    <select
-                      className="gah-sw-model-select"
-                      aria-label={T(`为 ${m.name} 选择模型`, `Model for ${m.name}`)}
-                      value={currentModel}
-                      disabled={busy}
-                      onChange={e => void post('model', { name: m.name, model: e.target.value })}
-                    >
-                      <option value="">{T('跟随老板默认模型', 'Inherit Boss model')}</option>
-                      {!knownModel ? (
-                        <option value={currentModel}>{m.model || currentModel}</option>
+        ) : (
+          <div className="gah-sw-roster-list">
+            {view.members.map(m => {
+              const currentModel = m.model_key || m.model || '';
+              const availableAcp = (catalog?.acp_agents || []).filter(a => a.available);
+              const knownModel = !currentModel
+                || Boolean(catalog?.models.some(r => (r.key || r.name) === currentModel))
+                || availableAcp.some(a => a.model === currentModel);
+              const effortOptions = m.effort && !baseEfforts.includes(m.effort)
+                ? [...baseEfforts, m.effort]
+                : baseEfforts;
+              const showSummary = Boolean(m.summary && m.summary !== m.role);
+              const showSub = showSummary || m.threads.length > 0;
+              return (
+                <div key={m.name} className={`gah-sw-card gah-sw-member-row state-${m.status}`} data-member={m.name}>
+                  <div className="gah-sw-member-top">
+                    <div className="gah-sw-member-id">
+                      <span className="gah-sw-avatar-wrap">
+                        <span className={`gah-sw-avatar tone-${actorTone(m.name)}`} aria-hidden="true">{actorInitial(m.name)}</span>
+                        <span className={`gah-sw-dot ${m.status}`} title={statusText(m.status)} />
+                      </span>
+                      <strong className="gah-sw-member-name">{m.name}</strong>
+                      {m.role ? <span className="gah-sw-member-role">{m.role}</span> : null}
+                      {m.status !== 'idle' ? (
+                        <span className={`gah-sw-status-pill state-${m.status}`}>
+                          {statusText(m.status)}
+                        </span>
                       ) : null}
-                      {catalog.models.map(r => (
-                        <option key={r.key || r.name} value={r.key || r.name}>{r.name}</option>
-                      ))}
-                      {availableAcp.map(a => (
-                        <option key={a.model} value={a.model}>{`ACP: ${a.name}`}</option>
-                      ))}
-                    </select>
-                  ) : (
-                    <span className="gah-sw-model-tag">{m.model || T('默认模型', 'Default')}</span>
-                  )}
-                  <select
-                    className={`gah-sw-effort-select${m.effort ? ' is-set' : ''}`}
-                    aria-label={T(`为 ${m.name} 选择推理强度`, `Reasoning effort for ${m.name}`)}
-                    title={T('推理强度（选“默认”则跟随老板或模型默认）', 'Reasoning effort (default inherits Boss/model default)')}
-                    value={m.effort || ''}
-                    disabled={busy}
-                    onChange={e => void post('model', { name: m.name, effort: e.target.value })}
-                  >
-                    <option value="">{T('强度: 默认', 'Effort: default')}</option>
-                    {effortOptions.map(lv => (
-                      <option key={lv} value={lv}>{T(`强度: ${lv}`, `Effort: ${lv}`)}</option>
-                    ))}
-                  </select>
-                  {m.running_threads > 0 ? (
-                    <button type="button" className="danger" disabled={busy} onClick={() => void post('cancel', { member: m.name })}>
-                      {T('停止', 'Stop')}
-                    </button>
+                    </div>
+                    <div className="gah-sw-member-controls">
+                      <div className="gah-sw-model-group">
+                        {catalog ? (
+                          <select
+                            className="gah-sw-model-select"
+                            aria-label={T(`为 ${m.name} 选择模型`, `Model for ${m.name}`)}
+                            value={currentModel}
+                            disabled={busy}
+                            onChange={e => void post('model', { name: m.name, model: e.target.value })}
+                          >
+                            <option value="">{T('跟随老板模型', 'Inherit Boss')}</option>
+                            {!knownModel ? (
+                              <option value={currentModel}>{m.model || currentModel}</option>
+                            ) : null}
+                            {catalog.models.map(r => (
+                              <option key={r.key || r.name} value={r.key || r.name}>{r.name}</option>
+                            ))}
+                            {availableAcp.map(a => (
+                              <option key={a.model} value={a.model}>{`ACP: ${a.name}`}</option>
+                            ))}
+                          </select>
+                        ) : (
+                          <span className="gah-sw-model-tag">{m.model || T('默认模型', 'Default')}</span>
+                        )}
+                        <span className="gah-sw-model-div" aria-hidden="true" />
+                        <select
+                          className={`gah-sw-effort-select${m.effort ? ' is-set' : ''}`}
+                          aria-label={T(`为 ${m.name} 选择推理强度`, `Reasoning effort for ${m.name}`)}
+                          title={T('推理强度（选“默认”则跟随老板或模型默认）', 'Reasoning effort (default inherits Boss/model default)')}
+                          value={m.effort || ''}
+                          disabled={busy}
+                          onChange={e => void post('model', { name: m.name, effort: e.target.value })}
+                        >
+                          <option value="">{T('强度: 默认', 'Effort: default')}</option>
+                          {effortOptions.map(lv => (
+                            <option key={lv} value={lv}>{T(`强度: ${lv}`, `Effort: ${lv}`)}</option>
+                          ))}
+                        </select>
+                      </div>
+                      {m.running_threads > 0 ? (
+                        <button
+                          type="button"
+                          className="gah-sw-row-btn danger"
+                          disabled={busy}
+                          title={T(`停止 ${m.name}`, `Stop ${m.name}`)}
+                          onClick={() => void post('cancel', { member: m.name })}
+                        >
+                          <StopIcon />
+                          <span>{T('停止', 'Stop')}</span>
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="gah-sw-ghost-danger"
+                        disabled={busy}
+                        aria-label={T(`移除 ${m.name}`, `Remove ${m.name}`)}
+                        title={T(`移除 ${m.name}`, `Remove ${m.name}`)}
+                        onClick={() => void post('remove', { name: m.name })}
+                      >
+                        <TrashIcon />
+                      </button>
+                    </div>
+                  </div>
+                  {showSub ? (
+                    <div className="gah-sw-member-sub">
+                      {showSummary ? (
+                        <div className="gah-sw-member-summary" title={m.summary}>{m.summary}</div>
+                      ) : null}
+                      {m.threads.length ? (
+                        <div className="gah-sw-member-threads">
+                          {m.threads.map(slot => (
+                            <button
+                              key={slot.thread}
+                              type="button"
+                              className={`gah-sw-slot ${slot.status}`}
+                              onClick={() => void openSession(slot.session, `${m.name} · ${slot.title}`)}
+                              title={slot.error || T('点击进入该员工在这个事项中的完整会话', 'Open this employee session')}
+                            >
+                              <span className={`gah-sw-dot ${slot.status}`} />
+                              <span className="gah-sw-slot-title">{slot.title || slot.thread}</span>
+                              <small>{slot.runs}</small>
+                              <JumpIcon />
+                            </button>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
                   ) : null}
-                  <button type="button" className="danger" disabled={busy} onClick={() => void post('remove', { name: m.name })}>
-                    {T('移除', 'Remove')}
-                  </button>
                 </div>
-              </div>
-              {m.summary && m.summary !== m.role ? <div className="gah-sw-summary">{m.summary}</div> : null}
-              {m.threads.length ? (
-                <div className="gah-sw-member-threads">
-                  {m.threads.map(slot => (
-                    <button
-                      key={slot.thread}
-                      type="button"
-                      className={`gah-sw-slot ${slot.status}`}
-                      onClick={() => void openSession(slot.session, `${m.name} · ${slot.title}`)}
-                      title={slot.error || T('点击进入该员工在这个事项中的完整会话', 'Open this employee session')}
-                    >
-                      <span className={`gah-sw-dot ${slot.status}`} />
-                      <span className="gah-sw-slot-title">{slot.title || slot.thread}</span>
-                      <small>{statusText(slot.status)} · {slot.runs}</small>
-                      <JumpIcon />
-                    </button>
-                  ))}
-                </div>
-              ) : (
-                <div className="gah-sw-muted">{T('尚未派活', 'No tasks assigned yet')}</div>
-              )}
-            </div>
-          );
-        })}
+              );
+            })}
+          </div>
+        )}
       </div>
     </div>
   );
