@@ -210,7 +210,7 @@ function isQuietConductorWake(m: Message) {
   return !!m.text && (m.text.startsWith(WAKE_HEAD) || m.text.startsWith(REVIEW_HEAD));
 }
 /** Wake-ups that render nothing: they add no element to the thread. */
-export const isHiddenMessage = (m: Message) => isConductorWake(m) && isQuietConductorWake(m);
+export const isHiddenMessage = (m: Message) => (isConductorWake(m) && isQuietConductorWake(m)) || (isSwarmBossChat() && isSwarmWake(m));
 /** Short label of a conductor card; the message rail shows it instead of the raw machine text. */
 export function conductorWakeLabel(m: Message) {
   const text = m.text || '', kind = conductorNotice(m)?.kind;
@@ -274,26 +274,31 @@ function SwarmWake({ m, text: rawText, steered }: { m?: Message; text?: string; 
   const text = rawText ?? m?.text ?? '';
   const lines = text.split('\n');
   const mentioned = lines[0].startsWith('[Swarm] You were mentioned');
-  const omitted = Number(/(\d+) older ones are omitted/.exec(lines[0])?.[1] || 0);
+  const direct = lines[0].startsWith('[Swarm] ') && lines[0].includes('new message(s)');
+  const omitted = Number(/(\d+) older (?:ones are )?omitted/.exec(lines[0])?.[1] || 0);
   const posts: { id: string; author: string; body: string }[] = [];
   for (const line of lines.slice(1)) {
-    if (line.startsWith(SWARM_TAIL)) break;
-    const hit = /^#(\d+) @(\S+?)(?: \(re #\d+\))?: ?(.*)$/.exec(line);
+    if (line.startsWith(SWARM_TAIL) || line.startsWith('Do your part for thread ') || line.startsWith('Handle this update now.')) break;
+    const legacy = /^#(\d+) @(\S+?)(?: \(re #\d+\))?: ?(.*)$/.exec(line);
+    if (legacy) { posts.push({ id: legacy[1], author: '@' + legacy[2], body: legacy[3] }); continue; }
+    const hit = /^#(\d+) From ([^\s\[]+)(?: \[[^\]]+\])?: ?(.*)$/.exec(line)
+      || /^#(\d+) \[(Schedule|User Answer|System)\](?: \[[^\]]+\])? ?(.*)$/.exec(line);
     if (hit) posts.push({ id: hit[1], author: hit[2], body: hit[3] });
-    else if (posts.length) posts.at(-1)!.body += '\n' + line;
+    else if (posts.length && line.trim()) posts.at(-1)!.body += (posts.at(-1)!.body ? '\n' : '') + line;
   }
   const description = steered
-    ? (mentioned ? T('运行中有人在看板提到了你', 'Mentioned on the board mid-run') : T('运行中看板有新动态', 'Board update delivered mid-run'))
-    : (mentioned ? T('看板上有人提到了你', 'You were mentioned on the board') : T('看板有新动态', 'The board has news for you'));
+    ? (mentioned ? T('运行中有人在看板提到了你', 'Mentioned on the board mid-run') : T('运行中收到蜂群动态', 'Team update delivered mid-run'))
+    : direct ? T('收到团队协作消息', 'New team collaboration message')
+    : (mentioned ? T('看板上有人提到了你', 'You were mentioned on the board') : T('团队有新动态', 'Team update'));
   return <div className={steered ? 'msg-note steer conductor-wake swarm-wake' : 'msg conductor-wake swarm-wake'}>
     <div className="cw-head">
       <span className="cw-label">{T('蜂群', 'Swarm')}</span>
       <span>{description}</span>
-      {omitted > 0 && <span className="cw-still">{T(`另省略 ${omitted} 条较早提及`, `${omitted} older omitted`)}</span>}
+      {omitted > 0 && <span className="cw-still">{mentioned ? T(`另省略 ${omitted} 条较早提及`, `${omitted} older omitted`) : T(`另省略 ${omitted} 条较早消息`, `${omitted} older omitted`)}</span>}
       {m && <MessageTime message={m} />}
     </div>
     {posts.length ? <ul className="cw-tasks">{posts.map(p => <li key={p.id} title={p.body}>
-      <span className="cw-status sw-author">@{p.author}</span>
+      <span className="cw-status sw-author">{p.author}</span>
       <span className="cw-title">{p.body.trim().replace(/\s+/g, ' ')}</span><code className="cw-id">#{p.id}</code>
     </li>)}</ul> : null}
     {text && <Disclosure className="cw-details" chevron="start" title={T('触发详情', 'Trigger details')}>
@@ -305,16 +310,26 @@ function SwarmWake({ m, text: rawText, steered }: { m?: Message; text?: string; 
 export const ChatMessage = memo(function ChatMessage({ index, ...props }: { message: Message; last: boolean; index?: number; foldKey?: string; foldCount?: number; foldOpen?: boolean; foldHidden?: boolean; onFold?: (key: string) => void }) {
   return <MessageIndex.Provider value={index ?? null}><Slot name="message" props={props}><MessageView {...props} /></Slot></MessageIndex.Provider>;
 });
-// Chat view: the chat shows only what the agent says to the user -- ``conductor_say``
-// speech, the user's mid-run messages, notes and the closing reply, in order. Every step
-// (thinking, tools, dispatches) lives in the right-hand workbench via ``ProcessLog``.
-const SAY_TOOL = 'conductor_say';
+// Chat view: in Conductor or Swarm Boss chats, show only what the agent says to the user --
+// ``conductor_say`` / ``swarm_report`` speech, user questions, steered messages and (on user turns)
+// the closing reply. Internal steps live in the Process / Team Activity tab.
+const SAY_TOOLS = new Set(['conductor_say', 'swarm_report']);
+const SWARM_ASK_TOOL = 'swarm_ask_user';
 const FINISH_TOOL = 'conductor_finish';
-function sayText(tool: ToolCall): string {
+function toolObjArgs(tool: ToolCall): Record<string, unknown> | null {
   let args: unknown = tool.args;
-  if (typeof args === 'string') { try { args = JSON.parse(args); } catch { return ''; } }
-  const text = args && typeof args === 'object' ? (args as { text?: unknown }).text : null;
+  if (typeof args === 'string') { try { args = JSON.parse(args); } catch { return null; } }
+  return args && typeof args === 'object' ? args as Record<string, unknown> : null;
+}
+function sayText(tool: ToolCall): string {
+  const args = toolObjArgs(tool);
+  const text = args ? args.text : null;
   return typeof text === 'string' ? text : '';
+}
+function swarmAskText(tool: ToolCall): string {
+  const args = toolObjArgs(tool);
+  const q = args ? args.question : null;
+  return typeof q === 'string' ? q.trim() : '';
 }
 function spokenText(text: string): string {
   // Keep the spoken summary and body, without exposing their leading protocol wrapper.
@@ -344,7 +359,7 @@ function askFate(messages: Message[] | undefined, index: number | null): AskFate
   }
   return 'open';
 }
-function talkItems(m: Message, turns: Turn[], running: boolean, fate: AskFate): TalkItem[] {
+function talkItems(m: Message, turns: Turn[], running: boolean, fate: AskFate, hideClosing = false): TalkItem[] {
   const items: TalkItem[] = [];
   const asks: { at: number; turn: Turn; tool: ToolCall; i: number }[] = [];
   const norm = (t: string) => t.split(/\s+/).filter(Boolean).join(' ');
@@ -352,9 +367,13 @@ function talkItems(m: Message, turns: Turn[], running: boolean, fate: AskFate): 
   turns.forEach((turn, index) => {
     const at = turn.turn ?? index + 1;
     turn.tools.forEach((tool, i) => {
-      const text = tool.name === SAY_TOOL ? sayText(tool).trim() : '';
+      const text = SAY_TOOLS.has(tool.name) ? sayText(tool).trim() : '';
       if (text) said.add(norm(text));
       if (text) items.push({ at, order: 1, key: `say-${at}-${i}`, node: <Markdown text={spokenText(text)} className="body talk-say" /> });
+      if (tool.name === SWARM_ASK_TOOL && (tool.status !== 'done' || tool.ok)) {
+        const q = swarmAskText(tool);
+        if (q) items.push({ at, order: 1, key: `swask-${at}-${i}`, node: <div className="body talk-say"><p><strong>{T('需要你确认：', 'Needs your input: ')}</strong>{q}</p></div> });
+      }
       if (isQuestion(tool)) asks.push({ at, turn, tool, i });
     });
     // Words written alongside conductor_finish are the closing message to the user.
@@ -372,8 +391,9 @@ function talkItems(m: Message, turns: Turn[], running: boolean, fate: AskFate): 
       ? <SteerBubble text={note.text} received /> : <Note note={note} /> });
   });
   const fin = turns.at(-1);
-  // The closing reply often repeats the last conductor_say; skip it then.
-  if (fin && !running && fin.reply?.trim() && !said.has(norm(fin.reply))) {
+  // The closing reply often repeats the last conductor_say/swarm_report; skip it then,
+  // and skip bare closing text on Swarm boss background wakes (only explicit reports/questions show).
+  if (!hideClosing && fin && !running && fin.reply?.trim() && !said.has(norm(fin.reply))) {
     items.push({ at: fin.turn ?? turns.length, order: 2, key: 'final', node: <Markdown text={fin.reply} className="body talk-say" /> });
   }
   // A question to the user is conversation, wherever it falls in the run: it stays in the
@@ -400,6 +420,12 @@ const isConductorChat = () => {
   return !!state.session_id && !!state.conductor?.enabled?.includes(state.session_id);
 };
 const useConductorChat = () => useSyncExternalStore(host.subscribe, isConductorChat, isConductorChat);
+/** Whether the open session is a Swarm boss chat: internal orchestration stays in the Team Activity tab. */
+const isSwarmBossChat = () => {
+  const state = host.getSnapshot().state as unknown as { session_id?: string; swarm?: { enabled?: string[] } };
+  return !!state.session_id && !!state.swarm?.enabled?.includes(state.session_id);
+};
+const useSwarmBossChat = () => useSyncExternalStore(host.subscribe, isSwarmBossChat, isSwarmBossChat);
 type QueueItem = { id: string; text: string; state?: string };
 /** Run-queue items of the open session (messages sent while a run is busy). */
 const getQueue = () => (host.getSnapshot().state as unknown as { queue?: QueueItem[] }).queue;
@@ -458,6 +484,8 @@ function StepsBody({ m, turns, running, awaiting, finalQuestion }: { m: Message;
 }
 const MessageView = memo(function MessageView({ message: m, last, foldKey, foldCount = 0, foldOpen, foldHidden, onFold }: { message: Message; last: boolean; foldKey?: string; foldCount?: number; foldOpen?: boolean; foldHidden?: boolean; onFold?: (key: string) => void }) {
   const conductorChat = useConductorChat();
+  const swarmBossChat = useSwarmBossChat();
+  const quietChat = conductorChat || swarmBossChat;
   const queue = useQueue();
   const index = useContext(MessageIndex);
   // A primitive snapshot, so only messages that asked the user re-render as the thread grows.
@@ -473,7 +501,7 @@ const MessageView = memo(function MessageView({ message: m, last, foldKey, foldC
     </div>
   </div>;
   if (isConductorWake(m)) return isQuietConductorWake(m) ? null : <ConductorWake m={m} />;
-  if (isSwarmWake(m)) return <SwarmWake m={m} />;
+  if (isSwarmWake(m)) return swarmBossChat ? null : <SwarmWake m={m} />;
   const turns = shownTurns(m, (m.turns ?? []).filter(Boolean)), running = m.status === 'running', fin = turns.at(-1);
   const text = echoesError(m, m.text) ? '' : m.text || '';
   // A terminal question is user-facing output, not a hidden execution step.
@@ -481,10 +509,12 @@ const MessageView = memo(function MessageView({ message: m, last, foldKey, foldC
     && fin.tools.some(t => window.GAHOutput.isAskUser(t.name) && (t.status !== 'done' || t.ok));
   const reply = (fin ? fin.reply : text) || '';
   const awaiting = last && finalQuestion;
-  const talk = conductorChat || turns.some(t => t.tools.some(tool => tool.name === SAY_TOOL));
-  const items = talk && m.role === 'assistant' && (turns.length > 0 || running) ? talkItems(m, turns, running, fate) : null;
-  // In a conductor chat a message sent mid-run shows at once; steering it in is background work.
-  if (items && conductorChat && running && last) (queue ?? []).forEach(q => {
+  const prevMsg = index != null && index > 0 ? (host.getSnapshot().state as unknown as { messages?: Message[] }).messages?.[index - 1] : undefined;
+  const swarmBgWake = swarmBossChat && !!prevMsg && isSwarmWake(prevMsg);
+  const talk = quietChat || turns.some(t => t.tools.some(tool => SAY_TOOLS.has(tool.name)));
+  const items = talk && m.role === 'assistant' && (turns.length > 0 || running) ? talkItems(m, turns, running, fate, swarmBgWake) : null;
+  // In a conductor/boss chat a message sent mid-run shows at once; steering it in is background work.
+  if (items && quietChat && running && last) (queue ?? []).forEach(q => {
     const received = m.notes?.some(note => note.kind === 'steer' && (note.data as { steer_id?: string } | null)?.steer_id === q.id);
     if (!received && q.state === 'steering' && q.text) items.push({ at: Infinity, order: 4, key: `queued-${q.id}`, user: true,
       node: <SteerBubble text={q.text} received={false} /> });
@@ -511,7 +541,7 @@ const MessageView = memo(function MessageView({ message: m, last, foldKey, foldC
     </div>}
     {m.role === 'user' ? <>{m.source === 'conductor' && <div className="msg-source conductor">{T('来自指挥家', 'From Conductor')}</div>}<MessageAttachments items={m.attachments} />{m.text ? <div className="body">{m.text}</div> : null}<MessageTime message={m} /></> : body ? <TalkBody items={body} /> : m.role === 'assistant' && turns.length ? <StepsBody m={m} turns={turns} running={running} awaiting={awaiting} finalQuestion={finalQuestion} /> : text || running ? <Markdown text={text} stream={running} className={'body' + (running ? ' cursor' : '')} /> : null}
     {m.role === 'assistant' && <div className="message-actions">
-      {!conductorChat && <MessageStats m={m} turns={turns} />}
+      {!quietChat && <MessageStats m={m} turns={turns} />}
       {reply && !running && <CopyButton text={reply} label={T('复制回复', 'Copy reply')} />}
       <Slot name="message.actions" props={{ message: m }} />
     </div>}

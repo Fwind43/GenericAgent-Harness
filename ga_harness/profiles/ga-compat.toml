@@ -148,8 +148,8 @@ name = "conductor-questions"
 [[plugins]]
 name = "global-manager"
 
-# swarm mode: a coordinator builds a team of member sessions that talk on a shared
-# message board (@mentions wake teammates); toggled per session from the web UI or /swarm
+# swarm mode: a boss session recruits employees, delegates work, sets schedules,
+# and lets teammates collaborate directly via swarm_send; toggled per session in the web UI
 [[plugins]]
 name = "swarm"
 

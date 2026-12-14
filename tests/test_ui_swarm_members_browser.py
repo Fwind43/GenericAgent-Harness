@@ -1,7 +1,4 @@
-"""Real-browser regression for the swarm Members panel layout (issue #31).
-
-Run with: uv run --frozen --extra dev --with playwright==1.64.1 pytest tests/test_ui_swarm_members_browser.py
-"""
+"""Real-browser regression for the Boss + Direct Employee Collaboration Swarm UI."""
 import pytest
 
 pw = pytest.importorskip("playwright.sync_api")
@@ -13,114 +10,96 @@ from tests.test_ui_web_output_browser import browser, output_app  # noqa: F401
 def _mock_swarm_snapshot(sid: str) -> dict:
     return {
         "enabled": [sid],
-        "members": {},
+        "members": {"s-dl": {"swarm": sid, "name": "下载员", "thread": "0614-live"}},
         "current": sid,
         "running": 2,
-        "limits": {"max_concurrent": 3, "global_max": 6},
+        "running_workers": 1,
         "persistence_error": None,
         "view": {
             "id": sid,
-            "me": "coordinator",
+            "me": "boss",
+            "my_thread": None,
             "enabled": True,
-            "awaiting_user": False,
-            "paused": None,
-            "coordinator": {
-                "name": "coordinator",
-                "session": sid,
-                "model": "acp:agy:gemini-4-neon",
-                "effort": "high",
-                "status": "idle",
-                "runs": 5,
-            },
+            "paused": False,
+            "workspace": "/tmp/clips",
+            "boss": {"session": sid, "status": "idle", "runs": 3, "error": "", "pending": 0},
             "members": [
                 {
-                    "name": "clip-judge",
-                    "role": "\u526a\u8f91\u8bc4\u5ba1\uff08\u4e25\u683c\u628a\u5173\u8282\u594f\u3001\u60c5\u7eea\u94a9\u5b50\u4e0e\u53d9\u4e8b\u8fde\u8d2f\u6027\uff09",
-                    "session": "s-clip",
-                    "groups": ["review"],
+                    "name": "下载员",
+                    "role": "直播下载",
+                    "summary": "下载直播并直接交给剪辑师",
                     "model": "acp:agy:gemini-4-neon",
-                    "effort": "high",
-                    "status": "running",
-                    "elapsed": 23.0,
-                    "runs": 4,
-                    "brief": "\u8d1f\u8d23\u5ba1\u6838\u6210\u7247\u526a\u8f91\u8282\u594f\u4e0e\u9ad8\u5149\u94a9\u5b50\u3002",
-                },
-                {
-                    "name": "story-writer",
-                    "role": "\u7f16\u5267\uff08\u6df1\u5ea6\u6316\u6398\u770b\u70b9\u4e0e\u6545\u4e8b\u6df7\u526a\u7ed3\u6784\uff0c\u517c\u987e\u8282\u594f\u63a7\u5236\uff09",
-                    "session": "s-story",
-                    "groups": ["content"],
-                    "model": "acp:agy:claude-opus-4-6-thinking",
-                    "effort": "high",
-                    "status": "running",
-                    "elapsed": 142.0,
-                    "stall": True,
-                    "branch": "swarm/story-writer",
-                    "runs": 3,
-                },
-                {
-                    "name": "extremely-long-specialist-member-handle-name",
-                    "role": "\u8d44\u6599\u6838\u9a8c\u4e0e\u4e8b\u5b9e\u6821\u51c6\u4e13\u5458",
-                    "session": "s-long",
-                    "groups": ["qa", "review"],
-                    "model": "openai:gpt-5.4-codex-preview",
-                    "effort": "medium",
-                    "status": "idle",
-                    "runs": 2,
-                },
-                {
-                    "name": "audio-mixer",
-                    "role": "\u97f3\u9891\u6df7\u97f3\u4e0e\u65c1\u767d\u8282\u594f\u4f18\u5316",
-                    "session": "s-audio",
-                    "groups": [],
-                    "model": "acp:agy:gemini-4-neon",
-                    "effort": "low",
-                    "status": "recovering",
-                    "recovery": {"attempt": 1, "limit": 3},
-                    "pending": 2,
-                    "runs": 1,
-                },
-                {
-                    "name": "qa-auditor",
-                    "role": "\u6210\u7247\u8d28\u91cf\u5ba1\u8ba1",
-                    "session": "s-qa",
-                    "groups": [],
-                    "model": None,
+                    "model_key": None,
                     "effort": None,
-                    "status": "error",
-                    "error": "Worker timed out after 300s",
-                    "runs": 1,
+                    "status": "idle",
+                    "running_threads": 0,
+                    "pending": 0,
+                    "threads": [
+                        {"thread": "0614-live", "title": "0614直播", "session": "s-dl", "status": "idle", "runs": 1}
+                    ],
+                },
+                {
+                    "name": "剪辑师",
+                    "role": "视频剪辑",
+                    "summary": "剪辑高光片段",
+                    "model": None,
+                    "model_key": None,
+                    "effort": None,
+                    "status": "running",
+                    "running_threads": 1,
+                    "pending": 0,
+                    "threads": [
+                        {"thread": "0614-live", "title": "0614直播", "session": "s-ed", "status": "running", "runs": 1}
+                    ],
                 },
             ],
-            "groups": {
-                "review": ["clip-judge", "extremely-long-specialist-member-handle-name"],
-                "content": ["story-writer"],
-                "qa": ["extremely-long-specialist-member-handle-name"],
-            },
-            "posts": [],
-            "total_posts": 3,
-            "edges": [],
-            "wakes": 4,
-            "tasks": [],
-            "pins": [],
-            "escalated": [],
+            "threads": [
+                {"id": "0614-live", "title": "0614直播", "created": 1700000000, "updated": 1700000060, "peer_hops": 1},
+            ],
+            "messages": [
+                {
+                    "id": 1, "thread": "0614-live", "from": "boss", "to": "下载员",
+                    "text": "请下载今天 14:00 直播", "kind": "message", "created": 1700000010,
+                    "from_session": sid, "to_session": "s-dl",
+                },
+                {
+                    "id": 2, "thread": "0614-live", "from": "下载员", "to": "剪辑师",
+                    "text": "已下载到 clips/0614.mp4，1:20:00 有高能，交给你剪", "kind": "message", "created": 1700000050,
+                    "from_session": "s-dl", "to_session": "s-ed",
+                },
+            ],
+            "total_messages": 2,
+            "questions": [
+                {
+                    "id": "q1", "question": "封面标题偏搞笑还是偏硬核？",
+                    "options": ["偏搞笑", "偏硬核"], "status": "pending", "answer": None, "created": 1700000055,
+                }
+            ],
+            "schedules": [
+                {
+                    "id": "s1", "title": "每2小时巡检", "prompt": "检查新直播",
+                    "interval_seconds": 7200, "enabled": True, "created": 1700000000, "runs": 2,
+                }
+            ],
         },
     }
 
 
-@pytest.fixture
-def swarm_app(output_app):
+def test_boss_chat_hides_bg_wakes_and_team_activity_shows_peer_feed(output_app, browser):
     fe, _, base = output_app
     swarm_dir = PLUGINS / "swarm"
     sid = fe.sessions.current(light=True)["id"]
+    answered = []
+
     fe.web.register(
         "swarm",
         script=swarm_dir / "client.js",
         style=swarm_dir / "client.css",
         order=37,
         routes={
-            ("POST", "templates"): lambda req: (200, {"templates": []}),
-            ("POST", "models"): lambda req: (200, {"models": [], "acp_agents": []}),
+            ("POST", "models"): lambda req: (200, {"models": [{"key": "m1", "name": "Claude Opus"}], "acp_agents": []}),
+            ("POST", "answer"): lambda req: (answered.append(req.get("body") or {}), (200, {"ok": True}))[1],
+            ("POST", "pause"): lambda req: (200, {"paused": True}),
         },
     )
 
@@ -129,184 +108,63 @@ def swarm_app(output_app):
         return nxt(data)
 
     fe.ctx.on("web.snapshot", snapshot)
-    return fe, base
 
+    # Seed a user turn + a background [Swarm] wake with swarm_report
+    fe.messages = [
+        {"role": "user", "status": "done", "text": "组建切片组处理今天的直播"},
+        {
+            "role": "assistant", "status": "done", "text": "",
+            "turns": [
+                {"turn": 1, "status": "done", "reply": "", "tools": [{"name": "swarm_hire", "args": {"name": "下载员"}, "status": "done", "ok": True}]},
+                {"turn": 2, "status": "done", "reply": "已经招好下载员和剪辑师并开始处理今天直播。", "tools": []},
+            ],
+        },
+        {"role": "user", "status": "done", "source": "swarm", "text": "[Swarm] 1 new message(s) for boss\n#2 From 剪辑师: 剪完了"},
+        {
+            "role": "assistant", "status": "done", "text": "",
+            "turns": [
+                {"turn": 1, "status": "done", "reply": "internal filler that stays hidden", "tools": [
+                    {"name": "swarm_report", "args": {"text": "今日 3 条切片已全部完成！"}, "status": "done", "ok": True},
+                ]},
+            ],
+        },
+    ]
 
-def _open_members(browser, base, *, width=1280, height=860, theme="light"):
-    page = browser.new_page(locale="zh-CN", viewport={"width": width, "height": height})
-    page.add_init_script(
-        f"localStorage.setItem('gah_theme', '{theme}');"
-        f"document.documentElement.setAttribute('data-theme', '{theme}');"
-    )
-    page.goto(base)
-    page.wait_for_selector(".gah-sw-chip", state="attached")
-    page.evaluate(f"document.documentElement.setAttribute('data-theme', '{theme}')")
-    more_btn = page.locator(".gah-head-more")
-    if more_btn.is_visible():
-        more_btn.click()
-    page.locator(".gah-sw-chip").wait_for(state="visible")
-    page.locator(".gah-sw-chip").click()
-    page.wait_for_selector(".gah-sw")
-    page.get_by_role("tab", name="\u6210\u5458").click()
-    page.wait_for_selector(".gah-sw-list .gah-sw-member")
-    return page
-
-
-def test_swarm_members_fixed_columns_alignment_and_accessibility(swarm_app, browser):
-    _, base = swarm_app
-    page = _open_members(browser, base, width=1280, height=860, theme="light")
+    page = browser.new_page(locale="zh-CN", viewport={"width": 1280, "height": 860})
+    errors = []
+    page.on("pageerror", lambda err: errors.append(str(err)))
     try:
-        metrics = page.evaluate("""() => {
-            const rows = [...document.querySelectorAll('.gah-sw-list .gah-sw-member')];
-            return {
-                listOverflow: document.querySelector('.gah-sw-list').scrollWidth - document.querySelector('.gah-sw-list').clientWidth,
-                rows: rows.map(row => {
-                    const handle = row.querySelector('.gah-sw-handle');
-                    const top = row.querySelector('.gah-sw-main-top');
-                    const detail = row.querySelector('.gah-sw-detail');
-                    const modelTag = row.querySelector('.gah-sw-model-tag');
-                    const role = row.querySelector('.gah-sw-role');
-                    const st = row.querySelector('.gah-sw-st');
-                    const stall = row.querySelector('.gah-sw-stall');
-                    const dot = row.querySelector('.gah-sw-dot');
-                    const openBtn = row.querySelector('.gah-sw-act-open');
-                    const stopBtn = row.querySelector('.gah-sw-act-stop');
-                    const delBtn = row.querySelector('.gah-sw-act-danger');
-                    const rect = el => el ? el.getBoundingClientRect() : null;
-                    const hRect = rect(handle);
-                    const hStyle = getComputedStyle(handle);
-                    return {
-                        name: handle.textContent,
-                        handleTitle: handle.getAttribute('title'),
-                        handleLines: handle.getClientRects().length,
-                        handleWhiteSpace: hStyle.whiteSpace,
-                        handleHeight: hRect.height,
-                        rowHeight: rect(row.querySelector('.gah-sw-row')).height,
-                        rowBg: getComputedStyle(row).backgroundColor,
-                        hasMeBadge: !!row.querySelector('.gah-sw-me'),
-                        topBottom: rect(top).bottom,
-                        detailTop: rect(detail).top,
-                        detailTitle: detail.getAttribute('title'),
-                        roleTitle: role ? role.getAttribute('title') : null,
-                        modelText: modelTag ? modelTag.textContent : null,
-                        modelTitle: modelTag ? modelTag.getAttribute('title') : null,
-                        modelTruncated: modelTag ? modelTag.scrollWidth > modelTag.clientWidth + 1 : false,
-                        stRight: Math.round(rect(st).right),
-                        stallHeight: stall ? rect(stall).height : null,
-                        dotBg: getComputedStyle(dot).backgroundColor,
-                        openBtn: openBtn ? {
-                            left: Math.round(rect(openBtn).left),
-                            title: openBtn.getAttribute('title'),
-                            ariaLabel: openBtn.getAttribute('aria-label'),
-                        } : null,
-                        stopBtn: stopBtn ? {
-                            left: Math.round(rect(stopBtn).left),
-                            right: Math.round(rect(stopBtn).right),
-                            title: stopBtn.getAttribute('title'),
-                            ariaLabel: stopBtn.getAttribute('aria-label'),
-                            color: getComputedStyle(stopBtn).color,
-                        } : null,
-                        delBtn: delBtn ? {
-                            left: Math.round(rect(delBtn).left),
-                            title: delBtn.getAttribute('title'),
-                            ariaLabel: delBtn.getAttribute('aria-label'),
-                            color: getComputedStyle(delBtn).color,
-                        } : null,
-                    };
-                }),
-            };
-        }""")
+        page.goto(base)
+        # Main chat hides [Swarm] wake cards and internal filler, shows user message & swarm_report
+        page.wait_for_selector(".gah-sw-strip")
+        assert page.locator(".swarm-wake").count() == 0
+        chat_text = page.locator("#thread").inner_text()
+        assert "已经招好下载员和剪辑师" in chat_text
+        assert "今日 3 条切片已全部完成！" in chat_text
+        assert "internal filler that stays hidden" not in chat_text
 
-        assert metrics["listOverflow"] <= 1, metrics["listOverflow"]
-        rows = metrics["rows"]
-        assert len(rows) == 6
+        # Live status strip shows latest employee-to-employee collaboration right in main chat
+        strip_text = page.locator(".gah-sw-strip").inner_text()
+        assert "下载员 → 剪辑师" in strip_text
 
-        # 1. No member handle wraps; every handle has tooltip and uniform row height.
-        row_heights = [r["rowHeight"] for r in rows]
-        assert max(row_heights) - min(row_heights) <= 2, row_heights
-        for r in rows:
-            assert r["handleWhiteSpace"] == "nowrap", r
-            assert r["handleHeight"] < 24, r
-            assert r["handleTitle"] == r["name"], r
-            # Two-line layout: detail sits strictly below top row
-            assert r["detailTop"] >= r["topBottom"] - 1, r
+        # Pending non-blocking question card works via clickable option
+        page.locator(".gah-sw-qcard .gah-sw-opt", has_text="偏搞笑").click()
+        page.wait_for_timeout(150)
+        assert answered and answered[0]["question_id"] == "q1" and answered[0]["answer"] == "偏搞笑"
 
-        # 2. Model + effort stays fully readable for typical long slugs and always has tooltip.
-        clip_row = next(r for r in rows if r["name"] == "@clip-judge")
-        assert clip_row["modelText"] == "acp:agy:gemini-4-neon \u00b7 high"
-        assert not clip_row["modelTruncated"]
-        assert clip_row["modelTitle"] == "acp:agy:gemini-4-neon \u00b7 high"
-        assert "\u526a\u8f91\u8bc4\u5ba1" in (clip_row["roleTitle"] or "")
+        # Switch to Team Activity tab -> full live employee-to-employee feed, roster, schedules
+        page.locator(".gah-sw-strip button", has_text="团队动态").click()
+        page.wait_for_selector(".gah-sw-feed .gah-sw-msg")
+        feed_text = page.locator(".gah-sw-feed").inner_text()
+        assert "下载员" in feed_text and "剪辑师" in feed_text
+        assert "1:20:00 有高能" in feed_text
 
-        # 3. Fixed columns: status right edge & each action slot align across all rows.
-        st_rights = {r["stRight"] for r in rows}
-        assert max(st_rights) - min(st_rights) <= 1, st_rights
-        open_lefts = {r["openBtn"]["left"] for r in rows if r["openBtn"]}
-        stop_lefts = {r["stopBtn"]["left"] for r in rows if r["stopBtn"]}
-        del_lefts = {r["delBtn"]["left"] for r in rows if r["delBtn"]}
-        assert max(open_lefts) - min(open_lefts) <= 1, open_lefts
-        assert max(stop_lefts) - min(stop_lefts) <= 1, stop_lefts
-        assert max(del_lefts) - min(del_lefts) <= 1, del_lefts
+        page.get_by_role("tab", name="员工花名册").click()
+        page.wait_for_selector(".gah-sw-roster .gah-sw-card[data-member='剪辑师']")
+        assert page.locator(".gah-sw-card[data-member='下载员'] .gah-sw-slot").count() == 1
 
-        # Stalled badge stays single-line.
-        story_row = next(r for r in rows if r["name"] == "@story-writer")
-        assert story_row["stallHeight"] is not None and story_row["stallHeight"] < 24
-
-        # 4. Semantic status dot colors are distinct across idle / running / recovering / error.
-        by_name = {r["name"]: r for r in rows}
-        dot_colors = {
-            by_name["@coordinator"]["dotBg"],
-            by_name["@clip-judge"]["dotBg"],
-            by_name["@audio-mixer"]["dotBg"],
-            by_name["@qa-auditor"]["dotBg"],
-        }
-        assert len(dot_colors) == 4, dot_colors
-
-        # 5. Current-session row uses explicit badge, not a fake gray selection fill.
-        assert by_name["@coordinator"]["hasMeBadge"] is True
-        assert by_name["@clip-judge"]["hasMeBadge"] is False
-        assert by_name["@coordinator"]["rowBg"] == by_name["@clip-judge"]["rowBg"]
-
-        # 6. Action icons have title & aria-label, and stop vs remove are visually distinct & spaced.
-        for r in rows:
-            for key in ("openBtn", "stopBtn", "delBtn"):
-                btn = r[key]
-                if btn:
-                    assert btn["title"], (r["name"], key)
-                    assert btn["ariaLabel"], (r["name"], key)
-            if r["stopBtn"] and r["delBtn"]:
-                assert r["delBtn"]["left"] - r["stopBtn"]["right"] >= 10, r
-                assert r["stopBtn"]["color"] != r["delBtn"]["color"], r
-
-        # 7. Expanding a row marks it open consistently and renders a clean Respawn button.
-        member_btn = page.locator(".gah-sw-member").nth(1).locator(".gah-sw-name")
-        member_btn.click()
-        pw.expect(member_btn).to_have_attribute("aria-expanded", "true")
-        pw.expect(page.locator(".gah-sw-member").nth(1)).to_have_class(
-            "gah-sw-member open"
-        )
-        respawn_rect = page.locator(".gah-sw-respawn").bounding_box()
-        assert respawn_rect is not None
-        assert respawn_rect["width"] >= 70 and respawn_rect["height"] <= 34, respawn_rect
-    finally:
-        page.close()
-
-
-def test_swarm_members_mobile_viewport_no_horizontal_overflow(swarm_app, browser):
-    _, base = swarm_app
-    page = _open_members(browser, base, width=390, height=844, theme="dark")
-    try:
-        overflow = page.evaluate("""() => {
-            const pop = document.querySelector('.gah-sw');
-            const list = document.querySelector('.gah-sw-list');
-            return {
-                popOverflow: pop.scrollWidth - pop.clientWidth,
-                listOverflow: list.scrollWidth - list.clientWidth,
-                maxHandleHeight: Math.max(...[...document.querySelectorAll('.gah-sw-handle')].map(el => el.getBoundingClientRect().height)),
-            };
-        }""")
-        assert overflow["popOverflow"] <= 1, overflow
-        assert overflow["listOverflow"] <= 1, overflow
-        assert overflow["maxHandleHeight"] < 24, overflow
+        page.get_by_role("tab", name="定时巡检").click()
+        assert "每2小时巡检" in page.locator(".gah-sw-schedules").inner_text()
+        assert not errors, errors
     finally:
         page.close()

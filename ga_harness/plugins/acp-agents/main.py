@@ -1531,15 +1531,16 @@ CONDUCTOR_NOTE = ('\n[Conductor tools for this session come from the `ga-tools` 
                   'Use them exactly as the conductor instructions above describe.]\n')
 
 
-SWARM_NOTE = ('\n[Swarm tools come from the `ga-tools` MCP server. Sync results with board_post '
-              'or the task tools before finishing your reply. The reply ends your turn.]\n')
+SWARM_NOTE = ('\n[Swarm tools come from the `ga-tools` MCP server. Use swarm_send to hand off work '
+              'directly to teammates (or report to boss), or swarm_report to update the user. '
+              'Finishing your reply ends your turn.]\n')
 
 
 def swarm_of(ctx):
     """Optional worker service, resolved at run time just like conductor.bridge."""
     impl = ctx.get('swarm.bridge')
     try:
-        return impl if impl is not None and impl.role() in ('member', 'coordinator') else None
+        return impl if impl is not None and impl.role() in ('member', 'coordinator', 'boss') else None
     except Exception:  # swarm unavailable: plain chat
         return None
 
@@ -1708,15 +1709,15 @@ def apply(ctx, config):
     def prompt(text, nxt):
         text = nxt(text)
         tools = ctx.get('ga.tools').names() if ctx.has('ga.tools') else ()
-        if 'conductor_dispatch' in tools or 'swarm_add_member' in tools:
+        if 'conductor_dispatch' in tools or 'swarm_hire' in tools:
             try:
                 found = agents(config)
             except ValueError:
                 found = AGENTS
-            if 'swarm_add_member' in tools:
+            if 'swarm_hire' in tools:
                 names = ', '.join(f'{key} ({spec["name"]})' for key, spec in found.items())
                 text += ('\nExternal coding agents (ACP): use model "acp:<agent>" or "acp:<agent>:<model>" '
-                         'in swarm_add_member or swarm_set_member_model. Check swarm_models for availability '
+                         'in swarm_hire or swarm_update_member. Check swarm_models for availability '
                          'and model IDs. Agents: ' + names + '.\n')
             if 'conductor_dispatch' not in tools:
                 return text

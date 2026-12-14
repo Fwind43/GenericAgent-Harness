@@ -605,7 +605,7 @@ def acp_env(acp, tmp_path, monkeypatch):
     sessions.close()
 
 
-@pytest.mark.parametrize("role", ["member", "coordinator"])
+@pytest.mark.parametrize("role", ["member", "boss", "coordinator"])
 def test_swarm_direct_request_bridges_role_and_worker_tools(acp_env, role):
     calls, results = [], {}
 
@@ -656,12 +656,12 @@ def test_swarm_direct_request_bridges_role_and_worker_tools(acp_env, role):
 
 def test_swarm_coordinator_gets_acp_model_hint(acp_env):
     hooks = {}
-    ctx = _FakeCtx({"ga.tools": SimpleNamespace(names=lambda: ["swarm_add_member"])})
+    ctx = _FakeCtx({"ga.tools": SimpleNamespace(names=lambda: ["swarm_hire"])})
     ctx.on = hooks.__setitem__
     acp_env.acp.apply(ctx, acp_env.config)
     prompt = hooks["ga.system_prompt"]("base", lambda text: text)
     assert "acp:<agent>:<model>" in prompt and "agy (Antigravity)" in prompt
-    assert "swarm_set_member_model" in prompt and "conductor_dispatch" not in prompt
+    assert "swarm_update_member" in prompt and "conductor_dispatch" not in prompt
 
 
 def test_conductor_mode_isolation_blocks_plugin_control_and_write_tools(acp_env):
