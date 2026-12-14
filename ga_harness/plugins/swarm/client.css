@@ -480,7 +480,8 @@ html[data-theme="dark"] .gah-sw-avatar.tone-p4 { color: #fb7185; }
   color: var(--muted);
 }
 .gah-sw-sys-main { word-break: break-word; }
-.gah-sw-sys-model {
+.gah-sw-sys-model,
+.gah-sw-sys-effort {
   display: inline-flex;
   align-items: center;
   padding: 1px 7px;
@@ -492,6 +493,12 @@ html[data-theme="dark"] .gah-sw-avatar.tone-p4 { color: #fb7185; }
   border: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
   color: var(--text);
   opacity: 0.85;
+}
+.gah-sw-sys-effort {
+  background: var(--sw-info-bg);
+  border-color: color-mix(in srgb, var(--sw-info-bar) 25%, transparent);
+  color: var(--sw-info);
+  opacity: 1;
 }
 
 /* Substantive message card */
@@ -745,6 +752,28 @@ html[data-theme="dark"] .gah-sw-avatar.tone-p4 { color: #fb7185; }
   color: var(--danger);
 }
 
+.gah-sw-boss-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.gah-sw-meta-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 7px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  background: var(--surface-muted);
+  border: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+  color: var(--muted);
+}
+.gah-sw-meta-pill.accent {
+  background: var(--sw-info-bg);
+  border-color: color-mix(in srgb, var(--sw-info-bar) 22%, transparent);
+  color: var(--sw-info);
+}
 .gah-sw-runs,
 .gah-sw-model-tag {
   font-size: 12px;
@@ -764,10 +793,20 @@ html[data-theme="dark"] .gah-sw-avatar.tone-p4 { color: #fb7185; }
   height: 28px;
   padding: 0 8px;
   border-radius: 8px;
-  max-width: 220px;
+  max-width: 210px;
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--text);
+}
+.gah-sw-card-actions select.gah-sw-effort-select {
+  max-width: 122px;
+  color: var(--muted);
+}
+.gah-sw-card-actions select.gah-sw-effort-select.is-set {
+  color: var(--sw-info);
+  border-color: color-mix(in srgb, var(--sw-info-bar) 35%, var(--border));
+  background: color-mix(in srgb, var(--sw-info-bar) 6%, var(--surface));
+  font-weight: 500;
 }
 
 .gah-sw-summary {

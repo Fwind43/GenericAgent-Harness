@@ -39,7 +39,8 @@ type SwarmState = {
 };
 type ModelRow = { key?: string | null; name: string; model?: string | null };
 type AgentRow = { name: string; model: string; available: boolean; models: string[] };
-type Catalog = { models: ModelRow[]; acp_agents?: AgentRow[] };
+type Catalog = { models: ModelRow[]; efforts?: string[]; acp_agents?: AgentRow[] };
+const DEFAULT_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 const SwarmIcon = () => (
   <svg className="gah-sw-icon" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.4">
@@ -137,14 +138,29 @@ const fmtInterval = (secs: number) => {
 };
 
 function renderSystemText(text: string) {
-  const modelMatch = text.match(/^(.*?)\s*·\s*model:\s*(.+)$/);
-  if (modelMatch) {
-    return (
-      <>
-        <span className="gah-sw-sys-main">{modelMatch[1]}</span>
-        <span className="gah-sw-sys-model">{modelMatch[2]}</span>
-      </>
-    );
+  const parts = text.split(/\s*·\s*/);
+  if (parts.length > 1) {
+    const main: string[] = [];
+    const chips: { kind: 'model' | 'effort'; label: string }[] = [];
+    for (const part of parts) {
+      const mModel = part.match(/^model:\s*(.+)$/i);
+      const mEffort = part.match(/^effort:\s*(.+)$/i);
+      if (mModel) chips.push({ kind: 'model', label: mModel[1] });
+      else if (mEffort) chips.push({ kind: 'effort', label: mEffort[1] });
+      else main.push(part);
+    }
+    if (chips.length) {
+      return (
+        <>
+          <span className="gah-sw-sys-main">{main.join(' · ')}</span>
+          {chips.map((c, i) => (
+            <span key={i} className={c.kind === 'effort' ? 'gah-sw-sys-effort' : 'gah-sw-sys-model'}>
+              {c.kind === 'effort' ? T(`强度 ${c.label}`, `effort: ${c.label}`) : c.label}
+            </span>
+          ))}
+        </>
+      );
+    }
   }
   return <span className="gah-sw-sys-main">{text}</span>;
 }
@@ -486,8 +502,8 @@ function ActivityFeed({ view, openSession }: { view: View; openSession: (id: str
   );
 }
 
-function RosterPanel({ view, busy, api, post, openSession }: {
-  view: View; busy: boolean; api: PluginAPI;
+function RosterPanel({ view, state, busy, api, post, openSession }: {
+  view: View; state: HostState; busy: boolean; api: PluginAPI;
   post: <T = unknown>(path: string, body?: Record<string, unknown>) => Promise<T | null>;
   openSession: (id: string, title?: string) => Promise<void>;
 }) {
@@ -499,6 +515,15 @@ function RosterPanel({ view, busy, api, post, openSession }: {
     }).catch(() => {});
     return () => { alive = false; };
   }, [api, view.id]);
+
+  const baseEfforts = catalog?.efforts?.length
+    ? catalog.efforts
+    : (state.effort?.options?.length ? state.effort.options : DEFAULT_EFFORTS);
+  const bossModelItem = view.me === 'boss'
+    ? state.models?.items?.find(it => it.id === state.models?.current)
+    : undefined;
+  const bossModelName = bossModelItem?.name || bossModelItem?.model || '';
+  const bossEffort = view.me === 'boss' ? (state.effort?.current || '') : '';
 
   return (
     <div className="gah-sw-pane">
@@ -514,7 +539,11 @@ function RosterPanel({ view, busy, api, post, openSession }: {
                   {statusText(view.boss.status)}
                 </span>
               </div>
-              <span className="gah-sw-runs">{T(`已执行 ${view.boss.runs} 轮`, `${view.boss.runs} runs`)}</span>
+              <div className="gah-sw-boss-meta">
+                <span className="gah-sw-runs">{T(`已执行 ${view.boss.runs} 轮`, `${view.boss.runs} runs`)}</span>
+                {bossModelName ? <span className="gah-sw-meta-pill">{bossModelName}</span> : null}
+                {bossEffort ? <span className="gah-sw-meta-pill accent">{T(`强度: ${bossEffort}`, `Effort: ${bossEffort}`)}</span> : null}
+              </div>
             </div>
             <div className="gah-sw-card-actions">
               {view.me !== 'boss' ? (
@@ -535,6 +564,13 @@ function RosterPanel({ view, busy, api, post, openSession }: {
           </div>
         ) : view.members.map(m => {
           const currentModel = m.model_key || m.model || '';
+          const availableAcp = (catalog?.acp_agents || []).filter(a => a.available);
+          const knownModel = !currentModel
+            || Boolean(catalog?.models.some(r => (r.key || r.name) === currentModel))
+            || availableAcp.some(a => a.model === currentModel);
+          const effortOptions = m.effort && !baseEfforts.includes(m.effort)
+            ? [...baseEfforts, m.effort]
+            : baseEfforts;
           return (
             <div key={m.name} className="gah-sw-card" data-member={m.name}>
               <div className="gah-sw-card-head">
@@ -552,22 +588,39 @@ function RosterPanel({ view, busy, api, post, openSession }: {
                 <div className="gah-sw-card-actions">
                   {catalog ? (
                     <select
+                      className="gah-sw-model-select"
                       aria-label={T(`为 ${m.name} 选择模型`, `Model for ${m.name}`)}
                       value={currentModel}
                       disabled={busy}
                       onChange={e => void post('model', { name: m.name, model: e.target.value })}
                     >
                       <option value="">{T('跟随老板默认模型', 'Inherit Boss model')}</option>
+                      {!knownModel ? (
+                        <option value={currentModel}>{m.model || currentModel}</option>
+                      ) : null}
                       {catalog.models.map(r => (
                         <option key={r.key || r.name} value={r.key || r.name}>{r.name}</option>
                       ))}
-                      {(catalog.acp_agents || []).filter(a => a.available).map(a => (
+                      {availableAcp.map(a => (
                         <option key={a.model} value={a.model}>{`ACP: ${a.name}`}</option>
                       ))}
                     </select>
                   ) : (
                     <span className="gah-sw-model-tag">{m.model || T('默认模型', 'Default')}</span>
                   )}
+                  <select
+                    className={`gah-sw-effort-select${m.effort ? ' is-set' : ''}`}
+                    aria-label={T(`为 ${m.name} 选择推理强度`, `Reasoning effort for ${m.name}`)}
+                    title={T('推理强度（选“默认”则跟随老板或模型默认）', 'Reasoning effort (default inherits Boss/model default)')}
+                    value={m.effort || ''}
+                    disabled={busy}
+                    onChange={e => void post('model', { name: m.name, effort: e.target.value })}
+                  >
+                    <option value="">{T('强度: 默认', 'Effort: default')}</option>
+                    {effortOptions.map(lv => (
+                      <option key={lv} value={lv}>{T(`强度: ${lv}`, `Effort: ${lv}`)}</option>
+                    ))}
+                  </select>
                   {m.running_threads > 0 ? (
                     <button type="button" className="danger" disabled={busy} onClick={() => void post('cancel', { member: m.name })}>
                       {T('停止', 'Stop')}
@@ -711,7 +764,7 @@ function TeamActivityView({ api }: { api: PluginAPI }) {
 
         <div className="gah-sw-body">
           {tab === 'feed' ? <ActivityFeed view={view} openSession={openSession} /> : null}
-          {tab === 'roster' ? <RosterPanel view={view} busy={busy} api={api} post={post} openSession={openSession} /> : null}
+          {tab === 'roster' ? <RosterPanel view={view} state={state} busy={busy} api={api} post={post} openSession={openSession} /> : null}
           {tab === 'boss' && view.me === 'boss' ? (
             <div className="gah-sw-pane gah-sw-pane-proc">
               <BossProcessLog key={sid} sid={sid} messages={state.messages ?? []} position={position} />

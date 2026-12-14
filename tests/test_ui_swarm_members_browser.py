@@ -30,7 +30,7 @@ def _mock_swarm_snapshot(sid: str) -> dict:
                     "summary": "下载直播并直接交给剪辑师",
                     "model": "acp:agy:gemini-4-neon",
                     "model_key": None,
-                    "effort": None,
+                    "effort": "high",
                     "status": "idle",
                     "running_threads": 0,
                     "pending": 0,
@@ -90,6 +90,7 @@ def test_boss_chat_hides_bg_wakes_and_team_activity_shows_peer_feed(output_app, 
     swarm_dir = PLUGINS / "swarm"
     sid = fe.sessions.current(light=True)["id"]
     answered = []
+    model_updates = []
 
     fe.web.register(
         "swarm",
@@ -97,7 +98,12 @@ def test_boss_chat_hides_bg_wakes_and_team_activity_shows_peer_feed(output_app, 
         style=swarm_dir / "client.css",
         order=37,
         routes={
-            ("POST", "models"): lambda req: (200, {"models": [{"key": "m1", "name": "Claude Opus"}], "acp_agents": []}),
+            ("POST", "models"): lambda req: (200, {
+                "models": [{"key": "m1", "name": "Claude Opus"}],
+                "efforts": ["low", "medium", "high", "xhigh", "max"],
+                "acp_agents": [],
+            }),
+            ("POST", "model"): lambda req: (model_updates.append(req.get("body") or {}), (200, {"ok": True}))[1],
             ("POST", "answer"): lambda req: (answered.append(req.get("body") or {}), (200, {"ok": True}))[1],
             ("POST", "pause"): lambda req: (200, {"paused": True}),
         },
@@ -162,6 +168,12 @@ def test_boss_chat_hides_bg_wakes_and_team_activity_shows_peer_feed(output_app, 
         page.get_by_role("tab", name="员工花名册").click()
         page.wait_for_selector(".gah-sw-roster .gah-sw-card[data-member='剪辑师']")
         assert page.locator(".gah-sw-card[data-member='下载员'] .gah-sw-slot").count() == 1
+        dl_effort = page.locator(".gah-sw-card[data-member='下载员'] .gah-sw-effort-select")
+        assert dl_effort.input_value() == "high"
+        ed_effort = page.locator(".gah-sw-card[data-member='剪辑师'] .gah-sw-effort-select")
+        ed_effort.select_option("xhigh")
+        page.wait_for_timeout(150)
+        assert model_updates and model_updates[0]["name"] == "剪辑师" and model_updates[0]["effort"] == "xhigh"
 
         page.get_by_role("tab", name="定时巡检").click()
         assert "每2小时巡检" in page.locator(".gah-sw-schedules").inner_text()

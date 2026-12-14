@@ -24,6 +24,7 @@ import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
+from ga_harness.sessions import EFFORTS
 from ga_harness.worker import EMPTY_REPLY, LLM_FAILED
 
 log = logging.getLogger(__name__)
@@ -432,11 +433,27 @@ def apply(ctx, config):
                     pass
             sessions.remember_for(sid, model=model, model_key=model_key, effort=effort)
 
-    def _sync_member_model_to_idle_sessions(member):
+    def _effective_member_model(team, member):
+        """Resolve member's effective (model, model_key, effort), inheriting from boss when unset."""
+        model, model_key, effort = member.get("model"), member.get("model_key"), member.get("effort")
+        if not model or not effort:
+            try:
+                bstate = sessions.state_of(team["id"]) or {}
+                if not model:
+                    model = bstate.get("model")
+                    model_key = bstate.get("model_key")
+                if not effort:
+                    effort = bstate.get("effort")
+            except Exception:
+                pass
+        return model, model_key, effort
+
+    def _sync_member_model_to_idle_sessions(team, member):
+        model, model_key, effort = _effective_member_model(team, member)
         for slot in (member.get("threads") or {}).values():
             if slot.get("status") not in ("running", "starting") and not _busy(slot["session"]):
                 try:
-                    _bind_session_model(slot["session"], member.get("model"), member.get("model_key"), member.get("effort"))
+                    _bind_session_model(slot["session"], model, model_key, effort)
                 except Exception:
                     log.debug("swarm: deferred model sync for %s", slot["session"], exc_info=True)
 
@@ -506,17 +523,8 @@ def apply(ctx, config):
             select=False,
         )
         sid = created["id"]
-        # Apply member's configured model/effort, or inherit boss's model when unset.
-        model, model_key, effort = member.get("model"), member.get("model_key"), member.get("effort")
-        if not model:
-            try:
-                bstate = sessions.state_of(team["id"]) or {}
-                model = bstate.get("model")
-                model_key = bstate.get("model_key")
-                if not effort:
-                    effort = bstate.get("effort")
-            except Exception:
-                pass
+        # Apply member's configured model/effort, or inherit boss's model/effort when unset.
+        model, model_key, effort = _effective_member_model(team, member)
         if model or effort:
             try:
                 _bind_session_model(sid, model, model_key, effort)
@@ -639,14 +647,16 @@ def apply(ctx, config):
                 "[Swarm] Resume your interrupted work in this session. Check your previous steps and "
                 "workspace files first so you do not duplicate already-completed actions.\n\n" + text
             )
-        # Ensure latest member model settings are synced before starting employee run.
+        # Ensure latest member model/effort settings are synced before starting employee run.
         if actor != BOSS:
             member = team["members"].get(actor)
-            if member and member.get("model"):
-                try:
-                    _bind_session_model(slot["session"], member.get("model"), member.get("model_key"), member.get("effort"))
-                except Exception:
-                    pass
+            if member:
+                model, model_key, effort = _effective_member_model(team, member)
+                if model or effort:
+                    try:
+                        _bind_session_model(slot["session"], model, model_key, effort)
+                    except Exception:
+                        pass
         try:
             record = runs.start(
                 text,
@@ -1008,11 +1018,13 @@ def apply(ctx, config):
             }
             _add_message(
                 team, BOSS, "system",
-                f"Hired {name} ({role})" + (f" · model: {model_info['model']}" if model_info["model"] else ""),
+                f"Hired {name} ({role})"
+                + (f" · model: {model_info['model']}" if model_info["model"] else "")
+                + (f" · effort: {effort}" if effort else ""),
                 thread="main", kind="system", from_session=team["id"],
             )
         _publish()
-        return {"ok": True, "name": name, "role": role, "model": model_info["model"],
+        return {"ok": True, "name": name, "role": role, "model": model_info["model"], "effort": effort,
                 "sop_file": str(sop_path), "notes_file": str(notes_path)}
 
     def update_member(body):
@@ -1050,7 +1062,7 @@ def apply(ctx, config):
             if not changed:
                 raise ValueError("nothing to update: pass role, summary, sop, model or effort")
             if model_changed:
-                _sync_member_model_to_idle_sessions(member)
+                _sync_member_model_to_idle_sessions(team, member)
         _publish()
         return {"ok": True, "name": member["name"], "updated": changed,
                 "model": member.get("model"), "effort": member.get("effort")}
@@ -1367,6 +1379,7 @@ def apply(ctx, config):
                 acp_rows = []
         return {
             "models": [{"key": r.get("key"), "name": r["name"], "model": r.get("model")} for r in rows],
+            "efforts": list(EFFORTS),
             "acp_agents": [
                 {"name": a["id"], "model": f"acp:{a['id']}", "available": bool(a.get("available")),
                  "models": list(a.get("models") or [])}
@@ -1389,7 +1402,7 @@ def apply(ctx, config):
                 member["model_key"] = minfo["model_key"]
             if "effort" in body:
                 member["effort"] = _resolve_effort(body.get("effort"))
-            _sync_member_model_to_idle_sessions(member)
+            _sync_member_model_to_idle_sessions(team, member)
         _publish()
         return {"ok": True, "name": member["name"], "model": member.get("model"), "effort": member.get("effort")}
 

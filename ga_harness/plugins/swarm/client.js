@@ -1,5 +1,6 @@
 (function(jsxRuntime, react, sdk) {
   "use strict";
+  const DEFAULT_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
   const SwarmIcon = () => /* @__PURE__ */ jsxRuntime.jsxs("svg", { className: "gah-sw-icon", viewBox: "0 0 16 16", width: "14", height: "14", "aria-hidden": "true", fill: "none", stroke: "currentColor", strokeWidth: "1.4", children: [
     /* @__PURE__ */ jsxRuntime.jsx("circle", { cx: "8", cy: "3.2", r: "1.7" }),
     /* @__PURE__ */ jsxRuntime.jsx("circle", { cx: "3.2", cy: "12", r: "1.7" }),
@@ -75,12 +76,23 @@
     return `${Number.isInteger(h) ? h : h.toFixed(1)}${sdk.T("小时", "h")}`;
   };
   function renderSystemText(text) {
-    const modelMatch = text.match(/^(.*?)\s*·\s*model:\s*(.+)$/);
-    if (modelMatch) {
-      return /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
-        /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-sys-main", children: modelMatch[1] }),
-        /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-sys-model", children: modelMatch[2] })
-      ] });
+    const parts = text.split(/\s*·\s*/);
+    if (parts.length > 1) {
+      const main = [];
+      const chips = [];
+      for (const part of parts) {
+        const mModel = part.match(/^model:\s*(.+)$/i);
+        const mEffort = part.match(/^effort:\s*(.+)$/i);
+        if (mModel) chips.push({ kind: "model", label: mModel[1] });
+        else if (mEffort) chips.push({ kind: "effort", label: mEffort[1] });
+        else main.push(part);
+      }
+      if (chips.length) {
+        return /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
+          /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-sys-main", children: main.join(" · ") }),
+          chips.map((c, i) => /* @__PURE__ */ jsxRuntime.jsx("span", { className: c.kind === "effort" ? "gah-sw-sys-effort" : "gah-sw-sys-model", children: c.kind === "effort" ? sdk.T(`强度 ${c.label}`, `effort: ${c.label}`) : c.label }, i))
+        ] });
+      }
     }
     return /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-sys-main", children: text });
   }
@@ -380,7 +392,8 @@
       }) }) })
     ] });
   }
-  function RosterPanel({ view, busy, api, post, openSession }) {
+  function RosterPanel({ view, state, busy, api, post, openSession }) {
+    var _a, _b, _c, _d, _e, _f;
     const [catalog, setCatalog] = react.useState(null);
     react.useEffect(() => {
       let alive = true;
@@ -392,6 +405,13 @@
         alive = false;
       };
     }, [api, view.id]);
+    const baseEfforts = ((_a = catalog == null ? void 0 : catalog.efforts) == null ? void 0 : _a.length) ? catalog.efforts : ((_c = (_b = state.effort) == null ? void 0 : _b.options) == null ? void 0 : _c.length) ? state.effort.options : DEFAULT_EFFORTS;
+    const bossModelItem = view.me === "boss" ? (_e = (_d = state.models) == null ? void 0 : _d.items) == null ? void 0 : _e.find((it) => {
+      var _a2;
+      return it.id === ((_a2 = state.models) == null ? void 0 : _a2.current);
+    }) : void 0;
+    const bossModelName = (bossModelItem == null ? void 0 : bossModelItem.name) || (bossModelItem == null ? void 0 : bossModelItem.model) || "";
+    const bossEffort = view.me === "boss" ? ((_f = state.effort) == null ? void 0 : _f.current) || "" : "";
     return /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-pane", children: /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-roster", children: [
       /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-card boss-card", children: [
         /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-card-head", children: [
@@ -404,7 +424,11 @@
                 statusText(view.boss.status)
               ] })
             ] }),
-            /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-runs", children: sdk.T(`已执行 ${view.boss.runs} 轮`, `${view.boss.runs} runs`) })
+            /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-boss-meta", children: [
+              /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-runs", children: sdk.T(`已执行 ${view.boss.runs} 轮`, `${view.boss.runs} runs`) }),
+              bossModelName ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-meta-pill", children: bossModelName }) : null,
+              bossEffort ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-meta-pill accent", children: sdk.T(`强度: ${bossEffort}`, `Effort: ${bossEffort}`) }) : null
+            ] })
           ] }),
           /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-card-actions", children: view.me !== "boss" ? /* @__PURE__ */ jsxRuntime.jsxs("button", { type: "button", onClick: () => void openSession(view.id, sdk.T("老板会话", "Boss")), children: [
             /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("打开会话", "Open") }),
@@ -418,6 +442,9 @@
         /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("直接告诉老板你的目标，老板会根据需要自行招募员工并分工。", "Tell the Boss your goal and they will hire employees as needed.") })
       ] }) : view.members.map((m) => {
         const currentModel = m.model_key || m.model || "";
+        const availableAcp = ((catalog == null ? void 0 : catalog.acp_agents) || []).filter((a) => a.available);
+        const knownModel = !currentModel || Boolean(catalog == null ? void 0 : catalog.models.some((r) => (r.key || r.name) === currentModel)) || availableAcp.some((a) => a.model === currentModel);
+        const effortOptions = m.effort && !baseEfforts.includes(m.effort) ? [...baseEfforts, m.effort] : baseEfforts;
         return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-card", "data-member": m.name, children: [
           /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-card-head", children: [
             /* @__PURE__ */ jsxRuntime.jsx("span", { className: `gah-sw-avatar tone-${actorTone(m.name)}`, "aria-hidden": "true", children: actorInitial(m.name) }),
@@ -433,17 +460,34 @@
               catalog ? /* @__PURE__ */ jsxRuntime.jsxs(
                 "select",
                 {
+                  className: "gah-sw-model-select",
                   "aria-label": sdk.T(`为 ${m.name} 选择模型`, `Model for ${m.name}`),
                   value: currentModel,
                   disabled: busy,
                   onChange: (e) => void post("model", { name: m.name, model: e.target.value }),
                   children: [
                     /* @__PURE__ */ jsxRuntime.jsx("option", { value: "", children: sdk.T("跟随老板默认模型", "Inherit Boss model") }),
+                    !knownModel ? /* @__PURE__ */ jsxRuntime.jsx("option", { value: currentModel, children: m.model || currentModel }) : null,
                     catalog.models.map((r) => /* @__PURE__ */ jsxRuntime.jsx("option", { value: r.key || r.name, children: r.name }, r.key || r.name)),
-                    (catalog.acp_agents || []).filter((a) => a.available).map((a) => /* @__PURE__ */ jsxRuntime.jsx("option", { value: a.model, children: `ACP: ${a.name}` }, a.model))
+                    availableAcp.map((a) => /* @__PURE__ */ jsxRuntime.jsx("option", { value: a.model, children: `ACP: ${a.name}` }, a.model))
                   ]
                 }
               ) : /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-model-tag", children: m.model || sdk.T("默认模型", "Default") }),
+              /* @__PURE__ */ jsxRuntime.jsxs(
+                "select",
+                {
+                  className: `gah-sw-effort-select${m.effort ? " is-set" : ""}`,
+                  "aria-label": sdk.T(`为 ${m.name} 选择推理强度`, `Reasoning effort for ${m.name}`),
+                  title: sdk.T("推理强度（选“默认”则跟随老板或模型默认）", "Reasoning effort (default inherits Boss/model default)"),
+                  value: m.effort || "",
+                  disabled: busy,
+                  onChange: (e) => void post("model", { name: m.name, effort: e.target.value }),
+                  children: [
+                    /* @__PURE__ */ jsxRuntime.jsx("option", { value: "", children: sdk.T("强度: 默认", "Effort: default") }),
+                    effortOptions.map((lv) => /* @__PURE__ */ jsxRuntime.jsx("option", { value: lv, children: sdk.T(`强度: ${lv}`, `Effort: ${lv}`) }, lv))
+                  ]
+                }
+              ),
               m.running_threads > 0 ? /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "danger", disabled: busy, onClick: () => void post("cancel", { member: m.name }), children: sdk.T("停止", "Stop") }) : null,
               /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "danger", disabled: busy, onClick: () => void post("remove", { name: m.name }), children: sdk.T("移除", "Remove") })
             ] })
@@ -543,7 +587,7 @@
       ] }) }),
       /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-body", children: [
         tab === "feed" ? /* @__PURE__ */ jsxRuntime.jsx(ActivityFeed, { view, openSession }) : null,
-        tab === "roster" ? /* @__PURE__ */ jsxRuntime.jsx(RosterPanel, { view, busy, api, post, openSession }) : null,
+        tab === "roster" ? /* @__PURE__ */ jsxRuntime.jsx(RosterPanel, { view, state, busy, api, post, openSession }) : null,
         tab === "boss" && view.me === "boss" ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-pane gah-sw-pane-proc", children: /* @__PURE__ */ jsxRuntime.jsx(BossProcessLog, { sid, messages: state.messages ?? [], position }, sid) }) : null,
         tab === "schedules" ? /* @__PURE__ */ jsxRuntime.jsx(SchedulesPanel, { view, busy, post }) : null
       ] })
