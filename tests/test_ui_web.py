@@ -775,3 +775,54 @@ def test_ui_web_unauthorized_returns_html_for_pages_and_json_for_api(tmp_path):
     finally:
         off()
         rt.dispose()
+
+
+def test_ui_web_entry_tokens_are_revoked_on_their_own(tmp_path, monkeypatch):
+    """A remote entry (LAN, tailnet) has its own token: resetting it leaves the main one alone."""
+    monkeypatch.setenv("GAH_WEB_TOKEN", "a" * 32)
+    rt, fe, off, base = _start(tmp_path)
+    host = rt.ctx.get("web.host")
+
+    def ping(token=None, cookie=None):
+        headers = {"X-GAH-Token": token} if token else {}
+        if cookie:
+            headers["Cookie"] = cookie
+        return _req(base + "api/ping", headers=headers)[0]
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None
+
+    def enter(url):
+        try:
+            urllib.request.build_opener(NoRedirect).open(url, timeout=5)
+        except urllib.error.HTTPError as e:
+            return e.code, (e.headers.get("Set-Cookie") or "").split(";")[0]
+        return 200, ""
+    try:
+        host.set_access_token("tailscale", "t" * 32)
+        assert ping("a" * 32) == 200 and ping("t" * 32) == 200 and ping("x" * 32) == 401
+        # the entry link carries the entry token, never the main one, and signs in with it
+        link = host.entry_url("http://100.64.0.2:8766", "tailscale")
+        assert "t" * 32 in link and "a" * 32 not in link
+        assert "a" * 32 in host.entry_url() and "a" * 32 in host.entry_url(None, "unknown")
+        status, cookie = enter(base + "?gah_token=" + "t" * 32)
+        assert status == 303 and cookie.endswith("=" + "t" * 32) and ping(cookie=cookie) == 200
+        _, main_cookie = enter(base + "?gah_token=" + "a" * 32)
+        assert main_cookie.endswith("=" + "a" * 32) and main_cookie.split("=")[0] != cookie.split("=")[0]
+        # reset: remote visitors are out, the local window and workers are not
+        host.set_access_token("tailscale", "u" * 32)
+        assert ping("t" * 32) == 401 and ping(cookie=cookie) == 401
+        assert ping("u" * 32) == 200 and ping("a" * 32) == 200 and ping(cookie=main_cookie) == 200
+        assert fe.token == "a" * 32
+        host.set_access_token("tailscale", "")
+        assert ping("u" * 32) == 401 and ping("a" * 32) == 200
+        for bad in ("short", "a" * 32):  # malformed, or indistinguishable from the main token
+            try:
+                host.set_access_token("lan", bad)
+            except ValueError:
+                continue
+            raise AssertionError(bad)
+    finally:
+        off()
+        rt.dispose()

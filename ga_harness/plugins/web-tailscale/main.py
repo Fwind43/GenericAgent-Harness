@@ -39,6 +39,9 @@ TAILNET_V4 = ipaddress.ip_network("100.64.0.0/10")
 TAILNET_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
 
 
+ENTRY = "tailscale"  # the name of this entry's own access token in ui-web
+
+
 def _new_token():
     return secrets.token_urlsafe(24)
 
@@ -115,13 +118,27 @@ class Tailscale:
 
     # ---- lifecycle ----
     def ensure_token(self):
-        """Make sure ui-web requires a token; reuse the persisted one or generate it."""
-        if self.host.access().get("token_required"):
-            return False
-        token = self._load().get("token") or _new_token()
-        self.host.set_token(token)
-        self._save(token=token)
-        return True
+        """Make sure ui-web requires a token, and give this entry a token of its own.
+
+        Remote visitors sign in with the entry token, so resetting it only signs them out: the
+        local window, the desktop shell and running workers keep the main token untouched."""
+        generated = False
+        if not self.host.access().get("token_required"):
+            main = self._load().get("host_token") or _new_token()
+            self.host.set_token(main)
+            self._save(host_token=main)
+            generated = True
+        token = self._load().get("token")
+        try:
+            if not token:
+                raise ValueError("no entry token yet")
+            self.host.set_access_token(ENTRY, token)
+        except ValueError:
+            # Missing, malformed, or (state written by older versions) the same as the main token.
+            token = _new_token()
+            self.host.set_access_token(ENTRY, token)
+            self._save(token=token)
+        return generated
 
     def start(self):
         """User-requested start: remember the wish (so the watchdog keeps it alive) and try now."""
@@ -253,8 +270,9 @@ class Tailscale:
             return self.snapshot()
 
     def reset_token(self):
+        """Sign out everyone who came in through this entry; nothing else is touched."""
         token = _new_token()
-        self.host.set_token(token)
+        self.host.set_access_token(ENTRY, token)
         self._save(token=token)
         return self.snapshot()
 
@@ -270,7 +288,7 @@ class Tailscale:
         token = bool(acc.get("token_required"))
         enabled = bool(self._load().get("enabled"))
         wait = max(0, round(self.retry_at - time.time())) if enabled and not active and self.retry_at else 0
-        return {"active": active, "urls": urls, "entries": [self.host.entry_url(u) for u in urls] if token else [],
+        return {"active": active, "urls": urls, "entries": [self.host.entry_url(u, ENTRY) for u in urls] if token else [],
                 "error": self.error if not active else "", "token_required": token, "web_port": acc.get("port"),
                 "port": self.port_setting, "enabled": enabled, "reconnecting": enabled and not active,
                 "retry_in": wait, "restarts": self.restarts}

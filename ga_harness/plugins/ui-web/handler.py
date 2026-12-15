@@ -461,27 +461,34 @@ class _Handler(BaseHTTPRequestHandler):
         token = self.frontend.token
         if not token:
             return True
+        self._auth_token = None  # handlers are reused across keep-alive requests
+        tokens = self.frontend.tokens()  # the main token plus one per remote entry (LAN, tailnet)
         header = self.headers.get("X-GAH-Token")
-        if header and hmac.compare_digest(header, token):
+        if header and any(hmac.compare_digest(header, t) for t in tokens):
             return True
         try:
-            morsel = SimpleCookie(self.headers.get("Cookie") or "").get(self.frontend.cookie_name)
+            jar = SimpleCookie(self.headers.get("Cookie") or "")
         except CookieError:
             return False
-        if morsel and hmac.compare_digest(morsel.value, token):
-            # Sliding expiry: a page load through the cookie pushes it another COOKIE_MAX_AGE out.
-            self._renew_cookie = urlsplit(self.path).path in ("/", "/index.html")
-            return True
+        for t in tokens:
+            morsel = jar.get(self.frontend.cookie_name_of(t))
+            if morsel and hmac.compare_digest(morsel.value, t):
+                # Sliding expiry: a page load through the cookie pushes it another COOKIE_MAX_AGE out.
+                self._auth_token = t
+                self._renew_cookie = urlsplit(self.path).path in ("/", "/index.html")
+                return True
         return False
 
-    def _cookie_header(self):
-        token = self.frontend.token
+    def _cookie_header(self, token=None):
+        """The cookie for the token this client signed in with (never a different, stronger one)."""
+        token = token or getattr(self, "_auth_token", None) or self.frontend.token
         secure = "; Secure" if (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower() == "https" else ""
         # Lax (not Strict) is required so cross-site top-level navigations into /?gah_token=...
         # (e.g. Tauri's tauri://localhost startup page on macOS WKWebView, or external links)
         # still send the cookie after the 303 redirect to /. State-changing POSTs stay protected
         # by both SameSite=Lax and _same_origin(), and cross-site subrequests receive no cookie.
-        return f"{self.frontend.cookie_name}={token}; Path=/; Max-Age={COOKIE_MAX_AGE}; HttpOnly; SameSite=Lax{secure}"
+        name = self.frontend.cookie_name_of(token)
+        return f"{name}={token}; Path=/; Max-Age={COOKIE_MAX_AGE}; HttpOnly; SameSite=Lax{secure}"
 
     def _wants_html(self, path):
         if path.startswith("/api/"):
@@ -506,13 +513,15 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _enter_with_token(self, path):
         """``/?gah_token=X`` -> set the HttpOnly cookie and drop the token from the address bar."""
-        token = self.frontend.token
         given = parse_qs(urlsplit(self.path).query).get("gah_token", [""])[0]
-        if not (token and given and path in ("/", "/index.html") and hmac.compare_digest(given, token)):
+        if not (self.frontend.token and given and path in ("/", "/index.html")):
+            return False
+        match = next((t for t in self.frontend.tokens() if hmac.compare_digest(given, t)), None)
+        if match is None:
             return False
         self.send_response(303)
         self.send_header("Location", "/")
-        self.send_header("Set-Cookie", self._cookie_header())
+        self.send_header("Set-Cookie", self._cookie_header(match))
         self.send_header("Content-Length", "0")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()

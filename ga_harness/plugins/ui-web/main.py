@@ -615,17 +615,25 @@ class WebHost:
         return {"host": fe.host, "port": fe.bound_port, "url": fe.url, "loopback": fe.loopback_only,
                 "token_required": bool(fe.token), "origins": fe.origins()}
 
-    def entry_url(self, base=None):
-        """``base`` (default: the local url) with the one-time ``?gah_token=`` entry query. Contains the token."""
+    def entry_url(self, base=None, name=None):
+        """``base`` (default: the local url) with the one-time ``?gah_token=`` entry query. Contains the
+        token: the one of remote entry ``name`` when it has its own, else the main one."""
         base = (base or self.frontend.url or "").split("?", 1)[0].split("#", 1)[0]
         if base and not base.endswith("/"):
             base += "/"
-        token = self.frontend.token
+        token = self.frontend.token and (self.frontend.access_token(name) or self.frontend.token)
         return base + (f"?gah_token={quote(token, safe='')}" if token else "")
 
     def set_token(self, token):
-        """Replace the access token (invalidates existing cookies). Empty is refused when exposed."""
+        """Replace the MAIN access token: signs out every client, including the local window and
+        anything started with it (workers, the desktop shell). Remote entries should not use this
+        to revoke their own visitors; see ``set_access_token``."""
         return self.frontend.set_token(token)
+
+    def set_access_token(self, name, token):
+        """Set, replace or (empty) drop the extra token of one remote entry, e.g. ``"tailscale"``.
+        Only clients that signed in with that entry's link are affected; the main token stays."""
+        return self.frontend.set_access_token(name, token)
 
 
 PORT_FILE = "ui-web-port.json"
@@ -682,6 +690,7 @@ class WebFrontend:
         self.open_browser = (bool(config.get("open_browser", True)) if flag is None
                              else flag.strip().lower() not in ("", "0", "false", "no"))
         self.token = env.get("GAH_WEB_TOKEN") or config.get("token") or None
+        self._access_tokens = {}  # remote entry name -> its own token; see set_access_token
         flag = env.get("GAH_WEB_ALLOW_NO_TOKEN")
         self.allow_no_token = (bool(config.get("allow_no_token", False)) if flag is None
                                else flag.strip().lower() not in ("", "0", "false", "no"))
@@ -1671,12 +1680,49 @@ class WebFrontend:
         and a stable name keeps phones signed in across restarts while instances stay apart."""
         return "gah_token_" + hashlib.sha256((self.token or "").encode()).hexdigest()[:12]
 
+    @staticmethod
+    def cookie_name_of(token):
+        return "gah_token_" + hashlib.sha256((token or "").encode()).hexdigest()[:12]
+
+    @staticmethod
+    def _check_token(token):
+        if len(token) < 16 or any(c.isspace() or c in ";,\"" for c in token):
+            raise ValueError("token must be at least 16 characters without spaces, ';', ',' or quotes")
+
+    def tokens(self):
+        """Every token that signs a client in: the main one, then one per remote entry."""
+        with self.lock:
+            extra = list(self._access_tokens.values())
+        return list(dict.fromkeys(t for t in (self.token, *extra) if t))
+
+    def access_token(self, name):
+        with self.lock:
+            return self._access_tokens.get(name)
+
+    def set_access_token(self, name, token):
+        """A token of its own for one remote entry (LAN, tailnet, ...), so that entry can revoke its
+        visitors without signing out the local window. Not persisted here: the owner keeps it."""
+        name, token = str(name or "").strip(), (token or "").strip() or None
+        if not name:
+            raise ValueError("access token needs a name")
+        if token is not None:
+            self._check_token(token)
+            if token == self.token:
+                # Sharing the main token would make this entry impossible to revoke on its own.
+                raise ValueError("an access token must differ from the main token")
+        with self.lock:
+            if token is None:
+                self._access_tokens.pop(name, None)
+            else:
+                self._access_tokens[name] = token
+        return True
+
     def set_token(self, token):
         token = (token or "").strip() or None
         if token is None and not self.loopback_only and not self.allow_no_token:
             raise ValueError("a token is required while the server is reachable from other machines")
-        if token is not None and (len(token) < 16 or any(c.isspace() or c in ";,\"" for c in token)):
-            raise ValueError("token must be at least 16 characters without spaces, ';', ',' or quotes")
+        if token is not None:
+            self._check_token(token)
         if token is not None and self.token_file:
             self._persist_token(token)
         self.token = token
