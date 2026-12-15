@@ -63,9 +63,9 @@ export const Markdown = memo(function Markdown({ text, className = 'body', strea
       if (gap > STALL_MS) { frame.current = 0; paint(target.current.length); return; }
       const backlog = target.current.length - shown.current;
       if (backlog <= 0) { frame.current = 0; return; }
-      // A slow Markdown parse (long replies) must not cost frames: paint less often, bigger steps.
+      // Long Markdown parses can exceed a frame; wait four parse costs before repainting.
       const dt = now - painted.current;
-      if (dt < cost.current * 2 && now - arrived.current < MAX_LAG_MS) { frame.current = requestAnimationFrame(tick); return; }
+      if (dt < cost.current * 4 && now - arrived.current < MAX_LAG_MS) { frame.current = requestAnimationFrame(tick); return; }
       const step = now - arrived.current >= MAX_LAG_MS ? backlog
         : Math.max(1, Math.round(Math.max(backlog * Math.min(dt, 100) / CATCH_UP_MS, MIN_CPS * Math.min(dt, 100) / 1000)));
       const t0 = performance.now();
