@@ -1,5 +1,19 @@
 (function(jsxRuntime, react, sdk) {
   "use strict";
+  function groupModels(rows) {
+    const groups = /* @__PURE__ */ new Map();
+    const seen = /* @__PURE__ */ new Set();
+    for (const r of rows) {
+      const value = r.key || r.name;
+      if (seen.has(value)) continue;
+      seen.add(value);
+      const id = r.provider_id || r.provider || "";
+      let g = groups.get(id);
+      if (!g) groups.set(id, g = { label: r.provider || "", rows: [] });
+      g.rows.push(r);
+    }
+    return [...groups.values()];
+  }
   const DEFAULT_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
   const SwarmIcon = () => /* @__PURE__ */ jsxRuntime.jsxs("svg", { className: "gah-sw-icon", viewBox: "0 0 16 16", width: "14", height: "14", "aria-hidden": "true", fill: "none", stroke: "currentColor", strokeWidth: "1.4", children: [
     /* @__PURE__ */ jsxRuntime.jsx("circle", { cx: "8", cy: "3.2", r: "1.7" }),
@@ -1468,8 +1482,19 @@
                     children: [
                       /* @__PURE__ */ jsxRuntime.jsx("option", { value: "", children: sdk.T("跟随老板模型", "Inherit Boss") }),
                       !knownModel ? /* @__PURE__ */ jsxRuntime.jsx("option", { value: currentModel, children: m.model || currentModel }) : null,
-                      catalog.models.map((r) => /* @__PURE__ */ jsxRuntime.jsx("option", { value: r.key || r.name, children: r.name }, r.key || r.name)),
-                      availableAcp.map((a) => /* @__PURE__ */ jsxRuntime.jsx("option", { value: a.model, children: `ACP: ${a.name}` }, a.model))
+                      groupModels(catalog.models).map((g, gi) => {
+                        const opts = g.rows.map((r) => /* @__PURE__ */ jsxRuntime.jsx(
+                          "option",
+                          {
+                            value: r.key || r.name,
+                            title: g.label ? `${g.label} · ${r.model || r.name}` : r.model || r.name,
+                            children: r.name
+                          },
+                          r.key || r.name
+                        ));
+                        return g.label ? /* @__PURE__ */ jsxRuntime.jsx("optgroup", { label: g.label, children: opts }, `p${gi}`) : opts;
+                      }),
+                      availableAcp.length ? /* @__PURE__ */ jsxRuntime.jsx("optgroup", { label: "ACP Agent", children: availableAcp.map((a) => /* @__PURE__ */ jsxRuntime.jsx("option", { value: a.model, children: a.name }, a.model)) }) : null
                     ]
                   }
                 ) : /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-model-tag", children: m.model || sdk.T("默认模型", "Default") }),

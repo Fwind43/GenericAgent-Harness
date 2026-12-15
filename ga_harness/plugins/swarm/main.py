@@ -1766,7 +1766,8 @@ def apply(ctx, config):
             except Exception:
                 acp_rows = []
         return {
-            "models": [{"key": r.get("key"), "name": r["name"], "model": r.get("model")} for r in rows],
+            "models": [{"key": r.get("key"), "name": r["name"], "model": r.get("model"),
+                        "provider": r.get("provider"), "provider_id": r.get("provider_id")} for r in rows],
             "efforts": list(EFFORTS),
             "acp_agents": [
                 {"name": a["id"], "model": f"acp:{a['id']}", "available": bool(a.get("available")),

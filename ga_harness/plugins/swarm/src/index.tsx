@@ -57,7 +57,27 @@ type SwarmState = {
   enabled: string[]; members: Record<string, { swarm: string; name: string; thread?: string }>;
   current?: string; view?: View | null; running?: number; running_workers?: number; persistence_error?: string | null;
 };
-type ModelRow = { key?: string | null; name: string; model?: string | null };
+type ModelRow = {
+  key?: string | null; name: string; model?: string | null;
+  provider?: string | null; provider_id?: string | null;
+};
+
+// Same model names exist under several providers (failover groups, relays);
+// a flat list shows indistinguishable duplicates, so group by provider.
+function groupModels(rows: ModelRow[]): Array<{ label: string; rows: ModelRow[] }> {
+  const groups = new Map<string, { label: string; rows: ModelRow[] }>();
+  const seen = new Set<string>();
+  for (const r of rows) {
+    const value = r.key || r.name;
+    if (seen.has(value)) continue;
+    seen.add(value);
+    const id = r.provider_id || r.provider || '';
+    let g = groups.get(id);
+    if (!g) groups.set(id, g = { label: r.provider || '', rows: [] });
+    g.rows.push(r);
+  }
+  return [...groups.values()];
+}
 type AgentRow = { name: string; model: string; available: boolean; models: string[] };
 type Catalog = { models: ModelRow[]; efforts?: string[]; acp_agents?: AgentRow[] };
 const DEFAULT_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -1689,12 +1709,22 @@ function RosterPanel({ view, state, busy, api, post, openSession }: {
                             {!knownModel ? (
                               <option value={currentModel}>{m.model || currentModel}</option>
                             ) : null}
-                            {catalog.models.map(r => (
-                              <option key={r.key || r.name} value={r.key || r.name}>{r.name}</option>
-                            ))}
-                            {availableAcp.map(a => (
-                              <option key={a.model} value={a.model}>{`ACP: ${a.name}`}</option>
-                            ))}
+                            {groupModels(catalog.models).map((g, gi) => {
+                              const opts = g.rows.map(r => (
+                                <option key={r.key || r.name} value={r.key || r.name}
+                                  title={g.label ? `${g.label} · ${r.model || r.name}` : (r.model || r.name)}>{r.name}</option>
+                              ));
+                              return g.label
+                                ? <optgroup key={`p${gi}`} label={g.label}>{opts}</optgroup>
+                                : opts;
+                            })}
+                            {availableAcp.length ? (
+                              <optgroup label="ACP Agent">
+                                {availableAcp.map(a => (
+                                  <option key={a.model} value={a.model}>{a.name}</option>
+                                ))}
+                              </optgroup>
+                            ) : null}
                           </select>
                         ) : (
                           <span className="gah-sw-model-tag">{m.model || T('默认模型', 'Default')}</span>
