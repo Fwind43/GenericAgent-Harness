@@ -388,6 +388,42 @@ def test_markdown_cjk_strong_streaming_and_safety(output_app, browser):
     page.close()
 
 
+def test_streaming_markdown_reuses_only_unchanged_blocks(output_app, browser):
+    _, _, base = output_app
+    page = browser.new_page()
+    page.goto(base)
+    page.wait_for_function("!!window.GAHOutput")
+    result = page.evaluate(r"""() => {
+        const node = document.createElement('div');
+        document.body.append(node);
+        const paint = (text, live = true) => {
+            GAHOutput.setMarkdown(node, text, live);
+            if (node.innerHTML !== GAHOutput.markdown(text).innerHTML) throw Error('mismatch: ' + text);
+        };
+        const first = '```js\nlet a = 1;\n```\n\n[docs][ref]\n\n';
+        paint(first + 'a');
+        const code = node.querySelector('.md-code');
+        paint(first + 'abc');
+        const reused = code && code === node.querySelector('.md-code');
+        // A late definition changes the already displayed paragraph.
+        let text = first + 'abc\n\n[ref]: https://example.org/\n\n';
+        paint(text);
+        const href = node.querySelector('a')?.href;
+        for (const chunk of ['- item', '\n\n- next', '\n\n| a | b |', '\n|---|---|\n| x | y |',
+                             '\n\n**strong', '** <img src=x onerror=bad()>', '\n\n```js\nfoo', '\n```']) {
+            text += chunk;
+            paint(text);
+        }
+        const unsafe = node.querySelectorAll('img, [onerror]').length;
+        paint(text + '\n\nfinal', false);
+        paint('replacement\n---\n\ntail');
+        paint('short', false);
+        return {reused, href, unsafe};
+    }""")
+    assert result == {"reused": True, "href": "https://example.org/", "unsafe": 0}
+    page.close()
+
+
 def test_markdown_safety_copy_and_themes(conductor_app, browser):
     fe, _, base = conductor_app
     fe.messages = seeded_messages()

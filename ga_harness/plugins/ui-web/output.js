@@ -317,17 +317,54 @@
       link.addEventListener('blur', hidePreview);
     }
   }
-  function setMarkdown(node, text) {
+  // Cache only complete, already sanitized blocks of live replies. Always lex the
+  // whole document: a late link definition can change even the first paragraph.
+  const streams = new WeakMap();
+  function renderStream(node, text, previous, streaming) {
+    const tokens = parser.lexer(text);
+    let split = tokens.length;
+    if (streaming) {
+      // Leave the last block mutable, including across blank lines in a list.
+      while (split && tokens[split - 1].type === 'space') split--;
+      split = Math.max(0, split - 1);
+    }
+    const keep = previous && previous.end.parentNode === node && previous.count <= split &&
+      parser.parser(tokens.slice(0, previous.count)) === previous.html;
+    if (keep) {
+      while (node.lastChild !== previous.end) node.lastChild.remove();
+    } else node.replaceChildren();
+
+    const more = parser.parser(tokens.slice(keep ? previous.count : 0, split));
+    if (more) node.append(markdownFragment(more));
+    const end = node.lastChild;
+    if (split < tokens.length) node.append(markdownFragment(parser.parser(tokens.slice(split))));
+    if (streaming && end) {
+      streams.set(node, { count: split, end, html: (keep ? previous.html : '') + more });
+    } else {
+      streams.delete(node);
+    }
+  }
+  function setMarkdown(node, text, streaming = false) {
     text = String(text || '');
+    const previous = streams.get(node);
+    if (!streaming) streams.delete(node);
     if (node._markdown === text) return;
     node._markdown = text;
     node.classList.add('md');
     node.classList.remove('md-plain');
-    if (!parser || !window.DOMPurify) {
-      node.textContent = text;
-      node.classList.add('md-plain');
-      return;
-    }
+    try {
+      if (parser && window.DOMPurify) {
+        if (streaming || previous) renderStream(node, text, previous, streaming);
+        else node.replaceChildren(markdownFragment(parser.parse(text)));
+        return;
+      }
+    } catch (_) { /* Fall back to plain text for the entire reply. */ }
+    streams.delete(node);
+    node.textContent = text;
+    node.classList.add('md-plain');
+  }
+  function markdownFragment(html) {
+    let node;
     // DOMPurify treats "E:/x" and "file://" as unsafe schemes and drops them, so rewrite local
     // references to the same-origin file endpoint before its URI check runs.
     const keepLocal = (_node, data) => {
@@ -337,15 +374,11 @@
     };
     window.DOMPurify.addHook('uponSanitizeAttribute', keepLocal);
     try {
-      node.replaceChildren(window.DOMPurify.sanitize(parser.parse(text), {
+      node = window.DOMPurify.sanitize(html, {
         ALLOWED_TAGS: tags,
         ALLOWED_ATTR: ['href', 'src', 'alt', 'title', 'class', 'align', 'start', 'type', 'checked', 'disabled'],
         ALLOW_DATA_ATTR: false, ALLOW_ARIA_ATTR: false, RETURN_DOM_FRAGMENT: true
-      }));
-    } catch (_) {
-      node.textContent = text;
-      node.classList.add('md-plain');
-      return;
+      });
     } finally {
       window.DOMPurify.removeHook('uponSanitizeAttribute', keepLocal);
     }
@@ -404,6 +437,7 @@
       table.replaceWith(wrap);
       wrap.append(table);
     });
+    return node;
   }
   function markdown(text, cls = '') {
     const node = make('div', cls);

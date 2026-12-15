@@ -117,7 +117,7 @@ declare global {
   interface Window {
     GAH_LANG: 'zh' | 'en'; T: (zh: string, en: string) => string;
     GAHOutput: {
-      setMarkdown(node: HTMLElement, text: string): void;
+      setMarkdown(node: HTMLElement, text: string, streaming?: boolean): void;
       toolSummary(name: string, args?: Json): { kind: string; tool: string; target: string; detail: string };
       isAskUser(name: string): boolean;
       askUserPayload(name: string, args?: Json, data?: Json): { question: string; candidates: string[] } | null;

@@ -34,7 +34,7 @@ export const Markdown = memo(function Markdown({ text, className = 'body', strea
     // Do not split a surrogate pair.
     if (n > 0 && n < t.length && t.charCodeAt(n - 1) >= 0xd800 && t.charCodeAt(n - 1) <= 0xdbff) n++;
     shown.current = n;
-    if (ref.current) window.GAHOutput.setMarkdown(ref.current, n >= t.length ? t : t.slice(0, n));
+    if (ref.current) window.GAHOutput.setMarkdown(ref.current, n >= t.length ? t : t.slice(0, n), stream);
   };
   useLayoutEffect(() => {
     const prev = target.current;
