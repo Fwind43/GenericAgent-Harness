@@ -19,7 +19,7 @@ import { failureRuns } from './failures';
 import { MessageNav } from './components/MessageNav';
 import { ScrollBottom } from './components/ScrollBottom';
 import { ModePicker } from './components/ModePicker';
-import { SessionStats, sessionStats } from './components/SessionStats';
+import { SessionStats } from './components/SessionStats';
 import type { SlotName } from './sdk';
 import { ViewTabs } from './components/ViewTabs';
 import { CHAT_VIEW, showsComposer, useViews, views } from './views';
@@ -113,8 +113,8 @@ export function App() {
   // A plugin page route replaces the whole chat column; slots stay mounted (hidden) for plugins.
   const page = pages.current(usePages());
   const busy = state.running || changing || sending || switching;
-  // Only gates hint vs. stats bar: recompute when the transcript changes, not on every keystroke.
-  const hasStats = useMemo(() => sessionStats(state.messages ?? []).length > 0, [state.messages]);
+  // Every assistant message contributes a run, even when it is only a page stub.
+  const hasStats = state.messages.some(m => m.role === 'assistant');
   // Render only the newest messages; switching to a long session otherwise mounts every turn at once.
   const { first, end, earlier, before, after, jump } = useMessageWindow(state.session_id, state.messages, scroll, stick);
   // Repeated failures in a row collapse into the last one; a run is keyed by where it starts.

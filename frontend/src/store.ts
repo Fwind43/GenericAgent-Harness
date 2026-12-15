@@ -128,7 +128,9 @@ export class HostStore {
     const state = this.snapshot.state, messages = state.messages;
     const old = messages.at(-1);
     if (!old || old.role !== 'assistant') return;
-    this.update({ state: { ...state, messages: [...messages.slice(0, -1), update(old)] } }, batch);
+    const next = messages.slice();
+    next[next.length - 1] = update(old);
+    this.update({ state: { ...state, messages: next } }, batch);
   }
   private acceptRun(kind: string, event: RunEvent) {
     if (this.resyncing) { this.pending.push([kind, event]); return; }
@@ -160,7 +162,10 @@ export class HostStore {
       if (event.messages) next = { ...next, messages: keepLoaded(state.messages, event.messages) };
       else if (folds) {
         const old = state.messages[index], message = event.message ?? fold(old, event);
-        if (message !== old) next.messages = state.messages.map((item, i) => i === index ? message : item);
+        if (message !== old) {
+          next.messages = state.messages.slice();
+          next.messages[index] = message;
+        }
       }
       if (kind === 'run.started' || kind === 'run.cancelling') next = { ...next, running: true, run_id: event.run_id };
       if (kind === 'run.finished' && state.run_id === event.run_id) next = { ...next, running: false, run_id: null };

@@ -51,21 +51,35 @@ export function useMessageWindow(
     const box = scrollBox(root.current);
     if (!box?.clientHeight) return;
     const top = box.getBoundingClientRect().top;
-    const row = Array.from(root.current?.querySelectorAll<HTMLElement>(ROW) ?? []).find(el => {
-      const rect = el.getBoundingClientRect();
-      return rect.height > 0 && rect.bottom > top;
-    });
-    anchor.current = row ? { index: Number(row.dataset.messageIndex), top: row.getBoundingClientRect().top - top } : null;
+    for (const row of root.current?.querySelectorAll<HTMLElement>(ROW) ?? []) {
+      const rect = row.getBoundingClientRect();
+      if (rect.height > 0 && rect.bottom > top) {
+        anchor.current = { index: Number(row.dataset.messageIndex), top: rect.top - top };
+        return;
+      }
+    }
+    anchor.current = null;
   }, [root]);
 
-  const measure = useCallback(() => {
+  const measure = useCallback((changes?: ResizeObserverEntry[]) => {
     const box = scrollBox(root.current);
     if (!box?.clientHeight) return;
-    for (const row of root.current?.querySelectorAll<HTMLElement>(ROW) ?? []) {
-      heights.current.set(Number(row.dataset.messageIndex), row.getBoundingClientRect().height);
+    if (changes) {
+      for (const { target } of changes) {
+        if (target instanceof HTMLElement && target.matches(ROW)) {
+          heights.current.set(Number(target.dataset.messageIndex), target.getBoundingClientRect().height);
+        }
+      }
+    } else {
+      for (const row of root.current?.querySelectorAll<HTMLElement>(ROW) ?? []) {
+        heights.current.set(Number(row.dataset.messageIndex), row.getBoundingClientRect().height);
+      }
     }
-    if (stick.current) box.scrollTop = box.scrollHeight;
-    else if (anchor.current) {
+    if (stick.current) {
+      box.scrollTop = box.scrollHeight;
+      return;
+    }
+    if (anchor.current) {
       const row = root.current?.querySelector<HTMLElement>(`${ROW}[data-message-index="${anchor.current.index}"]`);
       if (row) box.scrollTop += row.getBoundingClientRect().top - box.getBoundingClientRect().top - anchor.current.top;
     }
@@ -125,7 +139,9 @@ export function useMessageWindow(
     };
   }, [position, sid, low, first, end, stick]);
 
-  useLayoutEffect(measure, [measure, messages, first, end, low, win]);
+  // Restore jumps and window changes before paint. Streamed text needs no layout
+  // read unless a row actually resizes; the observer handles that case below.
+  useLayoutEffect(() => measure(), [measure, sid, messages.length, first, end, low, win]);
 
   useEffect(() => {
     const box = scrollBox(root.current);
@@ -160,7 +176,7 @@ export function useMessageWindow(
       previous = box.scrollTop;
       schedule();
     };
-    const observer = new ResizeObserver(() => { measure(); schedule(); });
+    const observer = new ResizeObserver(entries => { measure(entries); schedule(); });
     observer.observe(box);
     for (const row of root.current?.querySelectorAll<HTMLElement>(ROW) ?? []) observer.observe(row);
     box.addEventListener('scroll', onScroll, { passive: true });

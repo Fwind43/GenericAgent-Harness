@@ -826,6 +826,58 @@ def test_switch_preview_only_shows_the_latest_target(output_app, browser, proces
         page.close()
 
 
+def test_history_stream_keeps_reader_position_and_live_navigation(output_app, browser):
+    _, _, base = output_app
+    page = browser.new_page(viewport={"width": 1100, "height": 560})
+    page.set_default_timeout(5000)
+    try:
+        page.add_init_script("""
+            window.EventSource = class extends EventSource {
+                constructor(url) {
+                    super(url);
+                    window.stream = this;
+                    this.addEventListener('snapshot', e => window.initial = JSON.parse(e.data), {once: true});
+                }
+            };
+        """)
+        page.goto(base)
+        page.wait_for_function("window.initial && document.querySelector('.empty')")
+        page.evaluate("""() => {
+            const emit = (name, data) => stream.dispatchEvent(new MessageEvent(name, {data: JSON.stringify(data)}));
+            const session_id = initial.session_id, messages = [];
+            for (let i = 0; i < 20; i++) {
+                messages.push({role: 'user', status: 'done', text: `Question ${i}`},
+                              {role: 'assistant', status: 'done', text: 'Previous reply. '.repeat(30)});
+            }
+            messages.push({role: 'user', status: 'done', text: 'Latest'},
+                          {role: 'assistant', status: 'running', text: '', run_id: 'live'});
+            emit('snapshot', {...initial, _snapshot_id: 'history', messages, parallel_runs: true,
+                running: true, run_id: 'live', runs: [{id: 'live', seq: 0, status: 'running', session_id}]});
+            window.delta = (seq, text) => emit('run.event', {run_id: 'live', session_id, seq,
+                name: 'assistant.delta', data: {turn: 1, part: 'reply', text}});
+        }""")
+        box = page.locator('#scroll')
+        ticks = page.locator('.gah-msg-nav-node')
+        pw.expect(ticks).to_have_count(21)
+        page.wait_for_function('el => el.scrollTop > 400', arg=box.element_handle())
+        top = box.evaluate('el => { el.scrollTop -= 300; return el.scrollTop; }')
+        page.evaluate('() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+        # Catch up while the rail is closed, including a duplicate from replay.
+        page.evaluate("() => { delta(1, 'First'); delta(1, 'duplicate'); delta(2, ' second'); }")
+        pw.expect(box).to_contain_text('First second')
+        ticks.last.hover()
+        item = page.locator('.gah-msg-nav-item').last
+        pw.expect(item).to_have_attribute('title', 'Latest\n\nFirst second')
+        page.evaluate("() => delta(3, ' third')")
+        pw.expect(item).to_have_attribute('title', 'Latest\n\nFirst second third')
+        page.keyboard.press('Escape')
+        page.evaluate("() => delta(4, ' more'.repeat(500) + ' end')")
+        pw.expect(box).to_contain_text('more end')
+        assert abs(box.evaluate('el => el.scrollTop') - top) <= 1
+    finally:
+        page.close()
+
+
 @pytest.mark.parametrize("process", [False, True])
 def test_history_pages_only_on_demand_and_keeps_position(conductor_app, browser, process):
     from urllib.parse import parse_qs, urlsplit

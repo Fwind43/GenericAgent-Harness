@@ -10,8 +10,6 @@ const plain = (text: string, max: number) => {
   const s = text.replace(/```[\s\S]*?```/g, ' ').replace(/[#>*_`|~\-]+/g, ' ').replace(/\s+/g, ' ').trim();
   return s.length > max ? s.slice(0, max) + '…' : s;
 };
-// Element position in the scroller's content coordinates (independent of offsetParent).
-const posOf = (node: HTMLElement, el: HTMLElement) => el.getBoundingClientRect().top - node.getBoundingClientRect().top + node.scrollTop;
 const replyOf = (m?: Message) => {
   if (!m || m.role !== 'assistant') return '';
   const turns = (m.turns ?? []).filter(Boolean);
@@ -34,9 +32,30 @@ const answerOf = (m?: Message) => {
   return a;
 };
 
-export const MessageNav = memo(function MessageNav({ messages, scroll, first, jump }: {
+type NavProps = {
   messages: Message[]; scroll: RefObject<HTMLElement | null>; first: number; jump: (index: number) => void;
-}) {
+};
+
+export const MessageNav = memo(function MessageNav(props: NavProps) {
+  const [open, setOpen] = useState(false);
+  return <Outline {...props} open={open} setOpen={setOpen} />;
+});
+
+// A closed rail only uses user messages. Opening it must always read the latest replies,
+// including fragments that arrived while the rail was reusing the previous outline.
+type OutlineProps = NavProps & { open: boolean; setOpen: (open: boolean) => void };
+function unchanged(a: OutlineProps, b: OutlineProps) {
+  if (a.open !== b.open || a.setOpen !== b.setOpen || a.first !== b.first || a.scroll !== b.scroll || a.jump !== b.jump) return false;
+  if (a.messages === b.messages) return true;
+  if (b.open || a.messages.length !== b.messages.length) return false;
+  for (let i = 0; i < a.messages.length; i++) {
+    const prev = a.messages[i], next = b.messages[i];
+    if (prev !== next && (prev.role === 'user' || next.role === 'user')) return false;
+  }
+  return true;
+}
+
+const Outline = memo(function Outline({ messages, scroll, first, jump, open, setOpen }: OutlineProps) {
   const describe = useMessageNotice();
   // The outline covers all questions, including pages that haven't been mounted yet.
   const nodes = useMemo(() => {
@@ -46,12 +65,12 @@ export const MessageNav = memo(function MessageNav({ messages, scroll, first, ju
       out.push({
         index,
         question: describe(m)?.label ?? (isConductorWake(m) ? conductorWakeLabel(m) : questionOf(m) || T('(空消息)', '(empty message)')),
-        answer: answerOf(messages[index + 1]),
+        answer: open ? answerOf(messages[index + 1]) : '',
       });
     });
     return out;
-  }, [messages, describe]);
-  const [active, setActive] = useState(-1), [open, setOpen] = useState(false);
+  }, [messages, describe, open]);
+  const [active, setActive] = useState(-1);
   const panel = useRef<HTMLDivElement | null>(null), closer = useRef<number | undefined>(undefined);
   const show = () => { window.clearTimeout(closer.current); setOpen(true); };
   const hide = (delay = 120) => { window.clearTimeout(closer.current); closer.current = window.setTimeout(() => setOpen(false), delay); };
@@ -66,10 +85,10 @@ export const MessageNav = memo(function MessageNav({ messages, scroll, first, ju
     if (!node) return;
     const top = node.offsetTop, height = node.clientHeight;
     setBox(prev => prev && prev.top === top && prev.height === height ? prev : { top, height });
-    const line = node.scrollTop + node.clientHeight / 3;
+    const line = node.getBoundingClientRect().top + height / 3;
     let index = first - 1;
     for (const row of node.querySelectorAll<HTMLElement>('#thread > .gah-history-row')) {
-      if (posOf(node, row) > line) break;
+      if (row.getBoundingClientRect().top > line) break;
       index = Number(row.dataset.messageIndex);
     }
     // A long answer may be visible while its question is outside the mounted window.
@@ -86,6 +105,8 @@ export const MessageNav = memo(function MessageNav({ messages, scroll, first, ju
     if (!node) return;
     const ro = new ResizeObserver(measure);
     ro.observe(node);
+    const thread = node.querySelector('#thread');
+    if (thread) ro.observe(thread);
     // Measuring reads layout for every node: at most once per frame while scrolling.
     let frame = 0;
     const onScroll = () => { if (!frame) frame = requestAnimationFrame(() => { frame = 0; measure(); }); };
@@ -114,4 +135,4 @@ export const MessageNav = memo(function MessageNav({ messages, scroll, first, ju
       </button>)}
     </div>}
   </nav>;
-});
+}, unchanged);
