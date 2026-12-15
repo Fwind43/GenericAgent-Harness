@@ -114,6 +114,12 @@ const CaretIcon = () => (
     <path d="M2 3.5l3 3 3-3" stroke="currentColor" strokeWidth="1.4" fill="none" strokeLinecap="round" />
   </svg>
 );
+const CollapsePaneIcon = () => (
+  <svg className="gah-sw-btn-ico" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+    <rect x="2.2" y="2.8" width="11.6" height="10.4" rx="2" />
+    <path d="M9.6 2.8v10.4M6.2 6.4 7.8 8l-1.6 1.6" />
+  </svg>
+);
 
 const SwarmMarkdown = memo(function SwarmMarkdown({ text, className = '' }: { text: string; className?: string }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -727,12 +733,13 @@ function MessageTimeline({
 }
 
 function TaskDetailPane({
-  thread, view, busy, api, post, openSession, onMobileBack,
+  thread, view, busy, api, post, openSession, onMobileBack, onCollapse,
 }: {
   thread: ThreadInfo; view: View; busy: boolean; api: PluginAPI;
   post: <T = unknown>(path: string, body?: Record<string, unknown>) => Promise<T | null>;
   openSession: (id: string, title?: string) => Promise<void>;
   onMobileBack: () => void;
+  onCollapse: () => void;
 }) {
   const status = threadStatusOf(thread);
   const [note, setNote] = useState(thread.note || '');
@@ -853,6 +860,16 @@ function TaskDetailPane({
                 {T('重开', 'Reopen')}
               </button>
             )}
+            <button
+              type="button"
+              className="gah-sw-collapse-btn"
+              title={T('收起右侧详情，展开任务看板', 'Collapse detail pane to Kanban board')}
+              aria-label={T('收起右侧详情，展开任务看板', 'Collapse detail pane to Kanban board')}
+              onClick={onCollapse}
+            >
+              <CollapsePaneIcon />
+              <span>{T('看板', 'Board')}</span>
+            </button>
           </div>
         </div>
 
@@ -999,12 +1016,18 @@ function TasksWorkspace({
   onCreatingChange: (next: boolean) => void;
 }) {
   const boardThreads = useMemo(() => (view.threads || []).filter(isBoardThread), [view.threads]);
+  const [optimistic, setOptimistic] = useState<Record<string, ThreadStatus>>({});
+  useEffect(() => { setOptimistic({}); }, [view.threads]);
+
   const grouped = useMemo(() => {
     const map: Record<ThreadStatus, ThreadInfo[]> = { blocked: [], in_progress: [], todo: [], done: [] };
-    for (const t of boardThreads) map[threadStatusOf(t)].push(t);
+    for (const t of boardThreads) {
+      const st = optimistic[t.id] || threadStatusOf(t);
+      map[st].push(t);
+    }
     map.done.sort((a, b) => (b.completed_at || b.updated || 0) - (a.completed_at || a.updated || 0));
     return map;
-  }, [boardThreads]);
+  }, [boardThreads, optimistic]);
 
   const defaultSelected = useMemo(() => {
     const first = grouped.blocked[0] || grouped.in_progress[0] || grouped.todo[0] || grouped.done[0];
@@ -1012,8 +1035,11 @@ function TasksWorkspace({
   }, [grouped]);
 
   const [selectedId, setSelectedId] = useState<string>(() => defaultSelected);
+  const [detailOpen, setDetailOpen] = useState<boolean>(true);
   const [mobileDetail, setMobileDetail] = useState(false);
   const [doneCollapsed, setDoneCollapsed] = useState(false);
+  const [draggingId, setDraggingId] = useState<string | null>(null);
+  const [dragOverCol, setDragOverCol] = useState<ThreadStatus | null>(null);
   const [newTitle, setNewTitle] = useState('');
   const [newNote, setNewNote] = useState('');
   const [newTarget, setNewTarget] = useState('boss');
@@ -1031,7 +1057,24 @@ function TasksWorkspace({
 
   const selectTask = (id: string) => {
     setSelectedId(id);
+    setDetailOpen(true);
     setMobileDetail(true);
+  };
+
+  const moveThread = async (tid: string, nextStatus: ThreadStatus) => {
+    const cur = boardThreads.find(t => t.id === tid);
+    if (!cur) return;
+    const prevStatus = optimistic[tid] || threadStatusOf(cur);
+    if (prevStatus === nextStatus) return;
+    setOptimistic(prev => ({ ...prev, [tid]: nextStatus }));
+    const res = await post('thread', { action: 'update', thread: tid, status: nextStatus });
+    if (!res) {
+      setOptimistic(prev => {
+        const copy = { ...prev };
+        delete copy[tid];
+        return copy;
+      });
+    }
   };
 
   const createTask = async () => {
@@ -1053,9 +1096,262 @@ function TasksWorkspace({
       setNewNote('');
       onCreatingChange(false);
       setSelectedId(res.thread?.id || slug);
+      setDetailOpen(true);
       setMobileDetail(true);
     }
   };
+
+  const createBar = creating ? (
+    <div className="gah-sw-board-create gah-sw-split-create">
+      <input
+        type="text"
+        autoFocus
+        value={newTitle}
+        disabled={busy}
+        onChange={e => setNewTitle(e.target.value)}
+        onKeyDown={e => {
+          if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); void createTask(); }
+          if (e.key === 'Escape') onCreatingChange(false);
+        }}
+        placeholder={T('任务标题（例如：12-15 直播高光精剪）', 'Task title…')}
+      />
+      <input
+        type="text"
+        value={newNote}
+        disabled={busy}
+        onChange={e => setNewNote(e.target.value)}
+        onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); void createTask(); } }}
+        placeholder={T('要求或验收标准（可选）', 'Brief / acceptance criteria (optional)')}
+      />
+      <select
+        value={newTarget}
+        disabled={busy}
+        aria-label={T('派工方式', 'Dispatch mode')}
+        onChange={e => setNewTarget(e.target.value)}
+      >
+        <option value="boss">{T('立即派给老板', 'Dispatch to Boss')}</option>
+        <option value="none">{T('仅加待处理', 'Backlog only')}</option>
+        {view.members.map(m => (
+          <option key={m.name} value={m.name}>{T(`直派 ${m.name}`, `Assign ${m.name}`)}</option>
+        ))}
+      </select>
+      <button type="button" className="primary" disabled={busy || !newTitle.trim()} onClick={() => void createTask()}>
+        {newTarget === 'none' ? T('添加', 'Add') : T('创建并开工', 'Create & Run')}
+      </button>
+      <button type="button" className="gah-sw-create-cancel" onClick={() => onCreatingChange(false)}>
+        {T('取消', 'Cancel')}
+      </button>
+    </div>
+  ) : null;
+
+  // Collapsed right pane -> expands smoothly into full-width Kanban board; clicking any card re-opens split detail.
+  if (!detailOpen) {
+    return (
+      <div className="gah-sw-board-wrap">
+        <div className="gah-sw-board-topbar">
+          <span className="gah-sw-board-hint">
+            {T('拖拽卡片可切换状态，点击任意卡片展开右侧实时协作详情', 'Drag cards across columns; click any card to open its live collaboration detail')}
+          </span>
+          <div className="gah-sw-board-topacts">
+            <button type="button" className="gah-sw-kcard-act" onClick={() => selectTask('all')}>
+              {T(`全部动态 (${view.messages.length})`, `All activity (${view.messages.length})`)}
+            </button>
+            <button type="button" className="gah-sw-kcard-act" onClick={() => setDetailOpen(true)}>
+              {T('展开分栏', 'Split view')}
+            </button>
+          </div>
+        </div>
+        {createBar}
+        {!boardThreads.length && !creating ? (
+          <div className="gah-sw-empty">
+            <b>{T('暂无项目任务', 'No tasks yet')}</b>
+            <span>{T('给老板下达目标后，每条工作线会自动生成任务卡片；也可以点右上角「+ 新建任务」直接立项派工。', 'Each task thread delegated by the Boss appears here automatically.')}</span>
+          </div>
+        ) : (
+          <div className="gah-sw-board-cols">
+            {THREAD_STATUS_META.map(col => {
+              const list = grouped[col.key];
+              const isOver = dragOverCol === col.key && draggingId !== null;
+              return (
+                <section
+                  key={col.key}
+                  className={`gah-sw-col col-${col.tone}${isOver ? ' is-drop-target' : ''}`}
+                  data-column={col.key}
+                  onDragOver={e => {
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                    if (dragOverCol !== col.key) setDragOverCol(col.key);
+                  }}
+                  onDragLeave={e => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node) && dragOverCol === col.key) {
+                      setDragOverCol(null);
+                    }
+                  }}
+                  onDrop={e => {
+                    e.preventDefault();
+                    const tid = e.dataTransfer.getData('text/plain') || draggingId;
+                    setDraggingId(null);
+                    setDragOverCol(null);
+                    if (tid) void moveThread(tid, col.key);
+                  }}
+                >
+                  <header className="gah-sw-col-head">
+                    <span className={`gah-sw-col-dot col-${col.tone}`} />
+                    <span className="gah-sw-col-title">{col.label()}</span>
+                    <span className="gah-sw-col-count">{list.length}</span>
+                    {col.key === 'todo' ? (
+                      <button
+                        type="button"
+                        className="gah-sw-col-add"
+                        title={T('新建任务', 'New task')}
+                        aria-label={T('新建任务', 'New task')}
+                        onClick={() => onCreatingChange(!creating)}
+                      >
+                        +
+                      </button>
+                    ) : null}
+                  </header>
+                  <div className="gah-sw-col-list">
+                    {!list.length ? (
+                      <div className="gah-sw-col-empty">{isOver ? T('松手移入此列', 'Drop here') : T('暂无任务', 'No tasks')}</div>
+                    ) : list.map(t => {
+                      const running = (t.running_count || 0) > 0;
+                      const errored = (t.error_count || 0) > 0 || Boolean(t.escalated);
+                      const members = t.members || [];
+                      const memberMap = new Map(members.map(m => [m.name, m]));
+                      const chain = (t.pipeline?.length ? t.pipeline : members.map(m => m.name)).filter(n => memberMap.has(n));
+                      const ownerIdx = t.current_owner ? chain.indexOf(t.current_owner) : chain.length - 1;
+                      const checklist = t.checklist || [];
+                      const checkDone = checklist.filter(i => i.done).length;
+                      const checkPct = checklist.length ? Math.round((checkDone / checklist.length) * 100) : 0;
+                      const lm = t.last_message;
+                      const bodyText = t.note?.trim() || (lm ? `${actorLabel(lm.from)} → ${actorLabel(lm.to)}：${lm.text.replace(/\s+/g, ' ')}` : '');
+                      return (
+                        <article
+                          key={t.id}
+                          draggable={!busy}
+                          className={`gah-sw-kcard${running ? ' is-running' : ''}${errored && col.key !== 'done' ? ' is-error' : ''}${col.key === 'done' ? ' is-done' : ''}${draggingId === t.id ? ' is-dragging' : ''}`}
+                          data-thread={t.id}
+                          onDragStart={e => {
+                            e.dataTransfer.setData('text/plain', t.id);
+                            e.dataTransfer.effectAllowed = 'move';
+                            setDraggingId(t.id);
+                          }}
+                          onDragEnd={() => { setDraggingId(null); setDragOverCol(null); }}
+                          onClick={() => selectTask(t.id)}
+                        >
+                          <div className="gah-sw-kcard-head">
+                            <strong className="gah-sw-kcard-title">{t.title || t.id}</strong>
+                            {running ? (
+                              <span className="gah-sw-kcard-live"><span className="gah-sw-dot running" />{T('运行中', 'Live')}</span>
+                            ) : errored && col.key !== 'done' ? (
+                              <span className="gah-sw-kcard-alert">{T('需处理', 'Alert')}</span>
+                            ) : null}
+                          </div>
+                          {bodyText ? <p className="gah-sw-kcard-summary" title={bodyText}>{bodyText}</p> : null}
+                          {checklist.length > 0 ? (
+                            <div className="gah-sw-kcard-prog">
+                              <div className="gah-sw-kcard-prog-track">
+                                <div className={`gah-sw-kcard-prog-fill${checkDone === checklist.length ? ' full' : ''}`} style={{ width: `${checkPct}%` }} />
+                              </div>
+                              <span className="gah-sw-kcard-prog-num">{checkDone}/{checklist.length}</span>
+                            </div>
+                          ) : null}
+                          {chain.length > 0 ? (
+                            <div className="gah-sw-pipeline">
+                              {chain.map((name, idx) => {
+                                const m = memberMap.get(name)!;
+                                const isRunning = m.status === 'running' || m.status === 'starting';
+                                const isErr = m.status === 'error';
+                                const isPassed = col.key === 'done' || (!isRunning && !isErr && ownerIdx >= 0 && idx < ownerIdx);
+                                return (
+                                  <span key={name} className="gah-sw-pipe-seg">
+                                    {idx > 0 ? <span className="gah-sw-pipe-arrow" aria-hidden="true">→</span> : null}
+                                    <button
+                                      type="button"
+                                      className={`gah-sw-pipe-node${isRunning ? ' is-running' : isErr ? ' is-error' : isPassed ? ' is-passed' : ''}`}
+                                      onClick={e => {
+                                        e.stopPropagation();
+                                        void openSession(m.session, `${name} · ${t.title || t.id}`);
+                                      }}
+                                    >
+                                      {isPassed ? <span className="gah-sw-pipe-check" aria-hidden="true">✓</span> : <span className={`gah-sw-dot ${m.status}`} />}
+                                      <span>{name}</span>
+                                    </button>
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          ) : null}
+                          <div className="gah-sw-kcard-foot">
+                            <span className="gah-sw-kcard-meta">
+                              {(t.message_count ?? 0) > 0 ? T(`${t.message_count} 条`, `${t.message_count} msgs`) : T('未开始', 'Not started')}
+                              {t.completed_at || t.updated ? ` · ${fmtShortTime(t.completed_at || t.updated)}` : ''}
+                            </span>
+                            <div className="gah-sw-kcard-acts">
+                              {col.key === 'todo' ? (
+                                <button
+                                  type="button"
+                                  className="gah-sw-kcard-act primary"
+                                  disabled={busy}
+                                  onClick={e => {
+                                    e.stopPropagation();
+                                    void post('thread', { action: 'dispatch', thread: t.id, to: 'boss' });
+                                  }}
+                                >
+                                  {T('派给老板', 'Dispatch')}
+                                </button>
+                              ) : col.key === 'blocked' ? (
+                                <button
+                                  type="button"
+                                  className="gah-sw-kcard-act warn"
+                                  disabled={busy}
+                                  onClick={e => {
+                                    e.stopPropagation();
+                                    void post('thread', { action: 'dispatch', thread: t.id, to: 'boss' });
+                                  }}
+                                >
+                                  {T('唤醒处理', 'Unblock')}
+                                </button>
+                              ) : col.key === 'in_progress' ? (
+                                <button
+                                  type="button"
+                                  className="gah-sw-kcard-act"
+                                  disabled={busy}
+                                  onClick={e => {
+                                    e.stopPropagation();
+                                    void moveThread(t.id, 'done');
+                                  }}
+                                >
+                                  {T('标记完成', 'Done')}
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="gah-sw-kcard-act"
+                                  disabled={busy}
+                                  onClick={e => {
+                                    e.stopPropagation();
+                                    void moveThread(t.id, 'in_progress');
+                                  }}
+                                >
+                                  {T('重开', 'Reopen')}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        </article>
+                      );
+                    })}
+                  </div>
+                </section>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className={`gah-sw-split${mobileDetail ? ' is-detail' : ''}`}>
@@ -1143,49 +1439,7 @@ function TasksWorkspace({
       </aside>
 
       <section className="gah-sw-split-main">
-        {creating ? (
-          <div className="gah-sw-board-create gah-sw-split-create">
-            <input
-              type="text"
-              autoFocus
-              value={newTitle}
-              disabled={busy}
-              onChange={e => setNewTitle(e.target.value)}
-              onKeyDown={e => {
-                if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); void createTask(); }
-                if (e.key === 'Escape') onCreatingChange(false);
-              }}
-              placeholder={T('任务标题（例如：12-15 直播高光精剪）', 'Task title…')}
-            />
-            <input
-              type="text"
-              value={newNote}
-              disabled={busy}
-              onChange={e => setNewNote(e.target.value)}
-              onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); void createTask(); } }}
-              placeholder={T('要求或验收标准（可选）', 'Brief / acceptance criteria (optional)')}
-            />
-            <select
-              value={newTarget}
-              disabled={busy}
-              aria-label={T('派工方式', 'Dispatch mode')}
-              onChange={e => setNewTarget(e.target.value)}
-            >
-              <option value="boss">{T('立即派给老板', 'Dispatch to Boss')}</option>
-              <option value="none">{T('仅加待处理', 'Backlog only')}</option>
-              {view.members.map(m => (
-                <option key={m.name} value={m.name}>{T(`直派 ${m.name}`, `Assign ${m.name}`)}</option>
-              ))}
-            </select>
-            <button type="button" className="primary" disabled={busy || !newTitle.trim()} onClick={() => void createTask()}>
-              {newTarget === 'none' ? T('添加', 'Add') : T('创建并开工', 'Create & Run')}
-            </button>
-            <button type="button" className="gah-sw-create-cancel" onClick={() => onCreatingChange(false)}>
-              {T('取消', 'Cancel')}
-            </button>
-          </div>
-        ) : null}
-
+        {createBar}
         {selected ? (
           <TaskDetailPane
             thread={selected}
@@ -1195,6 +1449,7 @@ function TasksWorkspace({
             post={post}
             openSession={openSession}
             onMobileBack={() => setMobileDetail(false)}
+            onCollapse={() => setDetailOpen(false)}
           />
         ) : (
           <div className="gah-sw-detail" data-detail-thread="all">
@@ -1205,6 +1460,16 @@ function TasksWorkspace({
               </button>
               <h3>{T('全部协作动态', 'All Team Activity')}</h3>
               <span className="gah-sw-detail-muted">{T(`最近 ${view.messages.length} 条`, `Latest ${view.messages.length}`)}</span>
+              <button
+                type="button"
+                className="gah-sw-collapse-btn"
+                style={{ marginLeft: 'auto' }}
+                title={T('收起右侧详情，展开任务看板', 'Collapse detail pane to Kanban board')}
+                onClick={() => setDetailOpen(false)}
+              >
+                <CollapsePaneIcon />
+                <span>{T('看板', 'Board')}</span>
+              </button>
             </div>
             <div className="gah-sw-detail-feed">
               <MessageTimeline messages={view.messages} openSession={openSession} showThreadChip />

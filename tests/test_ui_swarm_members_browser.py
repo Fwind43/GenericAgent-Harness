@@ -251,6 +251,16 @@ def test_boss_chat_hides_bg_wakes_and_team_activity_shows_peer_feed(output_app, 
         page.locator(".gah-sw-trow[data-nav-thread='all']").click()
         page.wait_for_selector(".gah-sw-detail[data-detail-thread='all'] .gah-sw-msg")
 
+        # Collapsing the right detail pane morphs the workspace into the full-width Kanban board
+        page.locator(".gah-sw-collapse-btn").click()
+        page.wait_for_selector(".gah-sw-board-cols")
+        assert page.locator(".gah-sw-col[data-column='in_progress'] .gah-sw-kcard[data-thread='0614-live']").count() == 1
+        assert page.locator(".gah-sw-col[data-column='done'] .gah-sw-kcard[data-thread='0613-rules']").count() == 1
+
+        # Clicking any card on the board re-expands the split detail pane on that task
+        page.locator(".gah-sw-kcard[data-thread='0614-live']").click()
+        page.wait_for_selector(".gah-sw-detail[data-detail-thread='0614-live'] .gah-sw-msg")
+
         page.get_by_role("tab", name="员工花名册").click()
         page.wait_for_selector(".gah-sw-roster .gah-sw-card[data-member='剪辑师']")
         assert page.locator(".gah-sw-card[data-member='下载员'] .gah-sw-slot").count() == 1
