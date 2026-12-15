@@ -6,6 +6,7 @@ import json
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -256,6 +257,118 @@ def test_boss_hires_employees_and_direct_peer_collaboration_skips_boss(env):
     sent_new = rpc({"op": "send", "session_id": boss_id, "to": "剪辑师",
                     "message": "开始 0615 直播", "thread": "0615-live"})
     assert sent_new["to_session"] != ed_sid
+
+
+def test_busy_member_drains_concurrent_inbox_in_order_after_history_rollover(env, monkeypatch):
+    monkeypatch.setattr(swarm_mod, "MAX_MESSAGES", 12)
+    env.ctx.get("swarm.mode").toggle(env.boss_id, True)
+    env.rpc({"op": "hire", "session_id": env.boss_id, "name": "editor", "role": "Editor", "sop": "Edit"})
+
+    def send(i):
+        msg = f"<payload-{i}>"
+        result = env.rpc({"op": "send", "session_id": env.boss_id, "to": "editor", "message": msg})
+        return result["id"], msg
+
+    send(0)
+    assert _wait_until(lambda: len(env.runs.started) == 1)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        pending = sorted(pool.map(send, range(1, 26)))
+    assert len(env.runs.started) == 1
+    # A send that returned while the member was busy must already be on disk.
+    store = json.loads((env.tmp_path / "swarm.json").read_text(encoding="utf-8"))
+    team = store["teams"][env.boss_id]
+    assert len(team["messages"]) == 12
+    assert len(team["members"]["editor"]["threads"]["main"]["pending_inbox"]) == 25
+    for batch, count in enumerate((10, 10, 5), 1):
+        env.runs.finish(env.ctx, env.runs.started[-1]["id"])
+        assert _wait_until(lambda: len(env.runs.started) == batch + 1)
+        text = env.runs.started[-1]["text"]
+        assert text.count("<payload-") == count
+        positions = [text.index(msg) for _, msg in pending[:count]]
+        assert positions == sorted(positions)
+        del pending[:count]
+
+
+def test_failed_inbox_write_warns_all_senders_and_recovers(env, monkeypatch):
+    env.ctx.get("swarm.mode").toggle(env.boss_id, True)
+    env.rpc({"op": "hire", "session_id": env.boss_id, "name": "editor", "role": "Editor", "sop": "Edit"})
+    attempted = threading.Event()
+
+    def fail_save(store):
+        store.persistence_error = "disk full"
+        slot = store.data["teams"][env.boss_id]["members"]["editor"]["threads"].get("main")
+        if slot and slot.get("assignment"):
+            attempted.set()
+
+    def send(i):
+        with pytest.raises(RuntimeError, match="queued in memory"):
+            env.rpc({"op": "send", "session_id": env.boss_id, "to": "editor", "message": f"<failed-{i}>"})
+
+    with monkeypatch.context() as patch:
+        patch.setattr(swarm_mod.Store, "save", fail_save)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(send, range(4)))
+        assert attempted.wait(2)
+        assert not env.runs.started
+
+    # A fresh wake retries the in-memory assignment before draining any remainder.
+    env.rpc({"op": "send", "session_id": env.boss_id, "to": "editor", "message": "<last>"})
+    for i in range(2):
+        assert _wait_until(lambda: len(env.runs.started) > i)
+        env.runs.finish(env.ctx, env.runs.started[i]["id"])
+    text = "".join(run["text"] for run in env.runs.started)
+    assert all(text.count(f"<failed-{i}>") == 1 for i in range(4))
+    assert text.count("<last>") == 1
+
+
+def test_waiting_member_gets_free_slot_before_repeat_batch(env):
+    env.ctx.get("swarm.mode").toggle(env.boss_id, True)
+    for name in ("one", "two", "three", "four", "five"):
+        env.rpc({"op": "hire", "session_id": env.boss_id, "name": name, "role": "Editor", "sop": "Edit"})
+
+    def send(name, text):
+        return env.rpc({"op": "send", "session_id": env.boss_id, "to": name, "message": text})["to_session"]
+
+    for name in ("one", "two", "three", "four"):
+        send(name, "first")
+    assert _wait_until(lambda: len(env.runs.started) == 4)
+    waiting = send("five", "waiting")
+    again = send("one", "next batch")
+    assert len(env.runs.active) == 4
+    env.runs.finish(env.ctx, env.runs.active[again]["id"])
+    assert _wait_until(lambda: len(env.runs.started) == 5)
+    assert env.runs.started[4]["session_id"] == waiting
+    assert len(env.runs.active) == 4
+    env.runs.finish(env.ctx, env.runs.active[waiting]["id"])
+    assert _wait_until(lambda: len(env.runs.started) == 6)
+    assert env.runs.started[5]["session_id"] == again
+    assert "next batch" in env.runs.started[5]["text"]
+
+
+def test_slow_snapshot_does_not_block_delivery_or_lose_updates(env, monkeypatch):
+    frontend = env.ctx.get("web.host").frontend
+    snapshot = frontend.snapshot
+    blocked = threading.Event()
+    release = threading.Event()
+
+    def slow_snapshot():
+        result = snapshot()
+        blocked.set()
+        release.wait(5)
+        return result
+
+    monkeypatch.setattr(frontend, "snapshot", slow_snapshot)
+    try:
+        env.ctx.get("swarm.mode").toggle(env.boss_id, True)
+        assert blocked.wait(2)
+        env.rpc({"op": "hire", "session_id": env.boss_id, "name": "editor", "role": "Editor", "sop": "Edit"})
+        env.rpc({"op": "send", "session_id": env.boss_id, "to": "editor", "message": "while blocked"})
+        assert _wait_until(lambda: len(env.runs.started) == 1)
+        assert not env.broadcasts
+    finally:
+        release.set()
+    assert _wait_until(lambda: len(env.broadcasts) >= 2)
+    assert env.broadcasts[-1][1]["swarm"]["view"]["messages"][-1]["text"] == "while blocked"
 
 
 def test_peer_ping_pong_escalates_to_boss_without_deadlock(env):

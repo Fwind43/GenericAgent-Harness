@@ -39,6 +39,9 @@ MAX_TEXT = 20000
 MAX_THREAD_NOTE = 500
 MAX_CHECKLIST = 30
 MAX_MESSAGES = 1000
+INBOX_BATCH = 10
+SEND_BATCH_SECONDS = 0.002
+SNAPSHOT_INTERVAL = 0.1
 SNAPSHOT_MESSAGES = 120
 THREAD_STATUSES = ("todo", "in_progress", "blocked", "done")
 RECOVERY_DELAYS = (5, 15, 60)
@@ -134,7 +137,7 @@ class Store:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp = tempfile.mkstemp(prefix=".swarm-", suffix=".json", dir=str(self.path.parent))
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(self.data, fh, ensure_ascii=False)
+                fh.write(json.dumps(self.data, ensure_ascii=False, separators=(",", ":")))
             os.replace(tmp, self.path)
             tmp = None
             self.persistence_error = None
@@ -188,6 +191,9 @@ def apply(ctx, config):
     frontend = host.frontend
     lock = threading.RLock()
     stop = threading.Event()
+    wake = threading.Event()
+    snapshot_dirty = threading.Event()
+    pending_save = None
     store = Store(_store_path(sessions))
     teams = store.data["teams"]  # boss_session_id -> team
     reflections_data = store.data.setdefault("reflections", {})
@@ -310,29 +316,55 @@ def apply(ctx, config):
     def _publish():
         with lock:
             store.save()
-        try:
-            frontend.broadcast("snapshot", frontend.snapshot())
-        except Exception:
-            pass
+        snapshot_dirty.set()
 
-    def _running_workers(team):
-        return sum(
-            slot.get("status") == "running"
-            for m in team["members"].values()
-            if not m.get("removed")
-            for slot in (m.get("threads") or {}).values()
-        )
+    def _publish_inbox():
+        # Give concurrent senders a short window to join the same atomic write.
+        # Every sender waits for its own batch, without holding the swarm lock.
+        nonlocal pending_save
+        with lock:
+            leader = pending_save is None
+            if leader:
+                pending_save = SimpleNamespace(done=threading.Event(), failed=True)
+            batch = pending_save
+        if leader:
+            time.sleep(SEND_BATCH_SECONDS)
+            with lock:
+                try:
+                    _publish()
+                    # A later save can reset the store error before waiters resume.
+                    batch.failed = store.persistence_error is not None
+                finally:
+                    pending_save = None
+                    batch.done.set()
+                    wake.set()
+        else:
+            batch.done.wait()
+        if batch.failed:
+            raise RuntimeError("Swarm update queued in memory but could not be saved. Do not resend.")
 
-    def _starting_workers(team):
+    def _broadcast_snapshots():
+        # Snapshotting the entire host can be slow. Never block sends or dispatch.
+        while not stop.is_set():
+            snapshot_dirty.wait()
+            if stop.wait(SNAPSHOT_INTERVAL):
+                return
+            snapshot_dirty.clear()
+            try:
+                frontend.broadcast("snapshot", frontend.snapshot())
+            except Exception:
+                log.debug("swarm: snapshot failed", exc_info=True)
+
+    def _worker_count(team, statuses):
         return sum(
-            slot.get("status") == "starting"
+            slot.get("status") in statuses
             for m in team["members"].values()
             if not m.get("removed")
             for slot in (m.get("threads") or {}).values()
         )
 
     def _running_workers_total():
-        return sum(_running_workers(t) for t in teams.values())
+        return sum(_worker_count(t, ("running",)) for t in teams.values())
 
     def _running_total():
         return sum(slot.get("status") == "running" for t in teams.values() for slot in _all_slots(t))
@@ -481,8 +513,21 @@ def apply(ctx, config):
             "to_session": to_session or "",
         }
         team["messages"].append(entry)
-        if len(team["messages"]) > MAX_MESSAGES:
-            del team["messages"][:-MAX_MESSAGES]
+        history = team["messages"]
+        if len(history) > MAX_MESSAGES:
+            # The activity feed can roll over before a busy recipient wakes.
+            # Keep only undelivered payloads outside it, alongside their queue.
+            for old in history[:-MAX_MESSAGES]:
+                if not old.get("to_session"):
+                    continue
+                if old["to"] == BOSS:
+                    slot = team["boss"]
+                else:
+                    member = team["members"].get(old["to"]) or {}
+                    slot = (member.get("threads") or {}).get(old["thread"])
+                if slot and old["id"] in slot["pending_inbox"]:
+                    slot.setdefault("pending_overflow", {})[str(old["id"])] = old
+            del history[:-MAX_MESSAGES]
         return entry
 
     def _ensure_thread(team, thread_id, title=None, *, default_status="in_progress"):
@@ -559,13 +604,11 @@ def apply(ctx, config):
         return slot
 
     # ---- wake formatting, dispatch & recovery ----------------------------
-    def _wake_text(team, actor, thread_id, msg_ids):
-        by_id = {m["id"]: m for m in team["messages"]}
-        picked = [by_id[i] for i in msg_ids if i in by_id]
+    def _wake_text(actor, thread_id, picked):
         if not picked:
             return "[Swarm] You have a new team update. Check swarm_roster and handle it."
         lines = []
-        for m in picked[-10:]:
+        for m in picked:
             tag = f"[thread:{m['thread']}]" if m.get("thread") else ""
             if m["kind"] == "schedule":
                 lines.append(f"#{m['id']} [Schedule] {m['text']}")
@@ -577,10 +620,7 @@ def apply(ctx, config):
                 lines.append(f"#{m['id']} [System] {tag} {m['text']}")
             else:
                 lines.append(f"#{m['id']} From {m['from']} {tag}:\n{m['text']}")
-        omitted = max(0, len(picked) - 10)
         head = f"[Swarm] {len(picked)} new message(s) for {actor}" + (f" (thread: {thread_id})" if thread_id else "")
-        if omitted:
-            head += f" ({omitted} older omitted)"
         tail = (
             "\nHandle this update now. Use swarm_send to assign/reply to teammates, "
             "swarm_report to share important updates with the user, or swarm_ask_user if a user decision is needed. "
@@ -623,6 +663,12 @@ def apply(ctx, config):
             _fail_unsubmitted_reflects(job["reflect_ids"], fail_reason)
         if slot.get("status") == "recovering":
             slot["status"] = "idle"
+
+    def _clear_inbox(slot):
+        slot["pending_inbox"] = []
+        slot.pop("pending_overflow", None)
+        _fail_unsubmitted_reflects(slot.pop("pending_reflects", None), "inbox cleared")
+        _discard_assignment(slot)
 
     def _retry(team, actor, thread_id, slot, *, new_request):
         job = slot.get("assignment")
@@ -684,14 +730,23 @@ def apply(ctx, config):
     def _reserve(team, actor, thread_id, slot):
         job = slot.get("assignment")
         if job is None:
-            msg_ids = list(slot.get("pending_inbox") or [])
-            if not msg_ids:
+            inbox = slot["pending_inbox"]
+            if not inbox:
                 return None
-            slot["pending_inbox"] = []
-            reflect_ids = list(slot.pop("pending_reflects", None) or [])
+            msg_ids = inbox[:INBOX_BATCH]
+            del inbox[:len(msg_ids)]
+            overflow = slot.get("pending_overflow", {})
+            recent = {m["id"]: m for m in team["messages"]}
+            picked = [overflow.pop(str(i), None) or recent.get(i) for i in msg_ids]
+            picked = [m for m in picked if m is not None]
+            # A reflection's completion callback belongs to the run that sees it.
+            count = sum(m["kind"] == "reflect" for m in picked)
+            pending = slot.get("pending_reflects", [])
+            reflect_ids = pending[:count]
+            del pending[:count]
             job = slot["assignment"] = {
                 "msg_ids": msg_ids,
-                "text": _wake_text(team, actor, thread_id, msg_ids),
+                "text": _wake_text(actor, thread_id, picked),
                 "request_id": uuid.uuid4().hex,
                 "retries": 0,
                 "reflect_ids": reflect_ids,
@@ -772,6 +827,7 @@ def apply(ctx, config):
         dirty = False
         with lock:
             candidates = []
+            workers = []
             for team in teams.values():
                 if not team.get("enabled") or team.get("paused"):
                     continue
@@ -782,8 +838,15 @@ def apply(ctx, config):
                     if m.get("removed"):
                         continue
                     for tid, slot in (m.get("threads") or {}).items():
+                        if slot.get("status") in ("running", "starting"):
+                            continue
                         if slot.get("pending_inbox") or slot.get("assignment"):
-                            candidates.append((team, m["name"], tid, slot))
+                            workers.append((team, m["name"], tid, slot))
+            # Boss sessions don't consume worker capacity. Give the next free
+            # slot to a new or long-idle worker before repeating a busy inbox.
+            workers.sort(key=lambda item: item[3].get("finished") or 0)
+            candidates.extend(workers)
+        full_teams = set()
         for team, actor, tid, slot in candidates:
             with lock:
                 if stop.is_set() or not team.get("enabled") or team.get("paused"):
@@ -796,12 +859,16 @@ def apply(ctx, config):
                 if job and job.get("retry_at", 0) > time.time():
                     continue
                 if actor != BOSS:
-                    starting = _starting_workers(team)
-                    if _running_workers(team) + starting >= settings["max_concurrent"]:
+                    # A completion wakes another pass. Don't recount a saturated
+                    # team for every remaining queued thread in this pass.
+                    if team["id"] in full_teams:
                         continue
-                    reserved = sum(_starting_workers(t) for t in teams.values())
-                    if _running_workers_total() + reserved >= settings["global_max"]:
+                    occupied = ("running", "starting")
+                    if _worker_count(team, occupied) >= settings["max_concurrent"]:
+                        full_teams.add(team["id"])
                         continue
+                    if sum(_worker_count(t, occupied) for t in teams.values()) >= settings["global_max"]:
+                        break
                 if _busy(slot["session"]):
                     continue
                 job = _reserve(team, actor, tid, slot)
@@ -917,6 +984,7 @@ def apply(ctx, config):
                         target = member["name"]
                 if (target_slot.get("status") in ("running", "starting")
                         or target_slot.get("assignment") is not None
+                        or target_slot.get("pending_reflects")
                         or _busy(target_slot["session"])):
                     continue
                 raw_text = reflections.claim(item)
@@ -934,18 +1002,21 @@ def apply(ctx, config):
             _publish()
 
     def _wake_from_reflect(_parent):
-        if stop.is_set():
-            return
-        def _go():
-            _drain_reflections()
-            _pump()
-        threading.Thread(target=_go, daemon=True, name="swarm-reflect-wake").start()
+        wake.set()
 
     def _monitor():
-        while not stop.wait(2.0):
+        # Coalesce bursts, but keep maintenance on a fixed cadence under load.
+        deadline = time.monotonic() + 2.0
+        while not stop.is_set():
+            wake.wait(max(0.0, deadline - time.monotonic()))
+            wake.clear()
+            if stop.is_set():
+                return
             try:
-                _reconcile()
-                _check_schedules_and_stalls()
+                if time.monotonic() >= deadline:
+                    deadline = time.monotonic() + 2.0
+                    _reconcile()
+                    _check_schedules_and_stalls()
                 _drain_reflections()
                 _pump()
             except Exception:
@@ -1140,10 +1211,7 @@ def apply(ctx, config):
                     reflections.stop_parent(sid, "Swarm mode turned off")
         _publish()
         if enabled:
-            def _go():
-                _drain_reflections()
-                _pump()
-            threading.Thread(target=_go, daemon=True, name="swarm-pump").start()
+            wake.set()
         return {"enabled": enabled}
 
     def pause(body):
@@ -1156,10 +1224,7 @@ def apply(ctx, config):
             team["paused"] = paused
         _publish()
         if not paused:
-            def _go():
-                _drain_reflections()
-                _pump()
-            threading.Thread(target=_go, daemon=True, name="swarm-pump").start()
+            wake.set()
         return {"paused": paused}
 
     def role_info(body):
@@ -1321,8 +1386,7 @@ def apply(ctx, config):
                 raise ValueError(f"unknown employee {body.get('name')!r}")
             member["removed"] = True
             for slot in (member.get("threads") or {}).values():
-                slot["pending_inbox"] = []
-                slot.pop("assignment", None)
+                _clear_inbox(slot)
                 if slot.get("status") == "running" and slot.get("run_id"):
                     to_cancel.append(slot["run_id"])
                 slot["status"] = "idle"
@@ -1409,8 +1473,7 @@ def apply(ctx, config):
                 )
                 team["boss"]["pending_inbox"].append(warn["id"])
 
-        _publish()
-        threading.Thread(target=_pump, daemon=True, name="swarm-pump").start()
+        _publish_inbox()
         return {
             "ok": True,
             "id": entry["id"],
@@ -1482,8 +1545,7 @@ def apply(ctx, config):
                 thread="main", kind="answer", to_session=team["id"],
             )
             team["boss"]["pending_inbox"].append(note["id"])
-        _publish()
-        threading.Thread(target=_pump, daemon=True, name="swarm-pump").start()
+        _publish_inbox()
         return {"ok": True, "question_id": qid}
 
     def schedule_op(body):
@@ -1681,8 +1743,7 @@ def apply(ctx, config):
             for t, slot in (member.get("threads") or {}).items():
                 if tid and t != tid:
                     continue
-                slot["pending_inbox"] = []
-                slot.pop("assignment", None)
+                _clear_inbox(slot)
                 if slot.get("status") == "running" and slot.get("run_id"):
                     rids.append(slot["run_id"])
                 elif slot.get("status") in ("recovering", "starting"):
@@ -1865,7 +1926,7 @@ def apply(ctx, config):
             item = next((row for row in _public_threads(team) if row["id"] == tid), None)
         _publish()
         if woke:
-            threading.Thread(target=_pump, daemon=True, name="swarm-pump").start()
+            wake.set()
         return {"ok": True, "thread": item, "dispatched": woke}
 
     def thread_messages_op(body):
@@ -1947,7 +2008,7 @@ def apply(ctx, config):
                         slot.update(status="running", run_id=rid, started=rec.get("created") or now,
                                     last_activity=now, finished=None)
                         store.save()
-                frontend.broadcast("snapshot", frontend.snapshot())
+                        snapshot_dirty.set()
         except Exception:
             log.debug("swarm: on_started failed", exc_info=True)
         return nxt(data) if nxt else None
@@ -1958,20 +2019,17 @@ def apply(ctx, config):
             rec = payload.get("run") if isinstance(payload.get("run"), dict) else payload
             sid = payload.get("session_id") or rec.get("session_id")
             rid = payload.get("run_id") or rec.get("id")
-            wake = False
+            settled = False
             if sid:
                 with lock:
                     team, actor, tid, slot = _locate(sid)
                     if team is not None and slot is not None:
                         if not slot.get("run_id") or slot.get("run_id") == rid:
                             _settle(team, actor, tid, slot, rec)
-                            wake = True
-            if wake:
+                            settled = True
+            if settled:
                 _publish()
-                def _go():
-                    _drain_reflections()
-                    _pump()
-                threading.Thread(target=_go, daemon=True, name="swarm-pump").start()
+                wake.set()
         except Exception:
             log.warning("swarm: on_finished failed", exc_info=True)
         return nxt(data) if nxt else None
@@ -2137,10 +2195,14 @@ def apply(ctx, config):
     ))
 
     monitor = threading.Thread(target=_monitor, daemon=True, name="swarm-monitor")
+    broadcaster = threading.Thread(target=_broadcast_snapshots, daemon=True, name="swarm-snapshot")
     monitor.start()
+    broadcaster.start()
 
     def close():
         stop.set()
+        wake.set()
+        snapshot_dirty.set()
         if reflections is not None:
             reflections.close()
         with lock:
