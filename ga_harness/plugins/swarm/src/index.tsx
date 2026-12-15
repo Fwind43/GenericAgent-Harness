@@ -1,4 +1,4 @@
-import { createRef, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { createRef, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import {
   CHAT_VIEW, ProcessLog, T, ViewPanel, defineReact, errorText, pages, useHost, useMessageWindow, useViews, views,
   type HostState, type Message, type MessageWindowPosition, type PluginAPI,
@@ -137,24 +137,23 @@ const SwarmMarkdown = memo(function SwarmMarkdown({ text, className = '' }: { te
 
 const FOLD_HEIGHT = 200;
 
-const FeedBody = memo(function FeedBody({ text }: { text: string }) {
+const FeedBody = memo(function FeedBody({ text, expanded, onToggle }: {
+  text: string; expanded: boolean; onToggle: () => void;
+}) {
   const wrapRef = useRef<HTMLDivElement>(null);
-  const [overflows, setOverflows] = useState(false);
-  const [expanded, setExpanded] = useState(false);
+  const [overflows, setOverflows] = useState<boolean | null>(null);
 
   useLayoutEffect(() => {
-    const el = wrapRef.current;
-    if (!el) return;
-    const measure = () => setOverflows(el.scrollHeight > FOLD_HEIGHT + 24);
-    measure();
-    if (typeof ResizeObserver !== 'undefined') {
-      const ro = new ResizeObserver(measure);
-      ro.observe(el);
-      return () => ro.disconnect();
-    }
-  }, [text]);
+    const body = wrapRef.current?.firstElementChild;
+    if (!body) return;
+    // Observe the full Markdown body, even while its parent clips it. Reading
+    // scrollHeight after each Markdown write forces a layout per message.
+    const ro = new ResizeObserver(([entry]) => setOverflows(entry.contentRect.height > FOLD_HEIGHT + 24));
+    ro.observe(body);
+    return () => ro.disconnect();
+  }, []);
 
-  const collapsed = overflows && !expanded;
+  const collapsed = overflows !== false && !expanded;
   return (
     <div className={`gah-sw-msg-body-wrap${collapsed ? ' is-collapsed' : ''}`}>
       <div ref={wrapRef} className="gah-sw-msg-clip">
@@ -165,7 +164,7 @@ const FeedBody = memo(function FeedBody({ text }: { text: string }) {
           type="button"
           className="gah-sw-fold-btn"
           aria-expanded={expanded}
-          onClick={() => setExpanded(v => !v)}
+          onClick={onToggle}
         >
           {expanded ? T('收起', 'Show less') : T('展开全文', 'Show more')}
         </button>
@@ -307,7 +306,7 @@ function useSwarm(api: PluginAPI) {
     }
   };
 
-  const openSession = async (targetId: string, title?: string) => {
+  const openSession = useCallback(async (targetId: string, title?: string) => {
     if (!targetId || targetId === sid) return;
     const finish = api.beginSessionSwitch({ id: targetId, title: title || targetId });
     try {
@@ -321,7 +320,7 @@ function useSwarm(api: PluginAPI) {
     } finally {
       finish();
     }
-  };
+  }, [api, sid]);
 
   return { state, data, sid, busy, post, openSession };
 }
@@ -637,7 +636,78 @@ const TASK_GROUP_ORDER: { key: ThreadStatus; label: () => string; tone: string }
   { key: 'done', label: () => T('已完成', 'Done'), tone: 'done' },
 ];
 
-function MessageTimeline({
+// Keep a lightweight box per event so the browser can anchor the scroll
+// position when older history arrives or the server's fixed-size window slides.
+// Only boxes near the viewport need Markdown, controls and resize observers.
+function useFeedWindow(messages: FeedMessage[]) {
+  const feedRef = useRef<HTMLDivElement>(null);
+  const follow = useRef(true);
+  const pinnedTop = useRef(0);
+  const setFollow = (value: boolean) => {
+    follow.current = value;
+    // Native anchoring preserves the reader's position in history. At the
+    // tail it competes with pinning when placeholders or fold buttons resize.
+    feedRef.current!.style.overflowAnchor = value ? 'none' : 'auto';
+  };
+  const heights = useRef(new Map<number, number>());
+  const [visible, setVisible] = useState(() => new Set<number>());
+  const first = messages[0]?.id;
+  const last = messages.at(-1)?.id;
+
+  useLayoutEffect(() => {
+    const feed = feedRef.current!;
+    const inner = feed.firstElementChild!;
+    const pin = () => {
+      if (!follow.current) return;
+      feed.scrollTop = feed.scrollHeight;
+      pinnedTop.current = feed.scrollTop;
+    };
+    setFollow(follow.current);
+    pin();
+    const resize = new ResizeObserver(pin);
+    resize.observe(feed);
+    resize.observe(inner);
+    return () => resize.disconnect();
+  }, [first, last]);
+
+  useLayoutEffect(() => {
+    const feed = feedRef.current!;
+    const boxes = feed.querySelectorAll<HTMLElement>('[data-feed-id]');
+    const ids = new Set(messages.map(m => m.id));
+    for (const id of heights.current.keys()) if (!ids.has(id)) heights.current.delete(id);
+    const observer = new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting && entry.boundingClientRect.height && entry.target.classList.contains('gah-sw-msg')) {
+          heights.current.set(Number((entry.target as HTMLElement).dataset.feedId), entry.boundingClientRect.height);
+        }
+      }
+      setVisible(previous => {
+        const next = new Set(previous);
+        for (const entry of entries) {
+          const id = Number((entry.target as HTMLElement).dataset.feedId);
+          if (entry.isIntersecting) next.add(id);
+          else next.delete(id);
+        }
+        for (const id of next) if (!ids.has(id)) next.delete(id);
+        return next.size === previous.size && [...next].every(id => previous.has(id)) ? previous : next;
+      });
+    }, { root: feed, rootMargin: '540px 0px' });
+    boxes.forEach(box => observer.observe(box));
+    return () => observer.disconnect();
+  }, [first, last, messages.length]);
+
+  const onScroll = () => {
+    const feed = feedRef.current!;
+    // A delayed scroll event from pin() can arrive after the fold controls
+    // grow but before the next resize notification. The reader hasn't moved.
+    if (follow.current && feed.scrollTop === pinnedTop.current) return;
+    const atBottom = feed.scrollHeight - feed.clientHeight - feed.scrollTop < 24;
+    if (atBottom !== follow.current) setFollow(atBottom);
+  };
+  return { feedRef, follow, setFollow, visible, heights, onScroll };
+}
+
+const MessageTimeline = memo(function MessageTimeline({
   messages, openSession, showThreadChip = false, emptyTitle, emptyHint,
 }: {
   messages: FeedMessage[];
@@ -646,12 +716,17 @@ function MessageTimeline({
   emptyTitle?: string;
   emptyHint?: string;
 }) {
-  const feedRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const el = feedRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [messages.length]);
+  const { feedRef, follow, setFollow, visible, heights, onScroll } = useFeedWindow(messages);
+  const [expanded, setExpanded] = useState(() => new Set<number>());
+  const toggle = (id: number) => {
+    setFollow(false);
+    setExpanded(previous => {
+      const next = new Set(previous);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
   const kindTag = (kind: FeedMessage['kind']) => {
     switch (kind) {
@@ -666,17 +741,21 @@ function MessageTimeline({
   };
 
   return (
-    <div className="gah-sw-feed" ref={feedRef}>
+    <div className="gah-sw-feed" ref={feedRef} onScroll={onScroll}>
       <div className="gah-sw-feed-inner">
         {!messages.length ? (
           <div className="gah-sw-empty">
             <b>{emptyTitle || T('暂无协作记录', 'No activity yet')}</b>
             <span>{emptyHint || T('员工之间的交接、进度回报和系统动态会实时显示在这里。', 'Handoffs, progress updates, and system events stream live here.')}</span>
           </div>
-        ) : messages.map(m => {
+        ) : messages.map((m, index) => {
+          if (!visible.has(m.id) && !(follow.current && index >= messages.length - 6)) {
+            const height = heights.current.get(m.id) ?? (m.kind === 'system' ? 36 : 150);
+            return <article key={m.id} data-feed-id={m.id} aria-hidden="true" style={{ height }} />;
+          }
           if (m.kind === 'system') {
             return (
-              <article key={m.id} className="gah-sw-msg kind-system">
+              <article key={m.id} data-feed-id={m.id} className="gah-sw-msg kind-system">
                 <div className="gah-sw-sys-row">
                   <SystemDotIcon />
                   <div className="gah-sw-sys-content">
@@ -693,7 +772,7 @@ function MessageTimeline({
           const showFromJump = Boolean(m.from_session && m.from !== 'boss' && m.from !== 'user' && m.from !== 'system');
           const showToJump = Boolean(m.to_session && m.to !== 'boss' && m.to !== 'user' && m.to !== 'system');
           return (
-            <article key={m.id} className={`gah-sw-msg kind-${m.kind}`}>
+            <article key={m.id} data-feed-id={m.id} className={`gah-sw-msg kind-${m.kind}`}>
               <div className="gah-sw-msg-head">
                 <div className="gah-sw-msg-route">
                   <span className={`gah-sw-avatar tone-${actorTone(m.from)}`} aria-hidden="true">{actorInitial(m.from)}</span>
@@ -723,13 +802,56 @@ function MessageTimeline({
                   <time className="gah-sw-time">{fmtTime(m.created)}</time>
                 </div>
               </div>
-              <FeedBody text={m.text} />
+              <FeedBody text={m.text} expanded={expanded.has(m.id)} onToggle={() => toggle(m.id)} />
             </article>
           );
         })}
       </div>
     </div>
   );
+});
+
+const THREAD_LIMIT = 200;
+
+// The team snapshot only contains the most recent events across all threads.
+// Keep the older part of this task's history while the two slices overlap.
+function useThreadMessages(api: PluginAPI, view: View, thread: ThreadInfo) {
+  const recent = view.messages.filter(m => m.thread === thread.id);
+  const [messages, setMessages] = useState(recent);
+  const count = Math.min(thread.message_count ?? THREAD_LIMIT, THREAD_LIMIT);
+  const latest = recent.at(-1)?.id ?? thread.last_message?.id;
+
+  useEffect(() => {
+    if (recent.length >= count) {
+      setMessages(recent);
+      return;
+    }
+    const last = messages.at(-1)?.id;
+    const overlap = recent.findIndex(m => m.id === last);
+    if (overlap >= 0) {
+      const merged = messages.concat(recent.slice(overlap + 1));
+      if (merged.length >= count) {
+        setMessages(merged.slice(-count));
+        return;
+      }
+    } else if (last != null && last === latest && messages.length >= count) {
+      // Older entries may age out of the server's rolling log.
+      setMessages(messages.slice(-count));
+      return;
+    }
+
+    let alive = true;
+    api.post<{ messages?: FeedMessage[] }>('thread_messages', {
+      session_id: view.id, thread: thread.id, limit: THREAD_LIMIT,
+    }).then(res => {
+      if (alive && Array.isArray(res?.messages)) setMessages(res.messages);
+    }).catch(() => {
+      if (alive) setMessages(recent);
+    });
+    return () => { alive = false; };
+  }, [api, view.id, thread.id, count, latest]);
+
+  return messages;
 }
 
 function TaskDetailPane({
@@ -745,28 +867,9 @@ function TaskDetailPane({
   const [note, setNote] = useState(thread.note || '');
   const [newItem, setNewItem] = useState('');
   const [showAddCheck, setShowAddCheck] = useState(false);
-  const [messages, setMessages] = useState<FeedMessage[]>(() => view.messages.filter(m => m.thread === thread.id));
-
-  useEffect(() => {
-    setNote(thread.note || '');
-    setShowAddCheck(false);
-    setNewItem('');
-    setMessages(view.messages.filter(m => m.thread === thread.id));
-  }, [thread.id]);
+  const messages = useThreadMessages(api, view, thread);
 
   useEffect(() => { setNote(thread.note || ''); }, [thread.note]);
-
-  useEffect(() => {
-    let alive = true;
-    api.post<{ messages?: FeedMessage[] }>('thread_messages', {
-      session_id: view.id, thread: thread.id, limit: 200,
-    }).then(res => {
-      if (alive && Array.isArray(res?.messages)) setMessages(res.messages);
-    }).catch(() => {
-      if (alive) setMessages(view.messages.filter(m => m.thread === thread.id));
-    });
-    return () => { alive = false; };
-  }, [api, view.id, thread.id, thread.message_count, view.total_messages]);
 
   const members = thread.members || [];
   const memberMap = new Map(members.map(m => [m.name, m]));
@@ -1442,6 +1545,7 @@ function TasksWorkspace({
         {createBar}
         {selected ? (
           <TaskDetailPane
+            key={`${view.id}:${selected.id}`}
             thread={selected}
             view={view}
             busy={busy}

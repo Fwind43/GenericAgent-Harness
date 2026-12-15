@@ -41,22 +41,18 @@
     return /* @__PURE__ */ jsxRuntime.jsx("div", { ref, className: `${className} md`.trim() });
   });
   const FOLD_HEIGHT = 200;
-  const FeedBody = react.memo(function FeedBody2({ text }) {
+  const FeedBody = react.memo(function FeedBody2({ text, expanded, onToggle }) {
     const wrapRef = react.useRef(null);
-    const [overflows, setOverflows] = react.useState(false);
-    const [expanded, setExpanded] = react.useState(false);
+    const [overflows, setOverflows] = react.useState(null);
     react.useLayoutEffect(() => {
-      const el = wrapRef.current;
-      if (!el) return;
-      const measure = () => setOverflows(el.scrollHeight > FOLD_HEIGHT + 24);
-      measure();
-      if (typeof ResizeObserver !== "undefined") {
-        const ro = new ResizeObserver(measure);
-        ro.observe(el);
-        return () => ro.disconnect();
-      }
-    }, [text]);
-    const collapsed = overflows && !expanded;
+      var _a;
+      const body = (_a = wrapRef.current) == null ? void 0 : _a.firstElementChild;
+      if (!body) return;
+      const ro = new ResizeObserver(([entry]) => setOverflows(entry.contentRect.height > FOLD_HEIGHT + 24));
+      ro.observe(body);
+      return () => ro.disconnect();
+    }, []);
+    const collapsed = overflows !== false && !expanded;
     return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: `gah-sw-msg-body-wrap${collapsed ? " is-collapsed" : ""}`, children: [
       /* @__PURE__ */ jsxRuntime.jsx("div", { ref: wrapRef, className: "gah-sw-msg-clip", children: /* @__PURE__ */ jsxRuntime.jsx(SwarmMarkdown, { text, className: "gah-sw-msg-body" }) }),
       overflows ? /* @__PURE__ */ jsxRuntime.jsx(
@@ -65,7 +61,7 @@
           type: "button",
           className: "gah-sw-fold-btn",
           "aria-expanded": expanded,
-          onClick: () => setExpanded((v) => !v),
+          onClick: onToggle,
           children: expanded ? sdk.T("收起", "Show less") : sdk.T("展开全文", "Show more")
         }
       ) : null
@@ -197,7 +193,7 @@
         setBusy(false);
       }
     };
-    const openSession = async (targetId, title) => {
+    const openSession = react.useCallback(async (targetId, title) => {
       if (!targetId || targetId === sid) return;
       const finish = api.beginSessionSwitch({ id: targetId, title: title || targetId });
       try {
@@ -211,7 +207,7 @@
       } finally {
         finish();
       }
-    };
+    }, [api, sid]);
     return { state, data, sid, busy, post, openSession };
   }
   function Toggle({ api }) {
@@ -497,18 +493,85 @@
     { key: "todo", label: () => sdk.T("待处理", "To Do"), tone: "todo" },
     { key: "done", label: () => sdk.T("已完成", "Done"), tone: "done" }
   ];
-  function MessageTimeline({
+  function useFeedWindow(messages) {
+    var _a, _b;
+    const feedRef = react.useRef(null);
+    const follow = react.useRef(true);
+    const pinnedTop = react.useRef(0);
+    const setFollow = (value) => {
+      follow.current = value;
+      feedRef.current.style.overflowAnchor = value ? "none" : "auto";
+    };
+    const heights = react.useRef(/* @__PURE__ */ new Map());
+    const [visible, setVisible] = react.useState(() => /* @__PURE__ */ new Set());
+    const first = (_a = messages[0]) == null ? void 0 : _a.id;
+    const last = (_b = messages.at(-1)) == null ? void 0 : _b.id;
+    react.useLayoutEffect(() => {
+      const feed = feedRef.current;
+      const inner = feed.firstElementChild;
+      const pin = () => {
+        if (!follow.current) return;
+        feed.scrollTop = feed.scrollHeight;
+        pinnedTop.current = feed.scrollTop;
+      };
+      setFollow(follow.current);
+      pin();
+      const resize = new ResizeObserver(pin);
+      resize.observe(feed);
+      resize.observe(inner);
+      return () => resize.disconnect();
+    }, [first, last]);
+    react.useLayoutEffect(() => {
+      const feed = feedRef.current;
+      const boxes = feed.querySelectorAll("[data-feed-id]");
+      const ids = new Set(messages.map((m) => m.id));
+      for (const id of heights.current.keys()) if (!ids.has(id)) heights.current.delete(id);
+      const observer = new IntersectionObserver((entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting && entry.boundingClientRect.height && entry.target.classList.contains("gah-sw-msg")) {
+            heights.current.set(Number(entry.target.dataset.feedId), entry.boundingClientRect.height);
+          }
+        }
+        setVisible((previous) => {
+          const next = new Set(previous);
+          for (const entry of entries) {
+            const id = Number(entry.target.dataset.feedId);
+            if (entry.isIntersecting) next.add(id);
+            else next.delete(id);
+          }
+          for (const id of next) if (!ids.has(id)) next.delete(id);
+          return next.size === previous.size && [...next].every((id) => previous.has(id)) ? previous : next;
+        });
+      }, { root: feed, rootMargin: "540px 0px" });
+      boxes.forEach((box) => observer.observe(box));
+      return () => observer.disconnect();
+    }, [first, last, messages.length]);
+    const onScroll = () => {
+      const feed = feedRef.current;
+      if (follow.current && feed.scrollTop === pinnedTop.current) return;
+      const atBottom = feed.scrollHeight - feed.clientHeight - feed.scrollTop < 24;
+      if (atBottom !== follow.current) setFollow(atBottom);
+    };
+    return { feedRef, follow, setFollow, visible, heights, onScroll };
+  }
+  const MessageTimeline = react.memo(function MessageTimeline2({
     messages,
     openSession,
     showThreadChip = false,
     emptyTitle,
     emptyHint
   }) {
-    const feedRef = react.useRef(null);
-    react.useEffect(() => {
-      const el = feedRef.current;
-      if (el) el.scrollTop = el.scrollHeight;
-    }, [messages.length]);
+    const { feedRef, follow, setFollow, visible, heights, onScroll } = useFeedWindow(messages);
+    const [expanded, setExpanded] = react.useState(() => /* @__PURE__ */ new Set());
+    const toggle = (id) => {
+      setFollow(false);
+      setExpanded((previous) => {
+        const next = new Set(previous);
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        return next;
+      });
+    };
     const kindTag = (kind) => {
       switch (kind) {
         case "report":
@@ -527,12 +590,16 @@
           return null;
       }
     };
-    return /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-feed", ref: feedRef, children: /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-feed-inner", children: !messages.length ? /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-empty", children: [
+    return /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-feed", ref: feedRef, onScroll, children: /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-feed-inner", children: !messages.length ? /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-empty", children: [
       /* @__PURE__ */ jsxRuntime.jsx("b", { children: emptyTitle || sdk.T("暂无协作记录", "No activity yet") }),
       /* @__PURE__ */ jsxRuntime.jsx("span", { children: emptyHint || sdk.T("员工之间的交接、进度回报和系统动态会实时显示在这里。", "Handoffs, progress updates, and system events stream live here.") })
-    ] }) : messages.map((m) => {
+    ] }) : messages.map((m, index) => {
+      if (!visible.has(m.id) && !(follow.current && index >= messages.length - 6)) {
+        const height = heights.current.get(m.id) ?? (m.kind === "system" ? 36 : 150);
+        return /* @__PURE__ */ jsxRuntime.jsx("article", { "data-feed-id": m.id, "aria-hidden": "true", style: { height } }, m.id);
+      }
       if (m.kind === "system") {
-        return /* @__PURE__ */ jsxRuntime.jsx("article", { className: "gah-sw-msg kind-system", children: /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-sys-row", children: [
+        return /* @__PURE__ */ jsxRuntime.jsx("article", { "data-feed-id": m.id, className: "gah-sw-msg kind-system", children: /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-sys-row", children: [
           /* @__PURE__ */ jsxRuntime.jsx(SystemDotIcon, {}),
           /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-sys-content", children: [
             /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-sys-actor", children: actorLabel(m.from) }),
@@ -548,7 +615,7 @@
       }
       const showFromJump = Boolean(m.from_session && m.from !== "boss" && m.from !== "user" && m.from !== "system");
       const showToJump = Boolean(m.to_session && m.to !== "boss" && m.to !== "user" && m.to !== "system");
-      return /* @__PURE__ */ jsxRuntime.jsxs("article", { className: `gah-sw-msg kind-${m.kind}`, children: [
+      return /* @__PURE__ */ jsxRuntime.jsxs("article", { "data-feed-id": m.id, className: `gah-sw-msg kind-${m.kind}`, children: [
         /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-msg-head", children: [
           /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-msg-route", children: [
             /* @__PURE__ */ jsxRuntime.jsx("span", { className: `gah-sw-avatar tone-${actorTone(m.from)}`, "aria-hidden": "true", children: actorInitial(m.from) }),
@@ -575,9 +642,50 @@
             /* @__PURE__ */ jsxRuntime.jsx("time", { className: "gah-sw-time", children: fmtTime(m.created) })
           ] })
         ] }),
-        /* @__PURE__ */ jsxRuntime.jsx(FeedBody, { text: m.text })
+        /* @__PURE__ */ jsxRuntime.jsx(FeedBody, { text: m.text, expanded: expanded.has(m.id), onToggle: () => toggle(m.id) })
       ] }, m.id);
     }) }) });
+  });
+  const THREAD_LIMIT = 200;
+  function useThreadMessages(api, view, thread) {
+    var _a, _b;
+    const recent = view.messages.filter((m) => m.thread === thread.id);
+    const [messages, setMessages] = react.useState(recent);
+    const count = Math.min(thread.message_count ?? THREAD_LIMIT, THREAD_LIMIT);
+    const latest = ((_a = recent.at(-1)) == null ? void 0 : _a.id) ?? ((_b = thread.last_message) == null ? void 0 : _b.id);
+    react.useEffect(() => {
+      var _a2;
+      if (recent.length >= count) {
+        setMessages(recent);
+        return;
+      }
+      const last = (_a2 = messages.at(-1)) == null ? void 0 : _a2.id;
+      const overlap = recent.findIndex((m) => m.id === last);
+      if (overlap >= 0) {
+        const merged = messages.concat(recent.slice(overlap + 1));
+        if (merged.length >= count) {
+          setMessages(merged.slice(-count));
+          return;
+        }
+      } else if (last != null && last === latest && messages.length >= count) {
+        setMessages(messages.slice(-count));
+        return;
+      }
+      let alive = true;
+      api.post("thread_messages", {
+        session_id: view.id,
+        thread: thread.id,
+        limit: THREAD_LIMIT
+      }).then((res) => {
+        if (alive && Array.isArray(res == null ? void 0 : res.messages)) setMessages(res.messages);
+      }).catch(() => {
+        if (alive) setMessages(recent);
+      });
+      return () => {
+        alive = false;
+      };
+    }, [api, view.id, thread.id, count, latest]);
+    return messages;
   }
   function TaskDetailPane({
     thread,
@@ -594,31 +702,10 @@
     const [note, setNote] = react.useState(thread.note || "");
     const [newItem, setNewItem] = react.useState("");
     const [showAddCheck, setShowAddCheck] = react.useState(false);
-    const [messages, setMessages] = react.useState(() => view.messages.filter((m) => m.thread === thread.id));
-    react.useEffect(() => {
-      setNote(thread.note || "");
-      setShowAddCheck(false);
-      setNewItem("");
-      setMessages(view.messages.filter((m) => m.thread === thread.id));
-    }, [thread.id]);
+    const messages = useThreadMessages(api, view, thread);
     react.useEffect(() => {
       setNote(thread.note || "");
     }, [thread.note]);
-    react.useEffect(() => {
-      let alive = true;
-      api.post("thread_messages", {
-        session_id: view.id,
-        thread: thread.id,
-        limit: 200
-      }).then((res) => {
-        if (alive && Array.isArray(res == null ? void 0 : res.messages)) setMessages(res.messages);
-      }).catch(() => {
-        if (alive) setMessages(view.messages.filter((m) => m.thread === thread.id));
-      });
-      return () => {
-        alive = false;
-      };
-    }, [api, view.id, thread.id, thread.message_count, view.total_messages]);
     const members = thread.members || [];
     const memberMap = new Map(members.map((m) => [m.name, m]));
     const chain = (((_a = thread.pipeline) == null ? void 0 : _a.length) ? thread.pipeline : members.map((m) => m.name)).filter((n) => memberMap.has(n));
@@ -1270,7 +1357,8 @@
             openSession,
             onMobileBack: () => setMobileDetail(false),
             onCollapse: () => setDetailOpen(false)
-          }
+          },
+          `${view.id}:${selected.id}`
         ) : /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-detail", "data-detail-thread": "all", children: [
           /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-detail-all-head", children: [
             /* @__PURE__ */ jsxRuntime.jsxs("button", { type: "button", className: "gah-sw-mobile-back", onClick: () => setMobileDetail(false), children: [

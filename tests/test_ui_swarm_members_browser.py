@@ -332,3 +332,100 @@ def test_boss_chat_hides_steering_queue_and_renders_boss_receipt(output_app, bro
         assert not errors, errors
     finally:
         page.close()
+
+
+def test_activity_windows_long_feeds_and_follows_only_at_tail(output_app, browser):
+    fe, _, base = output_app
+    data = _mock_swarm_snapshot(fe.sessions.current(light=True)["id"])
+    view = data["view"]
+    view["questions"] = []
+    seed = view["messages"][1]
+    history, requests = [], []
+
+    def append(count, thread="0614-live"):
+        for _ in range(count):
+            i = len(history) + 1
+            text = f"Item{i} **交接**" + "\n\n检查 `clips/0614.mp4`" * (12 if i % 4 == 0 else 1)
+            history.append(dict(seed, id=i, thread=thread, text=text))
+        view.update(messages=history[-120:], total_messages=len(history))
+        for task in view["threads"]:
+            rows = [row for row in history if row["thread"] == task["id"]]
+            task.update(message_count=len(rows), last_message=rows[-1] if rows else None)
+
+    def snapshot(state, nxt):
+        state["swarm"] = data
+        return nxt(state)
+
+    def thread_messages(req):
+        body = req["body"]
+        requests.append(body["thread"])
+        rows = [row for row in history if row["thread"] == body["thread"]]
+        return 200, {"thread": body["thread"], "total": len(rows), "messages": rows[-body["limit"]:]}
+
+    append(320)
+    swarm = PLUGINS / "swarm"
+    fe.web.register("swarm", script=swarm / "client.js", style=swarm / "client.css", order=37,
+                    routes={("POST", "thread_messages"): thread_messages})
+    fe.ctx.on("web.snapshot", snapshot)
+    page = browser.new_page(locale="zh-CN", viewport={"width": 1280, "height": 860})
+    page.set_default_timeout(8000)
+    errors = []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    feed = page.locator(".gah-sw-feed")
+
+    def wait_at_tail(i):
+        page.wait_for_function("""id => {
+            const feed = document.querySelector('.gah-sw-feed');
+            return feed?.querySelector(`[data-feed-id="${id}"] .gah-sw-fold-btn`)
+                && Math.abs(feed.scrollHeight - feed.scrollTop - feed.clientHeight) < 2;
+        }""", arg=i)
+
+    try:
+        page.goto(base)
+        page.locator("#gah-view-tab-swarm").click()
+        page.wait_for_function("document.querySelectorAll('.gah-sw-feed [data-feed-id]').length === 200")
+        wait_at_tail(320)
+        assert 0 < feed.locator(".gah-sw-msg-body").count() < 40
+        # Expand the newest row, leave its window, then return to it later.
+        button = feed.locator('[data-feed-id="320"] .gah-sw-fold-btn')
+        button.click()
+        pw.expect(button).to_have_attribute("aria-expanded", "true")
+        feed.evaluate("el => el.scrollTop = 0")
+        feed.locator('[data-feed-id="121"] .gah-sw-msg-body').wait_for()
+        button.wait_for(state="detached")
+
+        # The 200-row history slides by one. Keep the visible row anchored.
+        row = feed.locator('[data-feed-id="200"]')
+        row.evaluate("el => el.scrollIntoView({block: 'start'})")
+        row.locator(".gah-sw-fold-btn").wait_for()
+        y = row.bounding_box()["y"]
+        append(1, thread="0615-plan")
+        page.evaluate("() => GAH.host.refresh()")
+        append(1)
+        page.evaluate("() => GAH.host.refresh()")
+        feed.locator('[data-feed-id="322"]').wait_for(state="attached")
+        assert abs(row.bounding_box()["y"] - y) < 2
+        assert requests == ["0614-live"]
+
+        feed.evaluate("el => el.scrollTop = el.scrollHeight")
+        pw.expect(button).to_have_attribute("aria-expanded", "true")
+        button.click()
+        pw.expect(button).to_have_attribute("aria-expanded", "false")
+        feed.evaluate("el => el.scrollTop = el.scrollHeight")
+        append(2)
+        page.evaluate("() => GAH.host.refresh()")
+        wait_at_tail(324)
+        assert requests == ["0614-live"]
+
+        # More events than fit in a team snapshot require one backfill.
+        append(124)
+        page.evaluate("() => GAH.host.refresh()")
+        wait_at_tail(448)
+        assert requests == ["0614-live", "0614-live"]
+        feed.locator('[data-feed-id="249"]').wait_for(state="attached")
+        page.locator(".gah-sw-trow-all").click()
+        wait_at_tail(448)
+        assert 0 < feed.locator(".gah-sw-msg-body").count() < 40
+        assert not errors, errors
+    finally:
+        page.close()
