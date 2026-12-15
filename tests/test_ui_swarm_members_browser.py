@@ -54,7 +54,31 @@ def _mock_swarm_snapshot(sid: str) -> dict:
                 },
             ],
             "threads": [
-                {"id": "0614-live", "title": "0614直播", "created": 1700000000, "updated": 1700000060, "peer_hops": 1},
+                {
+                    "id": "0614-live", "title": "0614直播精剪", "status": "in_progress",
+                    "note": "剪辑师正在处理高光片段", "created": 1700000000, "updated": 1700000060,
+                    "completed_at": None, "peer_hops": 1, "escalated": False, "explicit_status": True,
+                    "members": [
+                        {"name": "下载员", "role": "直播下载", "status": "idle", "session": "s-dl", "runs": 1, "error": "", "pending": 0},
+                        {"name": "剪辑师", "role": "视频剪辑", "status": "running", "session": "s-ed", "runs": 1, "error": "", "pending": 0},
+                    ],
+                    "running_count": 1, "error_count": 0, "message_count": 2,
+                    "last_message": {"id": 2, "from": "下载员", "to": "剪辑师", "text": "已下载到 clips/0614.mp4，1:20:00 有高能，交给你剪", "kind": "message", "created": 1700000050},
+                },
+                {
+                    "id": "0613-rules", "title": "官方规则核验", "status": "done",
+                    "note": "已沉淀 official_rules.md", "created": 1699990000, "updated": 1699995000,
+                    "completed_at": 1699995000, "peer_hops": 0, "escalated": False, "explicit_status": True,
+                    "members": [], "running_count": 0, "error_count": 0, "message_count": 4,
+                    "last_message": None,
+                },
+                {
+                    "id": "0615-plan", "title": "次日选题排期", "status": "todo",
+                    "note": "等复盘数据出来后开干", "created": 1700000070, "updated": 1700000070,
+                    "completed_at": None, "peer_hops": 0, "escalated": False, "explicit_status": True,
+                    "members": [], "running_count": 0, "error_count": 0, "message_count": 0,
+                    "last_message": None,
+                },
             ],
             "messages": [
                 {
@@ -100,6 +124,7 @@ def test_boss_chat_hides_bg_wakes_and_team_activity_shows_peer_feed(output_app, 
     answered = []
     model_updates = []
     reflect_ops = []
+    thread_ops = []
 
     fe.web.register(
         "swarm",
@@ -114,6 +139,12 @@ def test_boss_chat_hides_bg_wakes_and_team_activity_shows_peer_feed(output_app, 
             }),
             ("POST", "model"): lambda req: (model_updates.append(req.get("body") or {}), (200, {"ok": True}))[1],
             ("POST", "reflect"): lambda req: (reflect_ops.append(req.get("body") or {}), (200, {"ok": True}))[1],
+            ("POST", "thread"): lambda req: (thread_ops.append(req.get("body") or {}), (200, {"ok": True}))[1],
+            ("POST", "thread_messages"): lambda req: (200, {
+                "thread": (req.get("body") or {}).get("thread", ""),
+                "total": 2,
+                "messages": _mock_swarm_snapshot(sid)["view"]["messages"],
+            }),
             ("POST", "answer"): lambda req: (answered.append(req.get("body") or {}), (200, {"ok": True}))[1],
             ("POST", "pause"): lambda req: (200, {"paused": True}),
         },
@@ -179,10 +210,30 @@ def test_boss_chat_hides_bg_wakes_and_team_activity_shows_peer_feed(output_app, 
         page.wait_for_timeout(150)
         assert answered and answered[0]["question_id"] == "q1" and answered[0]["answer"] == "偏搞笑"
 
-        # Switch to Team Activity tab via header popover -> full live feed, roster, schedules
+        # Switch to Team Activity tab via header popover -> Kanban Task Board opens by default
         page.locator("header .gah-sw-chip").click()
         page.wait_for_selector(".gah-sw-pop")
         page.locator(".gah-sw-pop button", has_text="团队动态").click()
+        page.wait_for_selector(".gah-sw-board-cols")
+        assert page.locator(".gah-sw-col[data-column='todo'] .gah-sw-kcard[data-thread='0615-plan']").count() == 1
+        assert page.locator(".gah-sw-col[data-column='in_progress'] .gah-sw-kcard[data-thread='0614-live']").count() == 1
+        assert page.locator(".gah-sw-col[data-column='done'] .gah-sw-kcard[data-thread='0613-rules']").count() == 1
+
+        # Quick status button on card posts thread status update
+        page.locator(".gah-sw-kcard[data-thread='0614-live'] .gah-sw-kcard-act").click()
+        page.wait_for_timeout(150)
+        assert thread_ops and thread_ops[0]["thread"] == "0614-live" and thread_ops[0]["status"] == "done"
+
+        # Clicking card opens detail drawer with full thread collaboration log
+        page.locator(".gah-sw-kcard[data-thread='0614-live']").click()
+        page.wait_for_selector(".gah-sw-drawer")
+        drawer_text = page.locator(".gah-sw-drawer").inner_text()
+        assert "0614直播精剪" in drawer_text and "1:20:00 有高能" in drawer_text
+        page.locator(".gah-sw-drawer-close").click()
+        assert page.locator(".gah-sw-drawer").count() == 0
+
+        # Switch to Activity Feed tab -> full live employee-to-employee feed
+        page.get_by_role("tab", name="协作流水账").click()
         page.wait_for_selector(".gah-sw-feed .gah-sw-msg")
         feed_text = page.locator(".gah-sw-feed").inner_text()
         assert "下载员" in feed_text and "剪辑师" in feed_text

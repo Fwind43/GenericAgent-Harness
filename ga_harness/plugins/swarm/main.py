@@ -36,8 +36,10 @@ RESERVED = {BOSS, "coordinator", "all", "user", "system", "here", "everyone"}
 FORBIDDEN_NAME = re.compile(r'[\s/\\:*?"<>|@]')
 MAX_NAME = 32
 MAX_TEXT = 20000
+MAX_THREAD_NOTE = 500
 MAX_MESSAGES = 1000
 SNAPSHOT_MESSAGES = 120
+THREAD_STATUSES = ("todo", "in_progress", "blocked", "done")
 RECOVERY_DELAYS = (5, 15, 60)
 WORKER_CRASH_ERRORS = frozenset({
     "Worker could not start", "Worker monitor could not start", "Worker exited before completion",
@@ -482,7 +484,7 @@ def apply(ctx, config):
             del team["messages"][:-MAX_MESSAGES]
         return entry
 
-    def _ensure_thread(team, thread_id, title=None):
+    def _ensure_thread(team, thread_id, title=None, *, default_status="in_progress"):
         tid = _clean_thread(thread_id)
         t = team["threads"].get(tid)
         now = time.time()
@@ -490,16 +492,31 @@ def apply(ctx, config):
             t = team["threads"][tid] = {
                 "id": tid,
                 "title": (title or tid)[:80],
+                "status": default_status if default_status in THREAD_STATUSES else "in_progress",
+                "note": "",
                 "created": now,
                 "updated": now,
+                "completed_at": now if default_status == "done" else None,
                 "peer_hops": 0,
                 "escalated": False,
             }
         else:
             t["updated"] = now
-            if title and not t.get("title"):
+            if title and (not t.get("title") or t.get("title") == tid):
                 t["title"] = title[:80]
         return t
+
+    def _mark_thread_blocked(team, thread_id, reason=""):
+        tid = _clean_thread(thread_id) if thread_id else "main"
+        t = team["threads"].get(tid)
+        if t is None or t.get("status") == "done":
+            return
+        t["status"] = "blocked"
+        t["updated"] = time.time()
+        clean = str(reason or "").strip()
+        if clean and (not t.get("note") or t.get("auto_note")):
+            t["note"] = clean[:MAX_THREAD_NOTE]
+            t["auto_note"] = True
 
     def _ensure_employee_slot(team, member, thread_id):
         """Get or create the session slot for (member, thread_id)."""
@@ -615,9 +632,11 @@ def apply(ctx, config):
             _discard_assignment(slot)
             slot["status"] = "error"
             if actor != BOSS:
+                err_msg = slot.get("error") or "unknown error"
+                _mark_thread_blocked(team, thread_id, f"{actor}: {err_msg}")
                 note = _add_message(
                     team, "system", BOSS,
-                    f"Employee '{actor}' (thread '{thread_id}') failed after {count} retry attempts: {slot.get('error') or 'unknown error'}. "
+                    f"Employee '{actor}' (thread '{thread_id}') failed after {count} retry attempts: {err_msg}. "
                     "Inspect with swarm_inspect, retry via swarm_send, or reassign.",
                     thread=thread_id or "main", kind="system", to_session=team["id"],
                 )
@@ -653,6 +672,7 @@ def apply(ctx, config):
                 reply = _last_reply(slot["session"])
                 reflections.finished(team["id"], finished_run_id, {**record, "source": REFLECT_SOURCE}, reply)
             if status == "error" and actor != BOSS and error:
+                _mark_thread_blocked(team, thread_id, f"{actor}: {error[:200]}")
                 note = _add_message(
                     team, "system", BOSS,
                     f"Employee '{actor}' (thread '{thread_id}') stopped with error: {error[:240]}.",
@@ -980,6 +1000,67 @@ def apply(ctx, config):
             })
         return rows
 
+    def _public_threads(team):
+        counts = {}
+        last_msg = {}
+        for msg in team.get("messages") or []:
+            tid = msg.get("thread") or "main"
+            counts[tid] = counts.get(tid, 0) + 1
+            if msg.get("kind") != "system" or tid not in last_msg:
+                last_msg[tid] = {
+                    "id": msg.get("id"),
+                    "from": msg.get("from") or "",
+                    "to": msg.get("to") or "",
+                    "text": (msg.get("text") or "")[:240],
+                    "kind": msg.get("kind") or "message",
+                    "created": msg.get("created") or 0,
+                }
+        by_thread = {}
+        for m in team["members"].values():
+            if m.get("removed"):
+                continue
+            for tid, slot in (m.get("threads") or {}).items():
+                by_thread.setdefault(tid, []).append({
+                    "name": m["name"],
+                    "role": m.get("role") or "",
+                    "status": slot.get("status") or "idle",
+                    "session": slot["session"],
+                    "runs": slot.get("runs") or 0,
+                    "error": slot.get("error") or "",
+                    "pending": len(slot.get("pending_inbox") or []),
+                })
+        rows = []
+        for t in sorted(team["threads"].values(), key=lambda x: x.get("updated", 0), reverse=True):
+            tid = t["id"]
+            members = by_thread.get(tid) or []
+            running_count = sum(1 for item in members if item["status"] in ("running", "starting"))
+            error_count = sum(1 for item in members if item["status"] == "error")
+            raw_status = t.get("status")
+            if raw_status in THREAD_STATUSES:
+                status = raw_status
+            elif t.get("escalated") or error_count > 0:
+                status = "blocked"
+            else:
+                status = "in_progress"
+            rows.append({
+                "id": tid,
+                "title": t.get("title") or tid,
+                "status": status,
+                "note": t.get("note") or "",
+                "created": t.get("created") or 0,
+                "updated": t.get("updated") or 0,
+                "completed_at": t.get("completed_at"),
+                "peer_hops": t.get("peer_hops") or 0,
+                "escalated": bool(t.get("escalated")),
+                "explicit_status": raw_status in THREAD_STATUSES,
+                "members": members,
+                "running_count": running_count,
+                "error_count": error_count,
+                "message_count": counts.get(tid, 0),
+                "last_message": last_msg.get(tid),
+            })
+        return rows
+
     def toggle(body):
         sid = _sid(body)
         enabled = bool(body.get("enabled", True))
@@ -1060,8 +1141,13 @@ def apply(ctx, config):
                 "rules": rules_text,
                 "members": roster,
                 "threads": [
-                    {"id": t["id"], "title": t.get("title") or t["id"]}
-                    for t in sorted(team["threads"].values(), key=lambda x: x.get("updated", 0), reverse=True)[:12]
+                    {
+                        "id": t["id"],
+                        "title": t.get("title") or t["id"],
+                        "status": t.get("status") if t.get("status") in THREAD_STATUSES else ("blocked" if t.get("escalated") else "in_progress"),
+                        **({"note": t["note"][:160]} if t.get("note") else {}),
+                    }
+                    for t in sorted(team["threads"].values(), key=lambda x: x.get("updated", 0), reverse=True)[:16]
                 ],
             }
             if actor == BOSS:
@@ -1225,6 +1311,12 @@ def apply(ctx, config):
             else:
                 tid = "main"
             tinfo = _ensure_thread(team, tid, title=thread_title)
+            if tinfo.get("status") in (None, "todo", "done") or (sender == BOSS and tinfo.get("status") == "blocked"):
+                tinfo["status"] = "in_progress"
+                tinfo["completed_at"] = None
+                if tinfo.get("auto_note"):
+                    tinfo["note"] = ""
+                    tinfo["auto_note"] = False
 
             if target_raw.lower() in (BOSS, "coordinator"):
                 if sender == BOSS:
@@ -1260,6 +1352,10 @@ def apply(ctx, config):
                     and tinfo["peer_hops"] >= settings["max_peer_hops"]
                     and not tinfo.get("escalated")):
                 tinfo["escalated"] = True
+                _mark_thread_blocked(
+                    team, tid,
+                    f"Reached {tinfo['peer_hops']} employee handoffs ({sender} -> {target_name})",
+                )
                 warn = _add_message(
                     team, "system", BOSS,
                     f"Thread '{tid}' has reached {tinfo['peer_hops']} consecutive employee-to-employee messages "
@@ -1600,6 +1696,89 @@ def apply(ctx, config):
                 raise ValueError("no swarm found for this session")
         return fire({"session_id": team["id"], "name": body.get("name")})
 
+    def thread_op(body):
+        sid = _sid(body)
+        from_rpc = bool(body.get("_rpc"))
+        if from_rpc:
+            team, _, _, _ = _require_team(sid, boss_only=True)
+        else:
+            with lock:
+                team, _, _, _ = _locate_any(sid)
+            if team is None:
+                raise ValueError("no swarm found for this session")
+        action = str(body.get("action") or "update").strip().lower()
+        if action == "list":
+            with lock:
+                return {"threads": _public_threads(team)}
+        if action != "update":
+            raise ValueError("action must be 'update' or 'list'")
+        raw_tid = _text(body, "thread", required=True, limit=80)
+        tid = _clean_thread(raw_tid)
+        title = _text(body, "title", required=False, limit=80) if body.get("title") else None
+        raw_status = body.get("status")
+        status = None
+        if raw_status is not None and str(raw_status).strip():
+            status = str(raw_status).strip().lower()
+            if status not in THREAD_STATUSES:
+                raise ValueError(f"status must be one of: {', '.join(THREAD_STATUSES)}")
+        has_note = "note" in body and body.get("note") is not None
+        note_text = str(body.get("note") or "").strip()[:MAX_THREAD_NOTE] if has_note else None
+        with lock:
+            existed = tid in team["threads"]
+            prev_status = (team["threads"].get(tid) or {}).get("status")
+            tinfo = _ensure_thread(team, tid, title=title, default_status=status or "in_progress")
+            if title:
+                tinfo["title"] = title
+            if status is not None:
+                tinfo["status"] = status
+                if status == "done":
+                    tinfo["completed_at"] = time.time()
+                    tinfo["escalated"] = False
+                    tinfo["peer_hops"] = 0
+                else:
+                    tinfo["completed_at"] = None
+                if status == "in_progress" and tinfo.get("auto_note") and not has_note:
+                    tinfo["note"] = ""
+                    tinfo["auto_note"] = False
+            if has_note:
+                tinfo["note"] = note_text
+                tinfo["auto_note"] = False
+            tinfo["updated"] = time.time()
+            if status is not None and (not existed or status != prev_status):
+                actor_name = BOSS if from_rpc else "user"
+                status_cn = {
+                    "todo": "待处理",
+                    "in_progress": "进行中",
+                    "blocked": "待确认/异常",
+                    "done": "已完成",
+                }.get(status, status)
+                summary = f"任务「{tinfo.get('title') or tid}」状态更新为：{status_cn}"
+                if note_text:
+                    summary += f" · {note_text[:120]}"
+                _add_message(team, actor_name, "system", summary, thread=tid, kind="system")
+            item = next((row for row in _public_threads(team) if row["id"] == tid), None)
+        _publish()
+        return {"ok": True, "thread": item}
+
+    def thread_messages_op(body):
+        sid = _sid(body)
+        with lock:
+            team, _, _, _ = _locate_any(sid)
+            if team is None:
+                raise ValueError("no swarm found for this session")
+            tid = _clean_thread(_text(body, "thread", required=True, limit=80))
+            try:
+                limit = int(body.get("limit") or 120)
+            except (TypeError, ValueError):
+                limit = 120
+            limit = max(1, min(limit, 500))
+            matched = [m for m in team.get("messages") or [] if (m.get("thread") or "main") == tid]
+            return {
+                "thread": tid,
+                "total": len(matched),
+                "messages": matched[-limit:],
+            }
+
     # ---- RPC & HTTP routing ----------------------------------------------
     RPC_OPS = {
         "role": role_info,
@@ -1612,6 +1791,7 @@ def apply(ctx, config):
         "ask_user": ask_user,
         "schedule": lambda b: schedule_op({**b, "_rpc": True}),
         "reflect": lambda b: reflect_op({**b, "_rpc": True}),
+        "thread": lambda b: thread_op({**b, "_rpc": True}),
         "inspect": inspect_member,
         "cancel": lambda b: cancel_member({**b, "_rpc": True}),
         "models": models_catalog,
@@ -1725,7 +1905,7 @@ def apply(ctx, config):
                             "pending": len(boss.get("pending_inbox") or []),
                         },
                         "members": _public_roster(team),
-                        "threads": sorted(team["threads"].values(), key=lambda x: x.get("updated", 0), reverse=True),
+                        "threads": _public_threads(team),
                         "messages": team["messages"][-SNAPSHOT_MESSAGES:],
                         "total_messages": team.get("msg_seq", 0),
                         "questions": list(team.get("questions") or []),
@@ -1843,6 +2023,8 @@ def apply(ctx, config):
             ("POST", "models"): _route(models_catalog),
             ("POST", "cancel"): _route(cancel_member),
             ("POST", "remove"): _route(web_remove),
+            ("POST", "thread"): _route(thread_op),
+            ("POST", "thread_messages"): _route(thread_messages_op),
         },
     ))
 

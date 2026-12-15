@@ -502,3 +502,59 @@ def test_swarm_reflect_wakes_target_employee_and_runs_on_done(env, tmp_path):
     st, res = env.routes[("POST", "reflect")]({"body": {"session_id": boss_id, "action": "stop", "reflect_id": m2["id"]}})
     assert st == 200 and res["status"] == "stopped"
     assert env.ctx.emit("web.snapshot", {"session_id": boss_id})["swarm"]["view"]["reflections"] == []
+
+
+def test_task_board_thread_lifecycle_and_routes(env):
+    boss_id = env.sessions.current(light=True)["id"]
+    rpc = env.runs.rpcs["swarm"]
+    st, _ = env.routes[("POST", "toggle")]({"body": {"session_id": boss_id, "enabled": True}})
+    assert st == 200
+    rpc({"op": "hire", "session_id": boss_id, "name": "editor", "role": "剪辑师", "sop": "负责精剪"})
+
+    # 1. Boss pre-creates a todo card via swarm_thread
+    created = rpc({
+        "op": "thread", "session_id": boss_id, "action": "update",
+        "thread": "0715-clip", "title": "精剪高光", "status": "todo", "note": "待素材入库",
+    })
+    assert created["ok"] is True
+    assert created["thread"]["status"] == "todo"
+    assert created["thread"]["title"] == "精剪高光"
+    assert created["thread"]["note"] == "待素材入库"
+
+    # 2. Sending work moves it automatically to in_progress
+    rpc({"op": "send", "session_id": boss_id, "to": "editor", "thread": "0715-clip", "message": "开始精剪第1段"})
+    assert _wait_until(lambda: len(env.runs.started) == 1)
+    snap = env.ctx.emit("web.snapshot", {"session_id": boss_id})
+    t = next(x for x in snap["swarm"]["view"]["threads"] if x["id"] == "0715-clip")
+    assert t["status"] == "in_progress"
+    assert t["running_count"] == 1
+    assert t["members"][0]["name"] == "editor"
+    assert t["last_message"]["to"] == "editor"
+
+    # 3. Non-retryable error automatically moves thread to blocked
+    run1 = env.runs.started[0]
+    env.runs.finish(env.ctx, run1["id"], status="error", error="ffmpeg exited 1")
+    snap2 = env.ctx.emit("web.snapshot", {"session_id": boss_id})
+    t2 = next(x for x in snap2["swarm"]["view"]["threads"] if x["id"] == "0715-clip")
+    assert t2["status"] == "blocked"
+
+    # 4. Boss marks thread done with deliverable note
+    done_res = rpc({
+        "op": "thread", "session_id": boss_id, "action": "update",
+        "thread": "0715-clip", "status": "done", "note": "成片已输出 review/clip_01.mp4",
+    })
+    assert done_res["thread"]["status"] == "done"
+    assert done_res["thread"]["completed_at"] is not None
+    assert done_res["thread"]["note"] == "成片已输出 review/clip_01.mp4"
+
+    # 5. Web routes update status and return full thread messages
+    code, web_res = env.routes[("POST", "thread")]({
+        "body": {"session_id": boss_id, "action": "update", "thread": "0715-clip", "status": "in_progress"},
+    })
+    assert code == 200 and web_res["thread"]["status"] == "in_progress"
+
+    code, msgs_res = env.routes[("POST", "thread_messages")]({
+        "body": {"session_id": boss_id, "thread": "0715-clip"},
+    })
+    assert code == 200 and msgs_res["thread"] == "0715-clip"
+    assert any("开始精剪第1段" in m["text"] for m in msgs_res["messages"])
