@@ -531,12 +531,14 @@ def test_task_board_thread_lifecycle_and_routes(env):
     assert t["members"][0]["name"] == "editor"
     assert t["last_message"]["to"] == "editor"
 
-    # 3. Non-retryable error automatically moves thread to blocked
+    # 3. Non-retryable error automatically moves thread to blocked (and wakes boss)
     run1 = env.runs.started[0]
     env.runs.finish(env.ctx, run1["id"], status="error", error="ffmpeg exited 1")
     snap2 = env.ctx.emit("web.snapshot", {"session_id": boss_id})
     t2 = next(x for x in snap2["swarm"]["view"]["threads"] if x["id"] == "0715-clip")
     assert t2["status"] == "blocked"
+    assert _wait_until(lambda: len(env.runs.started) == 2)
+    env.runs.finish(env.ctx, env.runs.started[1]["id"], status="done")
 
     # 4. Boss marks thread done with deliverable note
     done_res = rpc({
@@ -558,3 +560,27 @@ def test_task_board_thread_lifecycle_and_routes(env):
     })
     assert code == 200 and msgs_res["thread"] == "0715-clip"
     assert any("开始精剪第1段" in m["text"] for m in msgs_res["messages"])
+
+    # 6. Checklist updates and dispatch waking boss directly from board
+    code, cl_res = env.routes[("POST", "thread")]({
+        "body": {
+            "session_id": boss_id, "action": "update", "thread": "0716-plan",
+            "title": "新选题策划", "status": "todo", "checklist": ["筛选素材", "写脚本"],
+        },
+    })
+    assert code == 200 and len(cl_res["thread"]["checklist"]) == 2
+    first_item_id = cl_res["thread"]["checklist"][0]["id"]
+    code, tog_res = env.routes[("POST", "thread")]({
+        "body": {"session_id": boss_id, "action": "update", "thread": "0716-plan", "toggle_item": first_item_id},
+    })
+    assert code == 200 and tog_res["thread"]["checklist"][0]["done"] is True
+
+    before_runs = len(env.runs.started)
+    code, disp_res = env.routes[("POST", "thread")]({
+        "body": {"session_id": boss_id, "action": "dispatch", "thread": "0716-plan", "to": "boss"},
+    })
+    assert code == 200 and disp_res["dispatched"] is True
+    assert disp_res["thread"]["status"] == "in_progress"
+    assert _wait_until(lambda: len(env.runs.started) > before_runs)
+    assert "新选题策划" in env.runs.started[-1]["text"]
+    assert "写脚本" in env.runs.started[-1]["text"]

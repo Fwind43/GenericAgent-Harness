@@ -37,6 +37,7 @@ FORBIDDEN_NAME = re.compile(r'[\s/\\:*?"<>|@]')
 MAX_NAME = 32
 MAX_TEXT = 20000
 MAX_THREAD_NOTE = 500
+MAX_CHECKLIST = 30
 MAX_MESSAGES = 1000
 SNAPSHOT_MESSAGES = 120
 THREAD_STATUSES = ("todo", "in_progress", "blocked", "done")
@@ -1000,21 +1001,54 @@ def apply(ctx, config):
             })
         return rows
 
+    def _normalize_checklist(raw):
+        if not isinstance(raw, list):
+            return []
+        out = []
+        seen = set()
+        for idx, item in enumerate(raw[:MAX_CHECKLIST]):
+            if isinstance(item, str):
+                text = item.strip()[:160]
+                if not text:
+                    continue
+                cid = f"c{idx + 1}"
+                done = False
+            elif isinstance(item, dict):
+                text = str(item.get("text") or "").strip()[:160]
+                if not text:
+                    continue
+                cid = str(item.get("id") or f"c{idx + 1}").strip()[:32] or f"c{idx + 1}"
+                done = bool(item.get("done"))
+            else:
+                continue
+            while cid in seen:
+                cid = f"{cid}_{len(seen) + 1}"
+            seen.add(cid)
+            out.append({"id": cid, "text": text, "done": done})
+        return out
+
     def _public_threads(team):
         counts = {}
         last_msg = {}
+        pipelines = {}
         for msg in team.get("messages") or []:
             tid = msg.get("thread") or "main"
             counts[tid] = counts.get(tid, 0) + 1
-            if msg.get("kind") != "system" or tid not in last_msg:
+            kind = msg.get("kind") or "message"
+            if kind != "system" or tid not in last_msg:
                 last_msg[tid] = {
                     "id": msg.get("id"),
                     "from": msg.get("from") or "",
                     "to": msg.get("to") or "",
                     "text": (msg.get("text") or "")[:240],
-                    "kind": msg.get("kind") or "message",
+                    "kind": kind,
                     "created": msg.get("created") or 0,
                 }
+            if kind == "message":
+                chain = pipelines.setdefault(tid, [])
+                for actor in (msg.get("from"), msg.get("to")):
+                    if actor and actor not in (BOSS, "user", "system") and actor not in chain:
+                        chain.append(actor)
         by_thread = {}
         for m in team["members"].values():
             if m.get("removed"):
@@ -1033,6 +1067,14 @@ def apply(ctx, config):
         for t in sorted(team["threads"].values(), key=lambda x: x.get("updated", 0), reverse=True):
             tid = t["id"]
             members = by_thread.get(tid) or []
+            member_map = {item["name"]: item for item in members}
+            chain = [name for name in (pipelines.get(tid) or []) if name in member_map]
+            for item in members:
+                if item["name"] not in chain:
+                    chain.append(item["name"])
+            running_member = next((item["name"] for item in members if item["status"] in ("running", "starting")), None)
+            lm = last_msg.get(tid)
+            current_owner = running_member or (lm["to"] if lm and lm.get("to") in member_map else (chain[-1] if chain else None))
             running_count = sum(1 for item in members if item["status"] in ("running", "starting"))
             error_count = sum(1 for item in members if item["status"] == "error")
             raw_status = t.get("status")
@@ -1047,6 +1089,7 @@ def apply(ctx, config):
                 "title": t.get("title") or tid,
                 "status": status,
                 "note": t.get("note") or "",
+                "checklist": list(t.get("checklist") or []),
                 "created": t.get("created") or 0,
                 "updated": t.get("updated") or 0,
                 "completed_at": t.get("completed_at"),
@@ -1054,10 +1097,12 @@ def apply(ctx, config):
                 "escalated": bool(t.get("escalated")),
                 "explicit_status": raw_status in THREAD_STATUSES,
                 "members": members,
+                "pipeline": chain,
+                "current_owner": current_owner,
                 "running_count": running_count,
                 "error_count": error_count,
                 "message_count": counts.get(tid, 0),
-                "last_message": last_msg.get(tid),
+                "last_message": lm,
             })
         return rows
 
@@ -1710,8 +1755,8 @@ def apply(ctx, config):
         if action == "list":
             with lock:
                 return {"threads": _public_threads(team)}
-        if action != "update":
-            raise ValueError("action must be 'update' or 'list'")
+        if action not in ("update", "dispatch"):
+            raise ValueError("action must be 'update', 'dispatch', or 'list'")
         raw_tid = _text(body, "thread", required=True, limit=80)
         tid = _clean_thread(raw_tid)
         title = _text(body, "title", required=False, limit=80) if body.get("title") else None
@@ -1723,12 +1768,37 @@ def apply(ctx, config):
                 raise ValueError(f"status must be one of: {', '.join(THREAD_STATUSES)}")
         has_note = "note" in body and body.get("note") is not None
         note_text = str(body.get("note") or "").strip()[:MAX_THREAD_NOTE] if has_note else None
+        has_checklist = "checklist" in body and body.get("checklist") is not None
+        toggle_item = str(body.get("toggle_item") or "").strip()
+        add_item = str(body.get("add_item") or "").strip()[:160]
+        remove_item = str(body.get("remove_item") or "").strip()
+        should_dispatch = action == "dispatch" or bool(body.get("dispatch"))
+        target_raw = str(body.get("to") or "").strip()
+        custom_prompt = str(body.get("prompt") or "").strip()[:MAX_TEXT]
+        woke = False
+
         with lock:
             existed = tid in team["threads"]
             prev_status = (team["threads"].get(tid) or {}).get("status")
-            tinfo = _ensure_thread(team, tid, title=title, default_status=status or "in_progress")
+            default_st = "in_progress" if should_dispatch else (status or "in_progress")
+            tinfo = _ensure_thread(team, tid, title=title, default_status=default_st)
             if title:
                 tinfo["title"] = title
+            if has_checklist:
+                tinfo["checklist"] = _normalize_checklist(body.get("checklist"))
+            if toggle_item:
+                for it in tinfo.setdefault("checklist", []):
+                    if it.get("id") == toggle_item:
+                        it["done"] = not bool(it.get("done"))
+                        break
+            if add_item:
+                cl = tinfo.setdefault("checklist", [])
+                if len(cl) < MAX_CHECKLIST:
+                    cl.append({"id": uuid.uuid4().hex[:8], "text": add_item, "done": False})
+            if remove_item:
+                tinfo["checklist"] = [it for it in (tinfo.get("checklist") or []) if it.get("id") != remove_item]
+            if should_dispatch:
+                status = "in_progress"
             if status is not None:
                 tinfo["status"] = status
                 if status == "done":
@@ -1744,7 +1814,7 @@ def apply(ctx, config):
                 tinfo["note"] = note_text
                 tinfo["auto_note"] = False
             tinfo["updated"] = time.time()
-            if status is not None and (not existed or status != prev_status):
+            if status is not None and not should_dispatch and (not existed or status != prev_status):
                 actor_name = BOSS if from_rpc else "user"
                 status_cn = {
                     "todo": "待处理",
@@ -1756,9 +1826,47 @@ def apply(ctx, config):
                 if note_text:
                     summary += f" · {note_text[:120]}"
                 _add_message(team, actor_name, "system", summary, thread=tid, kind="system")
+
+            if should_dispatch:
+                if not target_raw or target_raw.lower() in (BOSS, "coordinator"):
+                    target_name = BOSS
+                    target_slot = team["boss"]
+                else:
+                    member = _resolve_member(team, target_raw)
+                    if member is None:
+                        raise ValueError(f"unknown employee {target_raw!r}")
+                    target_name = member["name"]
+                    target_slot = _ensure_employee_slot(team, member, tid)
+                if custom_prompt:
+                    msg_text = custom_prompt
+                else:
+                    parts = [f"看板任务启动：【{tinfo.get('title') or tid}】（thread: `{tid}`）"]
+                    if tinfo.get("note"):
+                        parts.append(f"说明：{tinfo['note']}")
+                    pending_items = [it["text"] for it in (tinfo.get("checklist") or []) if not it.get("done")]
+                    if pending_items:
+                        parts.append("待完成验收项：\n" + "\n".join(f"- [ ] {x}" for x in pending_items))
+                    if target_name == BOSS:
+                        parts.append("请基于该任务安排合适员工推进执行，并在阶段完成或受阻时更新看板状态（swarm_thread）。")
+                    else:
+                        parts.append("请直接开始处理本任务，完成后按团队协作流程交接或向老板汇报。")
+                    msg_text = "\n".join(parts)
+                sender_name = BOSS if from_rpc else "user"
+                entry = _add_message(
+                    team, sender_name, target_name, msg_text,
+                    thread=tid, kind="message",
+                    from_session=team["id"], to_session=target_slot["session"],
+                )
+                target_slot.setdefault("pending_inbox", []).append(entry["id"])
+                tinfo["peer_hops"] = 0
+                tinfo["escalated"] = False
+                woke = True
+
             item = next((row for row in _public_threads(team) if row["id"] == tid), None)
         _publish()
-        return {"ok": True, "thread": item}
+        if woke:
+            threading.Thread(target=_pump, daemon=True, name="swarm-pump").start()
+        return {"ok": True, "thread": item, "dispatched": woke}
 
     def thread_messages_op(body):
         sid = _sid(body)

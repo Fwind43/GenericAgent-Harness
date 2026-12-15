@@ -228,13 +228,18 @@ BOSS_TOOLS = {
         _tool(
             "swarm_thread",
             "Manage the project task board: create or update a task thread's status (todo, in_progress, blocked, done), "
-            "title, and concise progress/deliverable/blocker note, or list all threads with their board status.",
+            "title, concise progress/deliverable/blocker note, and optional checklist items, or list all threads with their board status.",
             {
                 "action": {"type": "string", "enum": ["update", "list"], "description": "Default 'update'; use 'list' to inspect all task cards."},
                 "thread": {"type": "string", "description": "Task thread id (required for update, e.g. '0715-rules')."},
                 "status": {"type": "string", "enum": ["todo", "in_progress", "blocked", "done"], "description": "Kanban column status."},
                 "title": {"type": "string", "description": "Optional human-readable task title."},
                 "note": {"type": "string", "description": "Optional concise summary of current progress, deliverable, or blocker (max 500 chars)."},
+                "checklist": {
+                    "type": "array",
+                    "description": "Optional list of sub-steps/acceptance items, each as {text, done} or a plain string.",
+                    "items": {"type": "object", "properties": {"id": {"type": "string"}, "text": {"type": "string"}, "done": {"type": "boolean"}}},
+                },
             },
             [],
         ),

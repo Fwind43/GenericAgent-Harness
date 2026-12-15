@@ -14,6 +14,7 @@ type Member = {
   status: string; running_threads: number; pending: number; threads: ThreadSlot[]; last_thread?: string | null;
 };
 type ThreadStatus = 'todo' | 'in_progress' | 'blocked' | 'done';
+type ChecklistItem = { id: string; text: string; done: boolean };
 type ThreadMember = {
   name: string; role: string; status: string; session: string;
   runs: number; error?: string; pending?: number;
@@ -23,8 +24,9 @@ type ThreadLastMessage = {
 };
 type ThreadInfo = {
   id: string; title: string; created: number; updated: number; peer_hops: number; escalated?: boolean;
-  status?: ThreadStatus; note?: string; completed_at?: number | null; explicit_status?: boolean;
-  members?: ThreadMember[]; running_count?: number; error_count?: number;
+  status?: ThreadStatus; note?: string; checklist?: ChecklistItem[]; completed_at?: number | null; explicit_status?: boolean;
+  members?: ThreadMember[]; pipeline?: string[]; current_owner?: string | null;
+  running_count?: number; error_count?: number;
   message_count?: number; last_message?: ThreadLastMessage | null;
 };
 type FeedMessage = {
@@ -633,6 +635,8 @@ function ThreadDetailDrawer({
 }) {
   const status = threadStatusOf(thread);
   const [note, setNote] = useState(thread.note || '');
+  const [newItem, setNewItem] = useState('');
+  const [dispatchTo, setDispatchTo] = useState('boss');
   const [messages, setMessages] = useState<FeedMessage[]>(() => view.messages.filter(m => m.thread === thread.id));
   const [loading, setLoading] = useState(false);
 
@@ -660,7 +664,16 @@ function ThreadDetailDrawer({
   }, [api, view.id, thread.id, thread.message_count, view.total_messages]);
 
   const members = thread.members || [];
+  const checklist = thread.checklist || [];
+  const doneCount = checklist.filter(i => i.done).length;
   const noteDirty = note.trim() !== (thread.note || '').trim();
+
+  const submitCheckItem = async () => {
+    const clean = newItem.trim();
+    if (!clean) return;
+    const res = await post('thread', { action: 'update', thread: thread.id, add_item: clean });
+    if (res) setNewItem('');
+  };
 
   return (
     <div className="gah-sw-drawer-backdrop" onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
@@ -675,7 +688,7 @@ function ThreadDetailDrawer({
 
         <div className="gah-sw-drawer-controls">
           <label className="gah-sw-drawer-field">
-            <span>{T('任务状态', 'Status')}</span>
+            <span>{T('状态', 'Status')}</span>
             <select
               value={status}
               disabled={busy}
@@ -687,16 +700,32 @@ function ThreadDetailDrawer({
               ))}
             </select>
           </label>
-          <div className="gah-sw-drawer-meta">
-            <span>{T(`${thread.message_count ?? messages.length} 条协作`, `${thread.message_count ?? messages.length} msgs`)}</span>
-            {thread.updated ? <span>{T('更新于 ', 'Updated ')}{fmtShortTime(thread.updated)}</span> : null}
-            {thread.completed_at ? <span>{T('完成于 ', 'Done ')}{fmtShortTime(thread.completed_at)}</span> : null}
+          <div className="gah-sw-drawer-dispatch">
+            <select
+              value={dispatchTo}
+              disabled={busy}
+              aria-label={T('派工对象', 'Dispatch to')}
+              onChange={e => setDispatchTo(e.target.value)}
+            >
+              <option value="boss">{T('老板统筹', 'Boss')}</option>
+              {view.members.map(m => (
+                <option key={m.name} value={m.name}>{m.name}</option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className="primary"
+              disabled={busy}
+              onClick={() => void post('thread', { action: 'dispatch', thread: thread.id, to: dispatchTo })}
+            >
+              {status === 'blocked' ? T('唤醒处理', 'Wake to unblock') : T('立即派工', 'Dispatch')}
+            </button>
           </div>
         </div>
 
         <div className="gah-sw-drawer-note">
           <div className="gah-sw-drawer-note-head">
-            <span>{T('交付摘要 / 备注', 'Summary / Note')}</span>
+            <span>{T('任务说明 / 交付摘要', 'Summary / Deliverable')}</span>
             {noteDirty ? (
               <button
                 type="button"
@@ -704,7 +733,7 @@ function ThreadDetailDrawer({
                 disabled={busy}
                 onClick={() => void post('thread', { action: 'update', thread: thread.id, note })}
               >
-                {T('保存备注', 'Save note')}
+                {T('保存', 'Save')}
               </button>
             ) : null}
           </div>
@@ -713,8 +742,50 @@ function ThreadDetailDrawer({
             value={note}
             disabled={busy}
             onChange={e => setNote(e.target.value)}
-            placeholder={T('记录任务结论、产物路径或阻塞原因…', 'Record deliverables, outcome, or blockers…')}
+            placeholder={T('记录任务目标、交付路径或阻塞原因…', 'Record deliverables, outcome, or blockers…')}
           />
+        </div>
+
+        <div className="gah-sw-drawer-check">
+          <div className="gah-sw-drawer-note-head">
+            <span>{T('验收清单', 'Checklist')}{checklist.length ? ` · ${doneCount}/${checklist.length}` : ''}</span>
+          </div>
+          {checklist.length ? (
+            <ul className="gah-sw-checklist">
+              {checklist.map(item => (
+                <li key={item.id} className={item.done ? 'is-done' : ''}>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={item.done}
+                      disabled={busy}
+                      onChange={() => void post('thread', { action: 'update', thread: thread.id, toggle_item: item.id })}
+                    />
+                    <span>{item.text}</span>
+                  </label>
+                  <button
+                    type="button"
+                    className="gah-sw-check-del"
+                    aria-label={T('删除项', 'Remove item')}
+                    disabled={busy}
+                    onClick={() => void post('thread', { action: 'update', thread: thread.id, remove_item: item.id })}
+                  >
+                    ×
+                  </button>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          <div className="gah-sw-check-add">
+            <input
+              type="text"
+              value={newItem}
+              disabled={busy}
+              onChange={e => setNewItem(e.target.value)}
+              onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); void submitCheckItem(); } }}
+              placeholder={T('+ 添加子步骤或验收标准，回车添加…', '+ Add checklist item, press Enter…')}
+            />
+          </div>
         </div>
 
         {members.length ? (
@@ -740,7 +811,9 @@ function ThreadDetailDrawer({
         ) : null}
 
         <div className="gah-sw-drawer-log-head">
-          <span className="gah-sw-drawer-sec">{T('协作记录', 'Collaboration log')}</span>
+          <span className="gah-sw-drawer-sec">
+            {T('协作记录', 'Collaboration log')} ({thread.message_count ?? messages.length})
+          </span>
           <button type="button" className="gah-sw-link-btn" onClick={() => { onClose(); onOpenFeed(thread.id); }}>
             {T('在流水账中查看', 'Open in Activity')}
           </button>
@@ -769,71 +842,93 @@ function ThreadDetailDrawer({
 }
 
 function KanbanBoard({
-  view, busy, api, post, openSession, onOpenFeed,
+  view, busy, api, post, openSession, onOpenFeed, creating, onCreatingChange,
 }: {
   view: View; busy: boolean; api: PluginAPI;
   post: <T = unknown>(path: string, body?: Record<string, unknown>) => Promise<T | null>;
   openSession: (id: string, title?: string) => Promise<void>;
   onOpenFeed: (threadId: string) => void;
+  creating: boolean;
+  onCreatingChange: (next: boolean) => void;
 }) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [creating, setCreating] = useState(false);
   const [newTitle, setNewTitle] = useState('');
   const [newNote, setNewNote] = useState('');
+  const [newTarget, setNewTarget] = useState('none');
+  const [draggingId, setDraggingId] = useState<string | null>(null);
+  const [dragOverCol, setDragOverCol] = useState<ThreadStatus | null>(null);
+  const [optimistic, setOptimistic] = useState<Record<string, ThreadStatus>>({});
+
+  useEffect(() => { setOptimistic({}); }, [view.threads]);
 
   const boardThreads = useMemo(() => (view.threads || []).filter(isBoardThread), [view.threads]);
   const grouped = useMemo(() => {
     const map: Record<ThreadStatus, ThreadInfo[]> = { todo: [], in_progress: [], blocked: [], done: [] };
-    for (const t of boardThreads) map[threadStatusOf(t)].push(t);
+    for (const t of boardThreads) {
+      const st = optimistic[t.id] || threadStatusOf(t);
+      map[st].push(t);
+    }
     map.done.sort((a, b) => (b.completed_at || b.updated || 0) - (a.completed_at || a.updated || 0));
     return map;
-  }, [boardThreads]);
+  }, [boardThreads, optimistic]);
 
   const selected = useMemo(
     () => (selectedId ? boardThreads.find(t => t.id === selectedId) || null : null),
     [boardThreads, selectedId],
   );
 
+  const moveThread = async (tid: string, nextStatus: ThreadStatus) => {
+    const cur = boardThreads.find(t => t.id === tid);
+    if (!cur) return;
+    const prevStatus = optimistic[tid] || threadStatusOf(cur);
+    if (prevStatus === nextStatus) return;
+    setOptimistic(prev => ({ ...prev, [tid]: nextStatus }));
+    const res = await post('thread', { action: 'update', thread: tid, status: nextStatus });
+    if (!res) {
+      setOptimistic(prev => {
+        const copy = { ...prev };
+        delete copy[tid];
+        return copy;
+      });
+    }
+  };
+
   const createTask = async () => {
     const title = newTitle.trim();
     if (!title) return;
     const slug = `task-${Date.now().toString(36).slice(-5)}`;
+    const dispatch = newTarget !== 'none';
     const res = await post('thread', {
       action: 'update',
       thread: slug,
       title,
-      status: 'todo',
+      status: dispatch ? 'in_progress' : 'todo',
       note: newNote.trim(),
+      dispatch,
+      ...(dispatch ? { to: newTarget } : {}),
     });
     if (res) {
       setNewTitle('');
       setNewNote('');
-      setCreating(false);
+      setNewTarget('none');
+      onCreatingChange(false);
     }
   };
 
   return (
     <div className="gah-sw-board-wrap">
-      <div className="gah-sw-board-bar">
-        <div className="gah-sw-board-stats">
-          <span>{T(`共 ${boardThreads.length} 个任务`, `${boardThreads.length} task(s)`)}</span>
-          {grouped.in_progress.length > 0 ? <span className="st-progress">{T(`${grouped.in_progress.length} 进行中`, `${grouped.in_progress.length} active`)}</span> : null}
-          {grouped.blocked.length > 0 ? <span className="st-blocked">{T(`${grouped.blocked.length} 待关注`, `${grouped.blocked.length} blocked`)}</span> : null}
-          {grouped.done.length > 0 ? <span className="st-done">{T(`${grouped.done.length} 已完成`, `${grouped.done.length} done`)}</span> : null}
-        </div>
-        <button type="button" className="gah-sw-ctrl-btn" onClick={() => setCreating(v => !v)}>
-          <span>{creating ? T('取消新建', 'Cancel') : T('+ 新建任务', '+ New task')}</span>
-        </button>
-      </div>
-
       {creating ? (
         <div className="gah-sw-board-create">
           <input
             type="text"
+            autoFocus
             value={newTitle}
             disabled={busy}
             onChange={e => setNewTitle(e.target.value)}
-            onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); void createTask(); } }}
+            onKeyDown={e => {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); void createTask(); }
+              if (e.key === 'Escape') onCreatingChange(false);
+            }}
             placeholder={T('任务标题（例如：12-15 直播高光精剪）', 'Task title…')}
           />
           <input
@@ -842,10 +937,25 @@ function KanbanBoard({
             disabled={busy}
             onChange={e => setNewNote(e.target.value)}
             onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); void createTask(); } }}
-            placeholder={T('补充说明 / 验收标准（可选）', 'Note / acceptance criteria (optional)')}
+            placeholder={T('要求或验收标准（可选）', 'Brief / acceptance criteria (optional)')}
           />
+          <select
+            value={newTarget}
+            disabled={busy}
+            aria-label={T('派工方式', 'Dispatch mode')}
+            onChange={e => setNewTarget(e.target.value)}
+          >
+            <option value="none">{T('仅加待处理', 'Backlog only')}</option>
+            <option value="boss">{T('立即派给老板', 'Dispatch to Boss')}</option>
+            {view.members.map(m => (
+              <option key={m.name} value={m.name}>{T(`直派 ${m.name}`, `Assign ${m.name}`)}</option>
+            ))}
+          </select>
           <button type="button" className="primary" disabled={busy || !newTitle.trim()} onClick={() => void createTask()}>
-            {T('添加到待处理', 'Add to To Do')}
+            {newTarget === 'none' ? T('添加', 'Add') : T('创建并开工', 'Create & Run')}
+          </button>
+          <button type="button" className="gah-sw-create-cancel" onClick={() => onCreatingChange(false)}>
+            {T('取消', 'Cancel')}
           </button>
         </div>
       ) : null}
@@ -853,86 +963,217 @@ function KanbanBoard({
       {!boardThreads.length && !creating ? (
         <div className="gah-sw-empty">
           <b>{T('暂无项目任务卡片', 'No task cards yet')}</b>
-          <span>{T('给老板下达任务后，每条工作线会自动生成看板卡片并实时跟踪进度；你也可以点右上角「+ 新建任务」先建待办。', 'Each task thread delegated by the Boss automatically appears here with live status and progress.')}</span>
+          <span>{T('给老板下达目标后，每条工作线会自动生成看板卡片并实时展示员工交接进度；也可以点右上角「+ 新建任务」直接立项派工。', 'Each task thread delegated by the Boss appears here with its live employee handoff pipeline.')}</span>
         </div>
       ) : (
         <div className="gah-sw-board-cols">
           {BOARD_COLUMNS.map(col => {
             const list = grouped[col.key];
+            const isOver = dragOverCol === col.key && draggingId !== null;
             return (
-              <section key={col.key} className={`gah-sw-col col-${col.tone}`} data-column={col.key}>
+              <section
+                key={col.key}
+                className={`gah-sw-col col-${col.tone}${isOver ? ' is-drop-target' : ''}`}
+                data-column={col.key}
+                onDragOver={e => {
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                  if (dragOverCol !== col.key) setDragOverCol(col.key);
+                }}
+                onDragLeave={e => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node) && dragOverCol === col.key) {
+                    setDragOverCol(null);
+                  }
+                }}
+                onDrop={e => {
+                  e.preventDefault();
+                  const tid = e.dataTransfer.getData('text/plain') || draggingId;
+                  setDraggingId(null);
+                  setDragOverCol(null);
+                  if (tid) void moveThread(tid, col.key);
+                }}
+              >
                 <header className="gah-sw-col-head">
                   <span className={`gah-sw-col-dot col-${col.tone}`} />
                   <span className="gah-sw-col-title">{col.label()}</span>
                   <span className="gah-sw-col-count">{list.length}</span>
+                  {col.key === 'todo' ? (
+                    <button
+                      type="button"
+                      className="gah-sw-col-add"
+                      title={T('新建任务', 'New task')}
+                      aria-label={T('新建任务', 'New task')}
+                      onClick={() => onCreatingChange(!creating)}
+                    >
+                      +
+                    </button>
+                  ) : null}
                 </header>
                 <div className="gah-sw-col-list">
                   {!list.length ? (
-                    <div className="gah-sw-col-empty">{T('暂无任务', 'Empty')}</div>
+                    <div className="gah-sw-col-empty">
+                      {isOver ? T('松手移入此列', 'Drop here') : T('暂无任务', 'No tasks')}
+                    </div>
                   ) : list.map(t => {
                     const running = (t.running_count || 0) > 0;
                     const errored = (t.error_count || 0) > 0 || Boolean(t.escalated);
                     const members = t.members || [];
+                    const memberMap = new Map(members.map(m => [m.name, m]));
+                    const chain = (t.pipeline?.length ? t.pipeline : members.map(m => m.name)).filter(n => memberMap.has(n));
+                    const ownerIdx = t.current_owner ? chain.indexOf(t.current_owner) : chain.length - 1;
+                    const checklist = t.checklist || [];
+                    const checkDone = checklist.filter(i => i.done).length;
+                    const checkPct = checklist.length ? Math.round((checkDone / checklist.length) * 100) : 0;
                     const lm = t.last_message;
-                    const quickTarget: ThreadStatus = col.key === 'todo' ? 'in_progress' : col.key === 'done' ? 'in_progress' : 'done';
-                    const quickLabel = col.key === 'todo' ? T('开始', 'Start') : col.key === 'done' ? T('重开', 'Reopen') : T('标记完成', 'Done');
+                    const bodyText = t.note?.trim() || (lm ? `${actorLabel(lm.from)} → ${actorLabel(lm.to)}：${lm.text.replace(/\s+/g, ' ')}` : '');
+                    const showLatestSeparately = Boolean(t.note?.trim() && lm && col.key !== 'done');
                     return (
                       <article
                         key={t.id}
-                        className={`gah-sw-kcard${running ? ' is-running' : ''}${errored ? ' is-error' : ''}`}
+                        draggable={!busy}
+                        className={`gah-sw-kcard${running ? ' is-running' : ''}${errored && col.key !== 'done' ? ' is-error' : ''}${col.key === 'done' ? ' is-done' : ''}${draggingId === t.id ? ' is-dragging' : ''}`}
                         data-thread={t.id}
+                        onDragStart={e => {
+                          e.dataTransfer.setData('text/plain', t.id);
+                          e.dataTransfer.effectAllowed = 'move';
+                          setDraggingId(t.id);
+                        }}
+                        onDragEnd={() => { setDraggingId(null); setDragOverCol(null); }}
                         onClick={() => setSelectedId(t.id)}
                       >
                         <div className="gah-sw-kcard-head">
                           <strong className="gah-sw-kcard-title">{t.title || t.id}</strong>
                           {running ? (
-                            <span className="gah-sw-badge ok"><span className="gah-sw-dot running" />{T(`${t.running_count} 运行中`, `${t.running_count} active`)}</span>
+                            <span className="gah-sw-kcard-live"><span className="gah-sw-dot running" />{T('运行中', 'Live')}</span>
                           ) : errored && col.key !== 'done' ? (
-                            <span className="gah-sw-badge warn">{T('需关注', 'Alert')}</span>
+                            <span className="gah-sw-kcard-alert">{T('需处理', 'Alert')}</span>
                           ) : null}
                         </div>
-                        {t.title && t.title !== t.id ? <div className="gah-sw-kcard-id">#{t.id}</div> : null}
-                        {t.note ? <div className="gah-sw-kcard-note" title={t.note}>{t.note}</div> : null}
-                        {lm ? (
-                          <div className="gah-sw-kcard-latest" title={lm.text}>
-                            <b>{actorLabel(lm.from)} → {actorLabel(lm.to)}</b>：{lm.text.replace(/\s+/g, ' ').slice(0, 96)}
+
+                        {bodyText ? (
+                          <p className="gah-sw-kcard-summary" title={bodyText}>{bodyText}</p>
+                        ) : null}
+
+                        {showLatestSeparately && lm ? (
+                          <div className="gah-sw-kcard-handoff-quote" title={lm.text}>
+                            <span>{actorLabel(lm.from)} → {actorLabel(lm.to)}</span>
+                            <span className="gah-sw-kcard-quote-txt">{lm.text.replace(/\s+/g, ' ').slice(0, 76)}</span>
                           </div>
                         ) : null}
-                        {members.length ? (
-                          <div className="gah-sw-kcard-members">
-                            {members.map(m => (
-                              <button
-                                key={m.name}
-                                type="button"
-                                className={`gah-sw-kcard-mpill ${m.status}`}
-                                title={T(`进入 ${m.name} 的会话`, `Open ${m.name}'s session`)}
-                                onClick={e => {
-                                  e.stopPropagation();
-                                  void openSession(m.session, `${m.name} · ${t.title || t.id}`);
-                                }}
-                              >
-                                <span className={`gah-sw-dot ${m.status}`} />
-                                <span>{m.name}</span>
-                              </button>
-                            ))}
+
+                        {checklist.length > 0 ? (
+                          <div className="gah-sw-kcard-prog" title={T(`已完成 ${checkDone}/${checklist.length} 项`, `${checkDone}/${checklist.length} completed`)}>
+                            <div className="gah-sw-kcard-prog-track">
+                              <div className={`gah-sw-kcard-prog-fill${checkDone === checklist.length ? ' full' : ''}`} style={{ width: `${checkPct}%` }} />
+                            </div>
+                            <span className="gah-sw-kcard-prog-num">{checkDone}/{checklist.length}</span>
                           </div>
                         ) : null}
+
+                        {chain.length > 0 ? (
+                          <div className="gah-sw-pipeline" aria-label={T('交接链路', 'Handoff pipeline')}>
+                            {chain.map((name, idx) => {
+                              const m = memberMap.get(name)!;
+                              const isRunning = m.status === 'running' || m.status === 'starting';
+                              const isErr = m.status === 'error';
+                              const isPassed = col.key === 'done' || (!isRunning && !isErr && ownerIdx >= 0 && idx < ownerIdx);
+                              const isCurrent = name === t.current_owner && col.key !== 'done';
+                              return (
+                                <span key={name} className="gah-sw-pipe-seg">
+                                  {idx > 0 ? <span className="gah-sw-pipe-arrow" aria-hidden="true">→</span> : null}
+                                  <button
+                                    type="button"
+                                    className={`gah-sw-pipe-node${isRunning ? ' is-running' : isErr ? ' is-error' : isPassed ? ' is-passed' : isCurrent ? ' is-current' : ''}`}
+                                    title={T(`点击进入 ${name} 的会话`, `Open ${name}'s session`)}
+                                    onClick={e => {
+                                      e.stopPropagation();
+                                      void openSession(m.session, `${name} · ${t.title || t.id}`);
+                                    }}
+                                  >
+                                    {isPassed ? (
+                                      <span className="gah-sw-pipe-check" aria-hidden="true">✓</span>
+                                    ) : (
+                                      <span className={`gah-sw-dot ${m.status}`} />
+                                    )}
+                                    <span>{name}</span>
+                                  </button>
+                                </span>
+                              );
+                            })}
+                          </div>
+                        ) : null}
+
                         <div className="gah-sw-kcard-foot">
                           <span className="gah-sw-kcard-meta">
-                            {T(`${t.message_count ?? 0} 条`, `${t.message_count ?? 0} msgs`)}
+                            {(t.message_count ?? 0) > 0 ? T(`${t.message_count} 条`, `${t.message_count} msgs`) : T('未开始', 'Not started')}
                             {t.completed_at || t.updated ? ` · ${fmtShortTime(t.completed_at || t.updated)}` : ''}
                           </span>
-                          <button
-                            type="button"
-                            className="gah-sw-kcard-act"
-                            disabled={busy}
-                            onClick={e => {
-                              e.stopPropagation();
-                              void post('thread', { action: 'update', thread: t.id, status: quickTarget });
-                            }}
-                          >
-                            {quickLabel}
-                          </button>
+                          <div className="gah-sw-kcard-acts">
+                            {col.key === 'todo' ? (
+                              <button
+                                type="button"
+                                className="gah-sw-kcard-act primary"
+                                disabled={busy}
+                                title={T('唤醒老板立即开工推进此任务', 'Wake Boss to start this task')}
+                                onClick={e => {
+                                  e.stopPropagation();
+                                  void post('thread', { action: 'dispatch', thread: t.id, to: 'boss' });
+                                }}
+                              >
+                                {T('派给老板', 'Dispatch')}
+                              </button>
+                            ) : col.key === 'blocked' ? (
+                              <>
+                                <button
+                                  type="button"
+                                  className="gah-sw-kcard-act warn"
+                                  disabled={busy}
+                                  title={T('唤醒老板排查并恢复推进', 'Wake Boss to unblock')}
+                                  onClick={e => {
+                                    e.stopPropagation();
+                                    void post('thread', { action: 'dispatch', thread: t.id, to: 'boss' });
+                                  }}
+                                >
+                                  {T('唤醒处理', 'Unblock')}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="gah-sw-kcard-act"
+                                  disabled={busy}
+                                  onClick={e => {
+                                    e.stopPropagation();
+                                    void moveThread(t.id, 'done');
+                                  }}
+                                >
+                                  {T('完成', 'Done')}
+                                </button>
+                              </>
+                            ) : col.key === 'in_progress' ? (
+                              <button
+                                type="button"
+                                className="gah-sw-kcard-act"
+                                disabled={busy}
+                                onClick={e => {
+                                  e.stopPropagation();
+                                  void moveThread(t.id, 'done');
+                                }}
+                              >
+                                {T('标记完成', 'Done')}
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className="gah-sw-kcard-act"
+                                disabled={busy}
+                                onClick={e => {
+                                  e.stopPropagation();
+                                  void moveThread(t.id, 'in_progress');
+                                }}
+                              >
+                                {T('重开', 'Reopen')}
+                              </button>
+                            )}
+                          </div>
                         </div>
                       </article>
                     );
@@ -1379,6 +1620,7 @@ function TeamActivityView({ api }: { api: PluginAPI }) {
   const { state, data, sid, busy, post, openSession } = useSwarm(api);
   const [tab, setTab] = useState<'board' | 'feed' | 'roster' | 'boss' | 'schedules'>('board');
   const [feedThread, setFeedThread] = useState<string>('all');
+  const [creatingTask, setCreatingTask] = useState(false);
   const position = useMemo(() => createRef<MessageWindowPosition>(), [sid]);
   const view = data?.view;
 
@@ -1424,6 +1666,11 @@ function TeamActivityView({ api }: { api: PluginAPI }) {
               </button>
             </div>
             <div className="gah-sw-controls">
+              {tab === 'board' ? (
+                <button type="button" className="gah-sw-ctrl-btn gah-sw-new-btn" onClick={() => setCreatingTask(v => !v)}>
+                  <span>{creatingTask ? T('取消新建', 'Cancel') : T('+ 新建任务', '+ New task')}</span>
+                </button>
+              ) : null}
               {view.me !== 'boss' ? (
                 <button type="button" className="gah-sw-ctrl-btn" onClick={() => void openSession(view.id, T('老板会话', 'Boss'))}>
                   <BackIcon />
@@ -1445,7 +1692,16 @@ function TeamActivityView({ api }: { api: PluginAPI }) {
 
         <div className="gah-sw-body">
           {tab === 'board' ? (
-            <KanbanBoard view={view} busy={busy} api={api} post={post} openSession={openSession} onOpenFeed={openFeedForThread} />
+            <KanbanBoard
+              view={view}
+              busy={busy}
+              api={api}
+              post={post}
+              openSession={openSession}
+              onOpenFeed={openFeedForThread}
+              creating={creatingTask}
+              onCreatingChange={setCreatingTask}
+            />
           ) : null}
           {tab === 'feed' ? (
             <ActivityFeed view={view} openSession={openSession} threadFilter={feedThread} onThreadFilter={setFeedThread} />

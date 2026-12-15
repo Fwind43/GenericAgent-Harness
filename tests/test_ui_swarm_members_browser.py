@@ -58,10 +58,17 @@ def _mock_swarm_snapshot(sid: str) -> dict:
                     "id": "0614-live", "title": "0614直播精剪", "status": "in_progress",
                     "note": "剪辑师正在处理高光片段", "created": 1700000000, "updated": 1700000060,
                     "completed_at": None, "peer_hops": 1, "escalated": False, "explicit_status": True,
+                    "checklist": [
+                        {"id": "c1", "text": "下载纯净回放并转写", "done": True},
+                        {"id": "c2", "text": "高光剪辑与片头解说", "done": False},
+                        {"id": "c3", "text": "合规复核并交付", "done": False},
+                    ],
                     "members": [
                         {"name": "下载员", "role": "直播下载", "status": "idle", "session": "s-dl", "runs": 1, "error": "", "pending": 0},
                         {"name": "剪辑师", "role": "视频剪辑", "status": "running", "session": "s-ed", "runs": 1, "error": "", "pending": 0},
                     ],
+                    "pipeline": ["下载员", "剪辑师"],
+                    "current_owner": "剪辑师",
                     "running_count": 1, "error_count": 0, "message_count": 2,
                     "last_message": {"id": 2, "from": "下载员", "to": "剪辑师", "text": "已下载到 clips/0614.mp4，1:20:00 有高能，交给你剪", "kind": "message", "created": 1700000050},
                 },
@@ -218,11 +225,19 @@ def test_boss_chat_hides_bg_wakes_and_team_activity_shows_peer_feed(output_app, 
         assert page.locator(".gah-sw-col[data-column='todo'] .gah-sw-kcard[data-thread='0615-plan']").count() == 1
         assert page.locator(".gah-sw-col[data-column='in_progress'] .gah-sw-kcard[data-thread='0614-live']").count() == 1
         assert page.locator(".gah-sw-col[data-column='done'] .gah-sw-kcard[data-thread='0613-rules']").count() == 1
+        assert "1/3" in page.locator(".gah-sw-kcard[data-thread='0614-live'] .gah-sw-kcard-prog").inner_text()
+        pipe_text = page.locator(".gah-sw-kcard[data-thread='0614-live'] .gah-sw-pipeline").inner_text()
+        assert "下载员" in pipe_text and "剪辑师" in pipe_text
 
-        # Quick status button on card posts thread status update
+        # Quick dispatch button on todo card wakes boss via action='dispatch'
+        page.locator(".gah-sw-kcard[data-thread='0615-plan'] .gah-sw-kcard-act").click()
+        page.wait_for_timeout(150)
+        assert thread_ops and thread_ops[0]["action"] == "dispatch" and thread_ops[0]["thread"] == "0615-plan"
+
+        # Quick status button on in_progress card posts thread status update
         page.locator(".gah-sw-kcard[data-thread='0614-live'] .gah-sw-kcard-act").click()
         page.wait_for_timeout(150)
-        assert thread_ops and thread_ops[0]["thread"] == "0614-live" and thread_ops[0]["status"] == "done"
+        assert any(op.get("thread") == "0614-live" and op.get("status") == "done" for op in thread_ops)
 
         # Clicking card opens detail drawer with full thread collaboration log
         page.locator(".gah-sw-kcard[data-thread='0614-live']").click()
