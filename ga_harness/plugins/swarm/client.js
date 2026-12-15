@@ -21,6 +21,7 @@
   ] });
   const TrashIcon = () => /* @__PURE__ */ jsxRuntime.jsx("svg", { className: "gah-sw-btn-ico", viewBox: "0 0 16 16", width: "13", height: "13", "aria-hidden": "true", fill: "none", stroke: "currentColor", strokeWidth: "1.4", strokeLinecap: "round", strokeLinejoin: "round", children: /* @__PURE__ */ jsxRuntime.jsx("path", { d: "M2.5 4.2h11M6 4.2V2.8a.8.8 0 0 1 .8-.8h2.4a.8.8 0 0 1 .8.8v1.4M12 4.2l-.6 8.6a1.2 1.2 0 0 1-1.2 1.1H5.8a1.2 1.2 0 0 1-1.2-1.1L4 4.2" }) });
   const StopIcon = () => /* @__PURE__ */ jsxRuntime.jsx("svg", { className: "gah-sw-btn-ico", viewBox: "0 0 16 16", width: "11", height: "11", "aria-hidden": "true", fill: "currentColor", children: /* @__PURE__ */ jsxRuntime.jsx("rect", { x: "3.5", y: "3.5", width: "9", height: "9", rx: "1.5" }) });
+  const CaretIcon = () => /* @__PURE__ */ jsxRuntime.jsx("svg", { className: "gah-sw-caret", viewBox: "0 0 10 10", width: "9", height: "9", "aria-hidden": "true", children: /* @__PURE__ */ jsxRuntime.jsx("path", { d: "M2 3.5l3 3 3-3", stroke: "currentColor", strokeWidth: "1.4", fill: "none", strokeLinecap: "round" }) });
   const SwarmMarkdown = react.memo(function SwarmMarkdown2({ text, className = "" }) {
     const ref = react.useRef(null);
     react.useLayoutEffect(() => {
@@ -248,66 +249,178 @@
       ] })
     ] });
   }
-  function ComposerTop({ api }) {
+  function HeaderPanel({ api }) {
     const { data, sid, busy, post, openSession } = useSwarm(api);
-    const activeView = sdk.useViews().active;
+    const [open, setOpen] = react.useState(false);
+    const box = react.useRef(null);
+    const pop = react.useRef(null);
     const view = data == null ? void 0 : data.view;
+    react.useLayoutEffect(() => {
+      if (!open) return;
+      const fit = () => {
+        const el = pop.current;
+        if (!el) return;
+        el.style.transform = "";
+        const rect = el.getBoundingClientRect();
+        const vw = document.documentElement.clientWidth || window.innerWidth;
+        const pad = 12;
+        let dx = 0;
+        if (rect.left < pad) dx = pad - rect.left;
+        else if (rect.right > vw - pad) dx = vw - pad - rect.right;
+        if (dx) el.style.transform = `translateX(${Math.round(dx)}px)`;
+      };
+      fit();
+      window.addEventListener("resize", fit);
+      return () => window.removeEventListener("resize", fit);
+    }, [open]);
+    react.useEffect(() => {
+      if (!open) return;
+      const down = (event) => {
+        var _a;
+        if (!((_a = box.current) == null ? void 0 : _a.contains(event.target))) setOpen(false);
+      };
+      const key = (event) => {
+        if (event.key === "Escape") setOpen(false);
+      };
+      document.addEventListener("mousedown", down);
+      document.addEventListener("touchstart", down, { passive: true });
+      document.addEventListener("keydown", key);
+      return () => {
+        document.removeEventListener("mousedown", down);
+        document.removeEventListener("touchstart", down);
+        document.removeEventListener("keydown", key);
+      };
+    }, [open]);
+    react.useEffect(() => {
+      setOpen(false);
+    }, [sid]);
     if (!sid || !view) return null;
     if (view.me !== "boss") {
-      return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-strip member-banner", children: [
-        /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-dot idle" }),
-        /* @__PURE__ */ jsxRuntime.jsxs("span", { className: "gah-sw-strip-text", children: [
-          sdk.T(`团队员工：${view.me}`, `Team employee: ${view.me}`),
-          view.my_thread ? ` · ${sdk.T("事项", "Thread")}: ${view.my_thread}` : ""
-        ] }),
-        /* @__PURE__ */ jsxRuntime.jsxs("button", { type: "button", onClick: () => void openSession(view.id, sdk.T("老板会话", "Boss session")), children: [
-          /* @__PURE__ */ jsxRuntime.jsx(BackIcon, {}),
-          /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("返回老板会话", "Back to Boss") })
-        ] })
-      ] });
+      return /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-head-group", children: /* @__PURE__ */ jsxRuntime.jsxs(
+        "button",
+        {
+          type: "button",
+          className: "gah-sw-chip member",
+          onClick: () => void openSession(view.id, sdk.T("老板会话", "Boss session")),
+          title: sdk.T("点击返回老板会话", "Click to return to Boss session"),
+          children: [
+            /* @__PURE__ */ jsxRuntime.jsx(SwarmIcon, {}),
+            /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-chip-label", children: sdk.T(`员工 · ${view.me}`, `Employee · ${view.me}`) }),
+            view.my_thread && view.my_thread !== "main" ? /* @__PURE__ */ jsxRuntime.jsxs("span", { className: "gah-sw-chip-tag", children: [
+              "#",
+              view.my_thread
+            ] }) : null,
+            /* @__PURE__ */ jsxRuntime.jsxs("span", { className: "gah-sw-chip-back", children: [
+              /* @__PURE__ */ jsxRuntime.jsx(BackIcon, {}),
+              /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("返回老板", "Back to Boss") })
+            ] })
+          ]
+        }
+      ) });
     }
-    if (!view.enabled || activeView !== sdk.CHAT_VIEW) return null;
-    const pendingQuestions = (view.questions || []).filter((q) => q.status === "pending");
+    if (!view.enabled) return null;
     const runningWorkers = view.members.reduce((sum, m) => sum + (m.running_threads || 0), 0);
     const anyRunning = runningWorkers > 0 || view.boss.status === "running";
     const reflectCount = (view.reflections || []).length;
     const latest = [...view.messages || []].reverse().find((m) => m.kind === "message" || m.kind === "schedule" || m.kind === "reflect");
-    return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-top", children: [
-      pendingQuestions.map((q) => /* @__PURE__ */ jsxRuntime.jsx(
-        QuestionCard,
+    const statusLabel = view.paused ? sdk.T("团队已暂停", "Team paused") : anyRunning ? sdk.T("团队运转中", "Team working") : sdk.T("团队待命", "Team idle");
+    const countTag = runningWorkers > 0 ? sdk.T(`${runningWorkers}/${view.members.length} 干活中`, `${runningWorkers}/${view.members.length} active`) : view.members.length > 0 ? sdk.T(`${view.members.length} 人`, `${view.members.length}`) : "";
+    const chipTitle = latest ? `${statusLabel} · ${actorLabel(latest.from)} → ${actorLabel(latest.to)}: ${latest.text.replace(/\s+/g, " ").slice(0, 80)}` : statusLabel;
+    return /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-head-group", ref: box, children: /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-anchor", children: [
+      /* @__PURE__ */ jsxRuntime.jsxs(
+        "button",
         {
-          q,
-          busy,
-          onAnswer: async (qid, ans) => {
-            await post("answer", { question_id: qid, answer: ans });
-          }
-        },
-        q.id
-      )),
-      /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-strip", children: [
-        /* @__PURE__ */ jsxRuntime.jsx("span", { className: `gah-sw-dot ${view.paused ? "paused" : anyRunning ? "running" : "idle"}` }),
-        /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-strip-label", children: view.paused ? sdk.T("团队已暂停", "Team paused") : anyRunning ? sdk.T("团队运转中", "Team working") : sdk.T("团队待命", "Team idle") }),
-        /* @__PURE__ */ jsxRuntime.jsxs("span", { className: "gah-sw-strip-meta", children: [
-          sdk.T(`${view.members.length} 名员工`, `${view.members.length} member(s)`),
-          runningWorkers > 0 ? sdk.T(` · ${runningWorkers} 干活中`, ` · ${runningWorkers} active`) : "",
-          reflectCount > 0 ? sdk.T(` · ${reflectCount} 个监听`, ` · ${reflectCount} monitor(s)`) : "",
-          view.total_messages > 0 ? sdk.T(` · ${view.total_messages} 条动态`, ` · ${view.total_messages} msgs`) : ""
+          type: "button",
+          className: `gah-sw-chip${anyRunning && !view.paused ? " on" : ""}${view.paused ? " paused" : ""}${open ? " open" : ""}`,
+          "aria-expanded": open,
+          "aria-haspopup": "dialog",
+          onClick: () => setOpen((v) => !v),
+          title: chipTitle,
+          children: [
+            /* @__PURE__ */ jsxRuntime.jsx("span", { className: `gah-sw-dot ${view.paused ? "paused" : anyRunning ? "running" : "idle"}` }),
+            /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-chip-label", children: statusLabel }),
+            countTag ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-chip-tag", children: countTag }) : null,
+            /* @__PURE__ */ jsxRuntime.jsx(CaretIcon, {})
+          ]
+        }
+      ),
+      open ? /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-pop", ref: pop, role: "dialog", "aria-label": sdk.T("蜂群团队状态", "Swarm team status"), children: [
+        /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-pop-bar", children: [
+          /* @__PURE__ */ jsxRuntime.jsxs("span", { className: "gah-sw-pop-badge", children: [
+            /* @__PURE__ */ jsxRuntime.jsx(SwarmIcon, {}),
+            sdk.T("蜂群团队", "Swarm team")
+          ] }),
+          /* @__PURE__ */ jsxRuntime.jsxs("span", { className: "gah-sw-pop-meta", children: [
+            sdk.T(`${view.members.length} 名员工`, `${view.members.length} member(s)`),
+            runningWorkers > 0 ? sdk.T(` · ${runningWorkers} 干活中`, ` · ${runningWorkers} active`) : "",
+            reflectCount > 0 ? sdk.T(` · ${reflectCount} 个监听`, ` · ${reflectCount} monitor(s)`) : "",
+            view.total_messages > 0 ? sdk.T(` · ${view.total_messages} 条动态`, ` · ${view.total_messages} msgs`) : ""
+          ] })
         ] }),
-        latest ? /* @__PURE__ */ jsxRuntime.jsxs("span", { className: "gah-sw-strip-latest", title: latest.text, children: [
+        (data == null ? void 0 : data.persistence_error) ? /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-pop-err", role: "alert", children: [
+          /* @__PURE__ */ jsxRuntime.jsx("b", { children: sdk.T("状态尚未保存", "State is not saved") }),
+          /* @__PURE__ */ jsxRuntime.jsx("p", { children: data.persistence_error })
+        ] }) : null,
+        latest ? /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-pop-latest", title: latest.text, children: [
           /* @__PURE__ */ jsxRuntime.jsxs("b", { children: [
             actorLabel(latest.from),
             " → ",
             actorLabel(latest.to)
           ] }),
           "：",
-          latest.text.replace(/\s+/g, " ").slice(0, 72)
+          latest.text.replace(/\s+/g, " ").slice(0, 120)
         ] }) : null,
-        /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-strip-actions", children: [
-          /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", onClick: () => sdk.views.select(api.name), children: sdk.T("团队动态", "Team Activity") }),
+        view.members.length ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-pop-list", children: view.members.map((m) => {
+          const slot = m.threads.find((t) => t.thread === m.last_thread) || m.threads[m.threads.length - 1];
+          return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-pop-member", "data-member": m.name, children: [
+            /* @__PURE__ */ jsxRuntime.jsx("span", { className: `gah-sw-dot ${m.status}` }),
+            /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-pop-mname", children: m.name }),
+            m.role ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-pop-mrole", children: m.role }) : null,
+            m.status !== "idle" ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-pop-mst", children: statusText(m.status) }) : null,
+            slot ? /* @__PURE__ */ jsxRuntime.jsx(
+              "button",
+              {
+                type: "button",
+                className: "gah-sw-pop-jump",
+                title: sdk.T(`进入 ${m.name} 的会话`, `Open ${m.name}'s session`),
+                "aria-label": sdk.T(`进入 ${m.name} 的会话`, `Open ${m.name}'s session`),
+                onClick: () => {
+                  setOpen(false);
+                  void openSession(slot.session, `${m.name} · ${slot.title}`);
+                },
+                children: /* @__PURE__ */ jsxRuntime.jsx(JumpIcon, {})
+              }
+            ) : null
+          ] }, m.name);
+        }) }) : /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-pop-empty", children: sdk.T("还没有招募员工，直接给老板下达目标即可。", "No employees hired yet. Tell the Boss your goal to start.") }),
+        /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-pop-actions", children: [
+          /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "primary", onClick: () => {
+            setOpen(false);
+            sdk.views.select(api.name);
+          }, children: sdk.T("团队动态", "Team Activity") }),
           /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", disabled: busy, onClick: () => void post("pause", { paused: !view.paused }), children: view.paused ? sdk.T("恢复", "Resume") : sdk.T("暂停", "Pause") })
         ] })
-      ] })
-    ] });
+      ] }) : null
+    ] }) });
+  }
+  function ComposerTop({ api }) {
+    const { data, sid, busy, post } = useSwarm(api);
+    const activeView = sdk.useViews().active;
+    const view = data == null ? void 0 : data.view;
+    if (!sid || !view || view.me !== "boss" || !view.enabled || activeView !== sdk.CHAT_VIEW) return null;
+    const pendingQuestions = (view.questions || []).filter((q) => q.status === "pending");
+    if (!pendingQuestions.length) return null;
+    return /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-top", children: pendingQuestions.map((q) => /* @__PURE__ */ jsxRuntime.jsx(
+      QuestionCard,
+      {
+        q,
+        busy,
+        onAnswer: async (qid, ans) => {
+          await post("answer", { question_id: qid, answer: ans });
+        }
+      },
+      q.id
+    )) });
   }
   function BossProcessLog({ sid, messages, position }) {
     var _a;
@@ -731,6 +844,7 @@
   }
   function SwarmPlugin({ api }) {
     react.useEffect(() => api.mount("composer-menu", /* @__PURE__ */ jsxRuntime.jsx(Toggle, { api })), [api]);
+    react.useEffect(() => api.mount("header", /* @__PURE__ */ jsxRuntime.jsx(HeaderPanel, { api })), [api]);
     react.useEffect(() => api.mount("composer-top", /* @__PURE__ */ jsxRuntime.jsx(ComposerTop, { api })), [api]);
     return /* @__PURE__ */ jsxRuntime.jsx(TeamActivityView, { api });
   }

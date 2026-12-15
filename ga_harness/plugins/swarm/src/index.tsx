@@ -94,6 +94,11 @@ const StopIcon = () => (
     <rect x="3.5" y="3.5" width="9" height="9" rx="1.5" />
   </svg>
 );
+const CaretIcon = () => (
+  <svg className="gah-sw-caret" viewBox="0 0 10 10" width="9" height="9" aria-hidden="true">
+    <path d="M2 3.5l3 3 3-3" stroke="currentColor" strokeWidth="1.4" fill="none" strokeLinecap="round" />
+  </svg>
+);
 
 const SwarmMarkdown = memo(function SwarmMarkdown({ text, className = '' }: { text: string; className?: string }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -346,36 +351,179 @@ function QuestionCard({ q, busy, onAnswer }: { q: Question; busy: boolean; onAns
   );
 }
 
-function ComposerTop({ api }: { api: PluginAPI }) {
+function HeaderPanel({ api }: { api: PluginAPI }) {
   const { data, sid, busy, post, openSession } = useSwarm(api);
-  const activeView = useViews().active;
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  const pop = useRef<HTMLDivElement>(null);
   const view = data?.view;
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const fit = () => {
+      const el = pop.current;
+      if (!el) return;
+      el.style.transform = '';
+      const rect = el.getBoundingClientRect();
+      const vw = document.documentElement.clientWidth || window.innerWidth;
+      const pad = 12;
+      let dx = 0;
+      if (rect.left < pad) dx = pad - rect.left;
+      else if (rect.right > vw - pad) dx = vw - pad - rect.right;
+      if (dx) el.style.transform = `translateX(${Math.round(dx)}px)`;
+    };
+    fit();
+    window.addEventListener('resize', fit);
+    return () => window.removeEventListener('resize', fit);
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const down = (event: Event) => { if (!box.current?.contains(event.target as Node)) setOpen(false); };
+    const key = (event: KeyboardEvent) => { if (event.key === 'Escape') setOpen(false); };
+    document.addEventListener('mousedown', down);
+    document.addEventListener('touchstart', down, { passive: true });
+    document.addEventListener('keydown', key);
+    return () => {
+      document.removeEventListener('mousedown', down);
+      document.removeEventListener('touchstart', down);
+      document.removeEventListener('keydown', key);
+    };
+  }, [open]);
+
+  useEffect(() => { setOpen(false); }, [sid]);
+
   if (!sid || !view) return null;
 
-  // Inside an employee session: show a crisp back-to-boss bar.
+  // Inside an employee session: compact header chip to jump back to the Boss session.
   if (view.me !== 'boss') {
     return (
-      <div className="gah-sw-strip member-banner">
-        <span className="gah-sw-dot idle" />
-        <span className="gah-sw-strip-text">
-          {T(`团队员工：${view.me}`, `Team employee: ${view.me}`)}
-          {view.my_thread ? ` · ${T('事项', 'Thread')}: ${view.my_thread}` : ''}
-        </span>
-        <button type="button" onClick={() => void openSession(view.id, T('老板会话', 'Boss session'))}>
-          <BackIcon />
-          <span>{T('返回老板会话', 'Back to Boss')}</span>
+      <div className="gah-sw-head-group">
+        <button
+          type="button"
+          className="gah-sw-chip member"
+          onClick={() => void openSession(view.id, T('老板会话', 'Boss session'))}
+          title={T('点击返回老板会话', 'Click to return to Boss session')}
+        >
+          <SwarmIcon />
+          <span className="gah-sw-chip-label">{T(`员工 · ${view.me}`, `Employee · ${view.me}`)}</span>
+          {view.my_thread && view.my_thread !== 'main' ? (
+            <span className="gah-sw-chip-tag">#{view.my_thread}</span>
+          ) : null}
+          <span className="gah-sw-chip-back">
+            <BackIcon />
+            <span>{T('返回老板', 'Back to Boss')}</span>
+          </span>
         </button>
       </div>
     );
   }
 
-  if (!view.enabled || activeView !== CHAT_VIEW) return null;
+  if (!view.enabled) return null;
 
-  const pendingQuestions = (view.questions || []).filter(q => q.status === 'pending');
   const runningWorkers = view.members.reduce((sum, m) => sum + (m.running_threads || 0), 0);
   const anyRunning = runningWorkers > 0 || view.boss.status === 'running';
   const reflectCount = (view.reflections || []).length;
   const latest = [...(view.messages || [])].reverse().find(m => m.kind === 'message' || m.kind === 'schedule' || m.kind === 'reflect');
+  const statusLabel = view.paused
+    ? T('团队已暂停', 'Team paused')
+    : anyRunning ? T('团队运转中', 'Team working') : T('团队待命', 'Team idle');
+  const countTag = runningWorkers > 0
+    ? T(`${runningWorkers}/${view.members.length} 干活中`, `${runningWorkers}/${view.members.length} active`)
+    : view.members.length > 0 ? T(`${view.members.length} 人`, `${view.members.length}`) : '';
+  const chipTitle = latest
+    ? `${statusLabel} · ${actorLabel(latest.from)} → ${actorLabel(latest.to)}: ${latest.text.replace(/\s+/g, ' ').slice(0, 80)}`
+    : statusLabel;
+
+  return (
+    <div className="gah-sw-head-group" ref={box}>
+      <div className="gah-sw-anchor">
+        <button
+          type="button"
+          className={`gah-sw-chip${anyRunning && !view.paused ? ' on' : ''}${view.paused ? ' paused' : ''}${open ? ' open' : ''}`}
+          aria-expanded={open}
+          aria-haspopup="dialog"
+          onClick={() => setOpen(v => !v)}
+          title={chipTitle}
+        >
+          <span className={`gah-sw-dot ${view.paused ? 'paused' : anyRunning ? 'running' : 'idle'}`} />
+          <span className="gah-sw-chip-label">{statusLabel}</span>
+          {countTag ? <span className="gah-sw-chip-tag">{countTag}</span> : null}
+          <CaretIcon />
+        </button>
+        {open ? (
+          <div className="gah-sw-pop" ref={pop} role="dialog" aria-label={T('蜂群团队状态', 'Swarm team status')}>
+            <div className="gah-sw-pop-bar">
+              <span className="gah-sw-pop-badge"><SwarmIcon />{T('蜂群团队', 'Swarm team')}</span>
+              <span className="gah-sw-pop-meta">
+                {T(`${view.members.length} 名员工`, `${view.members.length} member(s)`)}
+                {runningWorkers > 0 ? T(` · ${runningWorkers} 干活中`, ` · ${runningWorkers} active`) : ''}
+                {reflectCount > 0 ? T(` · ${reflectCount} 个监听`, ` · ${reflectCount} monitor(s)`) : ''}
+                {view.total_messages > 0 ? T(` · ${view.total_messages} 条动态`, ` · ${view.total_messages} msgs`) : ''}
+              </span>
+            </div>
+            {data?.persistence_error ? (
+              <div className="gah-sw-pop-err" role="alert">
+                <b>{T('状态尚未保存', 'State is not saved')}</b>
+                <p>{data.persistence_error}</p>
+              </div>
+            ) : null}
+            {latest ? (
+              <div className="gah-sw-pop-latest" title={latest.text}>
+                <b>{actorLabel(latest.from)} → {actorLabel(latest.to)}</b>：{latest.text.replace(/\s+/g, ' ').slice(0, 120)}
+              </div>
+            ) : null}
+            {view.members.length ? (
+              <div className="gah-sw-pop-list">
+                {view.members.map(m => {
+                  const slot = m.threads.find(t => t.thread === m.last_thread) || m.threads[m.threads.length - 1];
+                  return (
+                    <div key={m.name} className="gah-sw-pop-member" data-member={m.name}>
+                      <span className={`gah-sw-dot ${m.status}`} />
+                      <span className="gah-sw-pop-mname">{m.name}</span>
+                      {m.role ? <span className="gah-sw-pop-mrole">{m.role}</span> : null}
+                      {m.status !== 'idle' ? <span className="gah-sw-pop-mst">{statusText(m.status)}</span> : null}
+                      {slot ? (
+                        <button
+                          type="button"
+                          className="gah-sw-pop-jump"
+                          title={T(`进入 ${m.name} 的会话`, `Open ${m.name}'s session`)}
+                          aria-label={T(`进入 ${m.name} 的会话`, `Open ${m.name}'s session`)}
+                          onClick={() => { setOpen(false); void openSession(slot.session, `${m.name} · ${slot.title}`); }}
+                        >
+                          <JumpIcon />
+                        </button>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="gah-sw-pop-empty">{T('还没有招募员工，直接给老板下达目标即可。', 'No employees hired yet. Tell the Boss your goal to start.')}</div>
+            )}
+            <div className="gah-sw-pop-actions">
+              <button type="button" className="primary" onClick={() => { setOpen(false); views.select(api.name); }}>
+                {T('团队动态', 'Team Activity')}
+              </button>
+              <button type="button" disabled={busy} onClick={() => void post('pause', { paused: !view.paused })}>
+                {view.paused ? T('恢复', 'Resume') : T('暂停', 'Pause')}
+              </button>
+            </div>
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+function ComposerTop({ api }: { api: PluginAPI }) {
+  const { data, sid, busy, post } = useSwarm(api);
+  const activeView = useViews().active;
+  const view = data?.view;
+  if (!sid || !view || view.me !== 'boss' || !view.enabled || activeView !== CHAT_VIEW) return null;
+
+  const pendingQuestions = (view.questions || []).filter(q => q.status === 'pending');
+  if (!pendingQuestions.length) return null;
 
   return (
     <div className="gah-sw-top">
@@ -387,29 +535,6 @@ function ComposerTop({ api }: { api: PluginAPI }) {
           onAnswer={async (qid, ans) => { await post('answer', { question_id: qid, answer: ans }); }}
         />
       ))}
-      <div className="gah-sw-strip">
-        <span className={`gah-sw-dot ${view.paused ? 'paused' : anyRunning ? 'running' : 'idle'}`} />
-        <span className="gah-sw-strip-label">
-          {view.paused ? T('团队已暂停', 'Team paused') : anyRunning ? T('团队运转中', 'Team working') : T('团队待命', 'Team idle')}
-        </span>
-        <span className="gah-sw-strip-meta">
-          {T(`${view.members.length} 名员工`, `${view.members.length} member(s)`)}
-          {runningWorkers > 0 ? T(` · ${runningWorkers} 干活中`, ` · ${runningWorkers} active`) : ''}
-          {reflectCount > 0 ? T(` · ${reflectCount} 个监听`, ` · ${reflectCount} monitor(s)`) : ''}
-          {view.total_messages > 0 ? T(` · ${view.total_messages} 条动态`, ` · ${view.total_messages} msgs`) : ''}
-        </span>
-        {latest ? (
-          <span className="gah-sw-strip-latest" title={latest.text}>
-            <b>{actorLabel(latest.from)} → {actorLabel(latest.to)}</b>：{latest.text.replace(/\s+/g, ' ').slice(0, 72)}
-          </span>
-        ) : null}
-        <div className="gah-sw-strip-actions">
-          <button type="button" onClick={() => views.select(api.name)}>{T('团队动态', 'Team Activity')}</button>
-          <button type="button" disabled={busy} onClick={() => void post('pause', { paused: !view.paused })}>
-            {view.paused ? T('恢复', 'Resume') : T('暂停', 'Pause')}
-          </button>
-        </div>
-      </div>
     </div>
   );
 }
@@ -942,6 +1067,7 @@ function TeamActivityView({ api }: { api: PluginAPI }) {
 
 function SwarmPlugin({ api }: { api: PluginAPI }) {
   useEffect(() => api.mount('composer-menu', <Toggle api={api} />), [api]);
+  useEffect(() => api.mount('header', <HeaderPanel api={api} />), [api]);
   useEffect(() => api.mount('composer-top', <ComposerTop api={api} />), [api]);
   return <TeamActivityView api={api} />;
 }

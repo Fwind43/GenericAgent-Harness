@@ -8,12 +8,13 @@ function QueueList({ api }: { api: PluginAPI }) {
   const { state } = useHost();
   const [pending, setPending] = useState('');
   const sid = state.session_id;
-  // In a conductor chat a sent message is simply sent: steering it into the running
-  // conductor is handled in the background, so only items still waiting are listed
+  // In a conductor or swarm boss chat a sent message is simply sent: steering it into
+  // the running agent is handled in the background, so only items still waiting are listed
   // (e.g. a steer the run could not take, which falls back to the queue).
   const conductor = !!sid && !!(state as unknown as { conductor?: { enabled?: string[] } }).conductor?.enabled?.includes(sid);
+  const swarm = !!sid && !!(state as unknown as { swarm?: { enabled?: string[] } }).swarm?.enabled?.includes(sid);
   const queueState = state as unknown as { queue?: Item[]; queue_manager_chat?: boolean };
-  const liveChat = conductor || queueState.queue_manager_chat;
+  const liveChat = conductor || swarm || queueState.queue_manager_chat;
   const items = (queueState.queue || []).filter(item => !liveChat || item.state !== 'steering');
   if (!sid || !items.length) return null;
   const act = async (path: string, body: Record<string, unknown>) => {

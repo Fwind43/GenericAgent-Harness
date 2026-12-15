@@ -196,11 +196,14 @@ def apply(ctx, config):
     def _auto_steer(sid):
         if _manager_chat(sid):
             return True
-        mode = ctx.get("conductor.mode")
-        try:
-            return bool(mode is not None and mode.enabled(sid))
-        except Exception:
-            return False
+        for key in ("conductor.mode", "swarm.mode"):
+            mode = ctx.get(key)
+            try:
+                if mode is not None and mode.enabled(sid):
+                    return True
+            except Exception:
+                pass
+        return False
 
     def edit(body):
         sid = _sid(body)

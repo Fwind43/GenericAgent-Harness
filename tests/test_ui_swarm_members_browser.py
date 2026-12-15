@@ -158,7 +158,9 @@ def test_boss_chat_hides_bg_wakes_and_team_activity_shows_peer_feed(output_app, 
     try:
         page.goto(base)
         # Main chat hides [Swarm] wake cards and internal filler, shows user message & swarm_report
-        page.wait_for_selector(".gah-sw-strip")
+        page.wait_for_selector("header .gah-sw-chip")
+        assert page.locator("#form .gah-sw-chip").count() == 0
+        assert page.locator("#form .gah-sw-qcard").count() == 1
         assert page.locator(".swarm-wake").count() == 0
         chat_text = page.locator("#thread").inner_text()
         assert "已经招好下载员和剪辑师" in chat_text
@@ -166,17 +168,21 @@ def test_boss_chat_hides_bg_wakes_and_team_activity_shows_peer_feed(output_app, 
         assert "拆台 04 与金秘书 02 完整解说稿尾段验证通过。" in chat_text
         assert "internal filler that stays hidden" not in chat_text
 
-        # Live status strip shows latest employee-to-employee collaboration right in main chat
-        strip_text = page.locator(".gah-sw-strip").inner_text()
-        assert "下载员 → 剪辑师" in strip_text
+        # Header chip opens status popover showing latest peer collaboration & quick actions
+        page.locator("header .gah-sw-chip").click()
+        page.wait_for_selector(".gah-sw-pop")
+        pop_text = page.locator(".gah-sw-pop").inner_text()
+        assert "下载员 → 剪辑师" in pop_text
 
-        # Pending non-blocking question card works via clickable option
-        page.locator(".gah-sw-qcard .gah-sw-opt", has_text="偏搞笑").click()
+        # Pending non-blocking question card stays above composer and works via clickable option
+        page.locator("#form .gah-sw-qcard .gah-sw-opt", has_text="偏搞笑").click()
         page.wait_for_timeout(150)
         assert answered and answered[0]["question_id"] == "q1" and answered[0]["answer"] == "偏搞笑"
 
-        # Switch to Team Activity tab -> full live employee-to-employee feed, roster, schedules
-        page.locator(".gah-sw-strip button", has_text="团队动态").click()
+        # Switch to Team Activity tab via header popover -> full live feed, roster, schedules
+        page.locator("header .gah-sw-chip").click()
+        page.wait_for_selector(".gah-sw-pop")
+        page.locator(".gah-sw-pop button", has_text="团队动态").click()
         page.wait_for_selector(".gah-sw-feed .gah-sw-msg")
         feed_text = page.locator(".gah-sw-feed").inner_text()
         assert "下载员" in feed_text and "剪辑师" in feed_text
@@ -199,6 +205,57 @@ def test_boss_chat_hides_bg_wakes_and_team_activity_shows_peer_feed(output_app, 
         page.locator(".gah-sw-card[data-reflect='ref-123456'] button", has_text="停止").click()
         page.wait_for_timeout(150)
         assert reflect_ops and reflect_ops[0]["action"] == "stop" and reflect_ops[0]["reflect_id"] == "ref-123456"
+        assert not errors, errors
+    finally:
+        page.close()
+
+
+def test_boss_chat_hides_steering_queue_and_renders_boss_receipt(output_app, browser):
+    fe, _, base = output_app
+    swarm_dir = PLUGINS / "swarm"
+    queue_dir = PLUGINS / "run-queue"
+    sid = fe.sessions.current(light=True)["id"]
+
+    fe.web.register("swarm", script=swarm_dir / "client.js", style=swarm_dir / "client.css", order=37, routes={})
+    fe.web.register("run-queue", script=queue_dir / "client.js", style=queue_dir / "client.css", order=35, routes={})
+
+    def snapshot(data, nxt):
+        data["running"] = True
+        data["swarm"] = _mock_swarm_snapshot(sid)
+        data["swarm"]["view"]["questions"] = []
+        data["queue"] = [
+            {"id": "q-steer", "text": "知道了吗", "state": "steering"},
+        ]
+        return nxt(data)
+
+    fe.ctx.on("web.snapshot", snapshot)
+
+    fe.messages = [
+        {"role": "user", "status": "done", "text": "金秘书只是飞行嘉宾"},
+        {
+            "role": "assistant", "status": "running", "text": "",
+            "turns": [
+                {"turn": 1, "status": "done", "reply": "", "tools": [{"name": "swarm_send", "args": {"to": "剪辑师"}, "status": "done", "ok": True}]},
+            ],
+            "notes": [
+                {"kind": "steer", "turn": 1, "text": "已补充说明", "data": {"steer_id": "q-done"}},
+            ],
+        },
+    ]
+
+    page = browser.new_page(locale="zh-CN", viewport={"width": 1280, "height": 860})
+    errors = []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    try:
+        page.goto(base)
+        page.wait_for_selector("header .gah-sw-chip")
+        # Steering item stays out of the composer queue box and appears live in chat
+        assert page.locator(".gah-queue").count() == 0
+        # Without pending questions, composer-top renders no swarm panel at all
+        assert page.locator("#form .gah-sw-top").count() == 0
+        bubbles = page.locator("#thread .talk-user").all_inner_texts()
+        assert any("已补充说明" in b and "老板已接收" in b for b in bubbles), bubbles
+        assert any("知道了吗" in b and "待老板接收" in b for b in bubbles), bubbles
         assert not errors, errors
     finally:
         page.close()

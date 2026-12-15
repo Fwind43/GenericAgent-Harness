@@ -335,9 +335,12 @@ function spokenText(text: string): string {
   // Keep the spoken summary and body, without exposing their leading protocol wrapper.
   return text.replace(/^\s*<summary>([\s\S]*?)<\/summary>\s*/, (_, summary: string) => summary.trim() + '\n\n');
 }
-function SteerBubble({ text, received }: { text: string; received: boolean }) {
+function SteerBubble({ text, received, swarm = false }: { text: string; received: boolean; swarm?: boolean }) {
+  const receipt = swarm
+    ? (received ? T('老板已接收', 'Received by boss') : T('待老板接收', 'Awaiting boss receipt'))
+    : (received ? T('指挥家已接收', 'Received by conductor') : T('待指挥家接收', 'Awaiting conductor receipt'));
   return <div className="talk-user"><div className="body">{text}</div>
-    <small>{received ? T('指挥家已接收', 'Received by conductor') : T('待指挥家接收', 'Awaiting conductor receipt')}</small>
+    <small>{receipt}</small>
   </div>;
 }
 type TalkItem = { at: number; order: number; key: string; node: ReactNode; user?: boolean };
@@ -359,7 +362,7 @@ function askFate(messages: Message[] | undefined, index: number | null): AskFate
   }
   return 'open';
 }
-function talkItems(m: Message, turns: Turn[], running: boolean, fate: AskFate, hideClosing = false): TalkItem[] {
+function talkItems(m: Message, turns: Turn[], running: boolean, fate: AskFate, hideClosing = false, swarm = false): TalkItem[] {
   const items: TalkItem[] = [];
   const asks: { at: number; turn: Turn; tool: ToolCall; i: number }[] = [];
   const norm = (t: string) => t.split(/\s+/).filter(Boolean).join(' ');
@@ -388,7 +391,7 @@ function talkItems(m: Message, turns: Turn[], running: boolean, fate: AskFate, h
     const at = typeof note.turn === 'number' ? note.turn : Infinity;
     const user = note.kind === 'steer' && !!note.text && !note.text.startsWith(SWARM_HEAD);
     items.push({ at, order: 3, key: `note-${i}`, user, node: user
-      ? <SteerBubble text={note.text} received /> : <Note note={note} /> });
+      ? <SteerBubble text={note.text} received swarm={swarm} /> : <Note note={note} /> });
   });
   const fin = turns.at(-1);
   // The closing reply often repeats the last conductor_say/swarm_report; skip it then,
@@ -512,12 +515,12 @@ const MessageView = memo(function MessageView({ message: m, last, foldKey, foldC
   const prevMsg = index != null && index > 0 ? (host.getSnapshot().state as unknown as { messages?: Message[] }).messages?.[index - 1] : undefined;
   const swarmBgWake = swarmBossChat && !!prevMsg && isSwarmWake(prevMsg);
   const talk = quietChat || turns.some(t => t.tools.some(tool => SAY_TOOLS.has(tool.name)));
-  const items = talk && m.role === 'assistant' && (turns.length > 0 || running) ? talkItems(m, turns, running, fate, swarmBgWake) : null;
+  const items = talk && m.role === 'assistant' && (turns.length > 0 || running) ? talkItems(m, turns, running, fate, swarmBgWake, swarmBossChat) : null;
   // In a conductor/boss chat a message sent mid-run shows at once; steering it in is background work.
   if (items && quietChat && running && last) (queue ?? []).forEach(q => {
     const received = m.notes?.some(note => note.kind === 'steer' && (note.data as { steer_id?: string } | null)?.steer_id === q.id);
     if (!received && q.state === 'steering' && q.text) items.push({ at: Infinity, order: 4, key: `queued-${q.id}`, user: true,
-      node: <SteerBubble text={q.text} received={false} /> });
+      node: <SteerBubble text={q.text} received={false} swarm={swarmBossChat} /> });
   });
   // No bubble until the agent actually says something; the work itself lives in the workbench.
   if (items && !items.length && m.status !== 'aborted' && m.status !== 'error') return null;

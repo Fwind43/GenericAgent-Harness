@@ -199,3 +199,29 @@ def test_send_after_stop_carries_files(env):
     assert code == 200
     (task, kw), = ctx.host.frontend.submits
     assert task == "go" and kw["attachments"][0]["name"] == "s.png"
+
+
+def test_swarm_boss_chat_auto_steers_plain_messages(env):
+    from types import SimpleNamespace
+
+    _mod, ctx, _tmp = env
+    ctx.runs.active["s1"] = {"id": "r1"}
+    ctx.runs.active["s2"] = {"id": "r2"}
+    ctx.values["swarm.mode"] = SimpleNamespace(enabled=lambda sid: sid == "s1")
+
+    # Plain message in swarm boss session auto-steers instead of waiting in queue.
+    code, reply = ctx.call("add", {"session_id": "s1", "text": "知道了吗"})
+    assert code == 200 and reply.get("steered") is True
+    assert len(ctx.runs.pushed) == 1 and ctx.runs.pushed[0][0] == "r1"
+    snap = ctx.hooks["web.snapshot"]({"session_id": "s1"})
+    assert snap["queue"][0]["state"] == "steering"
+
+    # Message with attachments in swarm boss session stays queued.
+    code, reply = ctx.call("add", {"session_id": "s1", "text": "看图", "attachments": [_upload("x.png")]})
+    assert code == 200 and not reply.get("steered")
+    assert len(ctx.runs.pushed) == 1
+
+    # Ordinary non-swarm session still queues plain messages.
+    code, reply = ctx.call("add", {"session_id": "s2", "text": "普通排队"})
+    assert code == 200 and not reply.get("steered")
+    assert ctx.hooks["web.snapshot"]({"session_id": "s2"})["queue"][0]["state"] == "queued"
