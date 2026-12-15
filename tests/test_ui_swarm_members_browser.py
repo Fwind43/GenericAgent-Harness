@@ -217,42 +217,39 @@ def test_boss_chat_hides_bg_wakes_and_team_activity_shows_peer_feed(output_app, 
         page.wait_for_timeout(150)
         assert answered and answered[0]["question_id"] == "q1" and answered[0]["answer"] == "偏搞笑"
 
-        # Switch to Team Activity tab via header popover -> Kanban Task Board opens by default
+        # Switch to Team Activity tab via header popover -> Split Task List + Live Workspace opens by default
         page.locator("header .gah-sw-chip").click()
         page.wait_for_selector(".gah-sw-pop")
         page.locator(".gah-sw-pop button", has_text="团队动态").click()
-        page.wait_for_selector(".gah-sw-board-cols")
-        assert page.locator(".gah-sw-col[data-column='todo'] .gah-sw-kcard[data-thread='0615-plan']").count() == 1
-        assert page.locator(".gah-sw-col[data-column='in_progress'] .gah-sw-kcard[data-thread='0614-live']").count() == 1
-        assert page.locator(".gah-sw-col[data-column='done'] .gah-sw-kcard[data-thread='0613-rules']").count() == 1
-        assert "1/3" in page.locator(".gah-sw-kcard[data-thread='0614-live'] .gah-sw-kcard-prog").inner_text()
-        pipe_text = page.locator(".gah-sw-kcard[data-thread='0614-live'] .gah-sw-pipeline").inner_text()
+        page.wait_for_selector(".gah-sw-split")
+        assert page.locator(".gah-sw-tgroup[data-group='in_progress'] .gah-sw-trow[data-thread='0614-live']").count() == 1
+        assert page.locator(".gah-sw-tgroup[data-group='todo'] .gah-sw-trow[data-thread='0615-plan']").count() == 1
+        assert page.locator(".gah-sw-tgroup[data-group='done'] .gah-sw-trow[data-thread='0613-rules']").count() == 1
+
+        # Right pane immediately shows active task detail, pipeline, checklist & live feed without modal indirection
+        page.wait_for_selector(".gah-sw-detail[data-detail-thread='0614-live']")
+        assert "1/3" in page.locator(".gah-sw-detail .gah-sw-kcard-prog").inner_text()
+        pipe_text = page.locator(".gah-sw-detail .gah-sw-pipeline").inner_text()
         assert "下载员" in pipe_text and "剪辑师" in pipe_text
+        feed_text = page.locator(".gah-sw-detail-feed").inner_text()
+        assert "下载员" in feed_text and "剪辑师" in feed_text
+        assert "1:20:00 有高能" in feed_text
 
-        # Quick dispatch button on todo card wakes boss via action='dispatch'
-        page.locator(".gah-sw-kcard[data-thread='0615-plan'] .gah-sw-kcard-act").click()
-        page.wait_for_timeout(150)
-        assert thread_ops and thread_ops[0]["action"] == "dispatch" and thread_ops[0]["thread"] == "0615-plan"
-
-        # Quick status button on in_progress card posts thread status update
-        page.locator(".gah-sw-kcard[data-thread='0614-live'] .gah-sw-kcard-act").click()
+        # Quick status button in detail header marks task done
+        page.locator(".gah-sw-detail-actions button", has_text="标记完成").click()
         page.wait_for_timeout(150)
         assert any(op.get("thread") == "0614-live" and op.get("status") == "done" for op in thread_ops)
 
-        # Clicking card opens detail drawer with full thread collaboration log
-        page.locator(".gah-sw-kcard[data-thread='0614-live']").click()
-        page.wait_for_selector(".gah-sw-drawer")
-        drawer_text = page.locator(".gah-sw-drawer").inner_text()
-        assert "0614直播精剪" in drawer_text and "1:20:00 有高能" in drawer_text
-        page.locator(".gah-sw-drawer-close").click()
-        assert page.locator(".gah-sw-drawer").count() == 0
+        # Selecting a todo task on the left updates right pane and allows one-click dispatch to boss
+        page.locator(".gah-sw-trow[data-thread='0615-plan']").click()
+        page.wait_for_selector(".gah-sw-detail[data-detail-thread='0615-plan']")
+        page.locator(".gah-sw-detail-actions button", has_text="派给老板").click()
+        page.wait_for_timeout(150)
+        assert any(op.get("action") == "dispatch" and op.get("thread") == "0615-plan" for op in thread_ops)
 
-        # Switch to Activity Feed tab -> full live employee-to-employee feed
-        page.get_by_role("tab", name="协作流水账").click()
-        page.wait_for_selector(".gah-sw-feed .gah-sw-msg")
-        feed_text = page.locator(".gah-sw-feed").inner_text()
-        assert "下载员" in feed_text and "剪辑师" in feed_text
-        assert "1:20:00 有高能" in feed_text
+        # Selecting "All activity" shows cross-thread feed
+        page.locator(".gah-sw-trow[data-nav-thread='all']").click()
+        page.wait_for_selector(".gah-sw-detail[data-detail-thread='all'] .gah-sw-msg")
 
         page.get_by_role("tab", name="员工花名册").click()
         page.wait_for_selector(".gah-sw-roster .gah-sw-card[data-member='剪辑师']")
