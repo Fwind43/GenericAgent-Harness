@@ -143,7 +143,9 @@ export function useMessageWindow(
   // read unless a row actually resizes; the observer handles that case below.
   useLayoutEffect(() => measure(), [measure, sid, messages.length, first, end, low, win]);
 
-  useEffect(() => {
+  // Retire the old window's scroll handler before a jump restores scrollTop.
+  // Otherwise it can prepend from the previous low and undo the jump.
+  useLayoutEffect(() => {
     const box = scrollBox(root.current);
     if (!box) return;
     // Explicit anchors also cover resizing and content that expands above the viewport.

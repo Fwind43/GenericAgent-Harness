@@ -243,6 +243,9 @@ def test_chat_question_reply_and_navigation(questions, messages, lang, reply, de
     page.goto("http://questions.test/")
     pw.expect(page.locator("#gah-view-tab-conductor-questions")).to_contain_text("(1)")
     pw.expect(page.locator("#gah-view-tab-chat")).to_have_attribute("aria-selected", "true")
+    # Jump to the first question so the window includes all 28 fixture messages.
+    rail = page.locator(".gah-msg-nav-node")
+    rail.first.evaluate("el => el.click()")
     cards = page.locator("#thread .conductor-wake")
     pw.expect(cards.locator(".cw-label")).to_have_text([reply, active, active, event, event, reply])
     for card in (cards.first, cards.last):
@@ -253,7 +256,6 @@ def test_chat_question_reply_and_navigation(questions, messages, lang, reply, de
         pw.expect(card).not_to_contain_text("green")
     pw.expect(page.locator("#thread .msg.user")).to_have_count(4)
     expected = [reply, text, text, text, text, active, active, event, event, reply]
-    rail = page.locator(".gah-msg-nav-node")
     pw.expect(rail).to_have_count(len(expected))
     assert rail.first.get_attribute("aria-label").endswith(reply)
     rail.first.hover()
@@ -283,6 +285,8 @@ def test_process_question_reply_label(questions, messages, lang, reply, wake, ev
 
     page.goto("http://questions.test/")
     page.locator("#gah-view-tab-conductor").click()
+    # Avoid scrolling the button into view, which can trigger an automatic prepend.
+    page.locator("#gah-view-conductor .gah-load-earlier").evaluate("el => el.click()")
     tags = page.locator("#gah-view-conductor .gah-proc-event-tag")
     pw.expect(tags).to_have_text([reply, user, user, wake, wake, wake, event, event])
     assert not answers
