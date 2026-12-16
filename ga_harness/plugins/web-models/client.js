@@ -1027,7 +1027,8 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
   }
   function Models({ api }) {
     var _a, _b, _c, _d;
-    const { state, changing } = sdk.useHost(), { busy, working, run } = sdk.useOperation(api, !!state.parallel_runs);
+    const { state, changing } = sdk.useHost(), { busy, working, run } = sdk.useOperation(api, true);
+    const savedNotice = (result) => api.notice(result.running && !result.parallel_runs ? sdk.T("配置已保存，当前任务结束后自动生效", "Configuration saved. It will apply when this task finishes.") : sdk.T("配置已保存并生效", "Configuration saved and applied"));
     const [config, setConfig] = react.useState(null), [error, setError] = react.useState("");
     const [query, setQuery] = react.useState(""), [section, setSection] = react.useState("");
     const [edit, setEdit] = react.useState({ kind: "provider", serial: 0 }), [detail, setDetail] = react.useState(false);
@@ -1133,7 +1134,7 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
         const next = await api.host.post("/api/models/config", { action, revision: config.revision, key, ...values ? { values } : {} });
         setConfig(next.config);
         api.setState(next.state);
-        api.notice(sdk.T("配置已保存并生效", "Configuration saved and applied"));
+        savedNotice(next.state);
       }, setError);
     };
     const clearModels = async (provider2) => {
@@ -1202,7 +1203,7 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
           setSection(nextSection);
           select("model", (saved == null ? void 0 : saved.key) || ((_d2 = next.config.entries.find((item) => !nextSection || sectionKey(item) === nextSection)) == null ? void 0 : _d2.key), !!saved);
         }
-        api.notice(sdk.T("配置已保存并生效", "Configuration saved and applied"));
+        savedNotice(next.state);
       }, setError);
     };
     const revealKey = async (source) => (await api.host.post("/api/models/secret", source)).apikey || "";
@@ -1312,7 +1313,7 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
         !config && /* @__PURE__ */ jsxRuntime.jsx("p", { className: "model-empty", role: "status", children: working ? sdk.T("加载中...", "Loading...") : sdk.T("加载失败，请重试刷新。", "Unable to load configuration. Try refreshing.") }),
         config && /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
           !config.writable && /* @__PURE__ */ jsxRuntime.jsx("div", { className: "model-readonly", role: "status", children: /* @__PURE__ */ jsxRuntime.jsx("span", { children: readonlyText(config) }) }),
-          state.running && /* @__PURE__ */ jsxRuntime.jsx("p", { className: "model-help model-running", children: state.parallel_runs ? sdk.T("任务运行中：保存的修改对之后开始的任务生效，正在运行的任务继续使用启动时的配置。", "A run is active. Saved changes apply to runs started afterwards; the active run keeps the configuration it started with.") : sdk.T("任务运行中，可查看配置，结束后可编辑。", "A run is active. You can browse; editing is available when it finishes.") }),
+          state.running && /* @__PURE__ */ jsxRuntime.jsx("p", { className: "model-help model-running", children: state.parallel_runs ? sdk.T("任务运行中：保存的修改对之后开始的任务生效，正在运行的任务继续使用启动时的配置。", "A run is active. Saved changes apply to runs started afterwards; the active run keeps the configuration it started with.") : sdk.T("可以现在保存，当前任务结束后自动生效。", "Save now. Changes take effect automatically when the current run ends.") }),
           !quick && config.writable && duplicates.size > 0 && /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "model-duplicates", role: "status", children: [
             /* @__PURE__ */ jsxRuntime.jsxs("span", { children: [
               sdk.T("发现地址和密钥完全相同的重复服务商：", "Duplicate providers with the same URL and key: "),
@@ -1427,7 +1428,7 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
                   sdk.T("配置文件", "Config file"),
                   config.format ? " · " + config.format : ""
                 ] }),
-                /* @__PURE__ */ jsxRuntime.jsx("p", { children: sdk.T("模型和服务商直接保存在 GA 的 mykey.py，保存后立即生效。", "Models and providers are saved directly to GA mykey.py and apply immediately.") }),
+                /* @__PURE__ */ jsxRuntime.jsx("p", { children: sdk.T("模型和服务商直接保存在 GA 的 mykey.py，新任务使用保存后的配置。", "Models and providers are saved directly to GA mykey.py and apply to new runs.") }),
                 /* @__PURE__ */ jsxRuntime.jsx("code", { children: config.source || sdk.T("当前运行配置", "Current runtime configuration") })
               ] })
             ] }),

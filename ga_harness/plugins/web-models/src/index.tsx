@@ -11,7 +11,10 @@ import { endpoint, sections as modelSections, readonlyText, sectionKey, provider
 
 type Edit = { kind: 'model' | 'provider' | 'mixin'; id?: string; serial: number };
 export function Models({ api }: { api: PluginAPI }) {
-  const { state, changing } = useHost(), { busy, working, run } = useOperation(api, !!state.parallel_runs);
+  const { state, changing } = useHost(), { busy, working, run } = useOperation(api, true);
+  const savedNotice = (result: ModelResult['state']) => api.notice(result.running && !result.parallel_runs
+    ? T('\u914d\u7f6e\u5df2\u4fdd\u5b58\uff0c\u5f53\u524d\u4efb\u52a1\u7ed3\u675f\u540e\u81ea\u52a8\u751f\u6548', 'Configuration saved. It will apply when this task finishes.')
+    : T('\u914d\u7f6e\u5df2\u4fdd\u5b58\u5e76\u751f\u6548', 'Configuration saved and applied'));
   const [config, setConfig] = useState<ModelConfig | null>(null), [error, setError] = useState('');
   const [query, setQuery] = useState(''), [section, setSection] = useState('');
   const [edit, setEdit] = useState<Edit>({ kind: 'provider', serial: 0 }), [detail, setDetail] = useState(false);
@@ -80,7 +83,7 @@ export function Models({ api }: { api: PluginAPI }) {
     return run(async () => {
       const next = await api.host.post<ModelResult>('/api/models/config', { action, revision: config.revision, key, ...(values ? { values } : {}) });
       setConfig(next.config); api.setState(next.state);
-      api.notice(T('\u914d\u7f6e\u5df2\u4fdd\u5b58\u5e76\u751f\u6548', 'Configuration saved and applied'));
+      savedNotice(next.state);
     }, setError);
   };
   const clearModels = async (provider: string) => {
@@ -134,7 +137,7 @@ export function Models({ api }: { api: PluginAPI }) {
         setSection(nextSection);
         select('model', saved?.key || next.config.entries.find(item => !nextSection || sectionKey(item) === nextSection)?.key, !!saved);
       }
-      api.notice(T('\u914d\u7f6e\u5df2\u4fdd\u5b58\u5e76\u751f\u6548', 'Configuration saved and applied'));
+      savedNotice(next.state);
     }, setError);
   };
   const revealKey = async (source: { provider?: string; key?: string }) => (await api.host.post<{ apikey: string }>('/api/models/secret', source)).apikey || '';
@@ -211,7 +214,7 @@ export function Models({ api }: { api: PluginAPI }) {
           {state.running && <p className="model-help model-running">{state.parallel_runs
             // Each run owns a worker that loaded its model at start; saving rewrites mykey.py for later runs only.
             ? T('\u4efb\u52a1\u8fd0\u884c\u4e2d\uff1a\u4fdd\u5b58\u7684\u4fee\u6539\u5bf9\u4e4b\u540e\u5f00\u59cb\u7684\u4efb\u52a1\u751f\u6548\uff0c\u6b63\u5728\u8fd0\u884c\u7684\u4efb\u52a1\u7ee7\u7eed\u4f7f\u7528\u542f\u52a8\u65f6\u7684\u914d\u7f6e\u3002', 'A run is active. Saved changes apply to runs started afterwards; the active run keeps the configuration it started with.')
-            : T('\u4efb\u52a1\u8fd0\u884c\u4e2d\uff0c\u53ef\u67e5\u770b\u914d\u7f6e\uff0c\u7ed3\u675f\u540e\u53ef\u7f16\u8f91\u3002', 'A run is active. You can browse; editing is available when it finishes.')}</p>}
+            : T('\u53ef\u4ee5\u73b0\u5728\u4fdd\u5b58\uff0c\u5f53\u524d\u4efb\u52a1\u7ed3\u675f\u540e\u81ea\u52a8\u751f\u6548\u3002', 'Save now. Changes take effect automatically when the current run ends.')}</p>}
           {!quick && config.writable && duplicates.size > 0 && <div className="model-duplicates" role="status">
             <span>{T('\u53d1\u73b0\u5730\u5740\u548c\u5bc6\u94a5\u5b8c\u5168\u76f8\u540c\u7684\u91cd\u590d\u670d\u52a1\u5546\uff1a', 'Duplicate providers with the same URL and key: ')}{[...duplicates].map(([into, ids]) => [into, ...ids].map(id => names.get(id) || id).join(' = ')).join('\uff1b')}</span>
             <button type="button" className="secondary" disabled={locked} onClick={() => { void mergeDuplicates(); }}>{T('\u4e00\u952e\u5408\u5e76', 'Merge')}</button>
@@ -239,7 +242,7 @@ export function Models({ api }: { api: PluginAPI }) {
                     onClick={() => { if (edit.id !== item.id || !detail) choose('provider', item.id); }}><strong>{names.get(item.id)}</strong><small>{endpoint(item.values.apibase)}</small><small>{config.entries.filter(model => model.provider === item.id).length} {T('\u4e2a\u6a21\u578b', 'models')}</small></button>)}
                 {!(isModel ? entries.length : isMixin ? mixins.length : providers.length) && <p className="model-empty">{query ? T('没有匹配项，试试其他关键词。', 'No matches. Try another search.') : isModel ? T('还没有模型，点击上方新增。', 'No models yet. Add one above.') : isMixin ? T('还没有故障转移组，添加首选和备选模型以自动切换。', 'No failover groups yet. Add primary and fallback models for automatic switching.') : T('还没有服务商。新增后可在多个模型间共用地址和密钥。', 'No providers yet. Add one to share a URL and key across models.')}</p>}
               </div>
-              <details className="model-source"><summary>{T('\u914d\u7f6e\u6587\u4ef6', 'Config file')}{config.format ? ' \u00b7 ' + config.format : ''}</summary><p>{T('\u6a21\u578b\u548c\u670d\u52a1\u5546\u76f4\u63a5\u4fdd\u5b58\u5728 GA \u7684 mykey.py\uff0c\u4fdd\u5b58\u540e\u7acb\u5373\u751f\u6548\u3002', 'Models and providers are saved directly to GA mykey.py and apply immediately.')}</p><code>{config.source || T('\u5f53\u524d\u8fd0\u884c\u914d\u7f6e', 'Current runtime configuration')}</code></details>
+              <details className="model-source"><summary>{T('\u914d\u7f6e\u6587\u4ef6', 'Config file')}{config.format ? ' \u00b7 ' + config.format : ''}</summary><p>{T('\u6a21\u578b\u548c\u670d\u52a1\u5546\u76f4\u63a5\u4fdd\u5b58\u5728 GA \u7684 mykey.py\uff0c\u65b0\u4efb\u52a1\u4f7f\u7528\u4fdd\u5b58\u540e\u7684\u914d\u7f6e\u3002', 'Models and providers are saved directly to GA mykey.py and apply to new runs.')}</p><code>{config.source || T('\u5f53\u524d\u8fd0\u884c\u914d\u7f6e', 'Current runtime configuration')}</code></details>
             </aside>
             <section className="model-editor" aria-label={isModel ? T('模型编辑器', 'Model editor') : isMixin ? T('故障转移组编辑器', 'Failover group editor') : T('服务商编辑器', 'Provider editor')} aria-busy={working}>
               <div className="model-editor-head">

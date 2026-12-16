@@ -252,6 +252,36 @@ def test_mykey_crud_preserves_helpers_secrets_and_history(tmp_path, newline):
     assert untouched.encode("utf-8") in mykey.read_bytes()
 
 
+@pytest.mark.parametrize("outcome", ["apply", "rollback", "external"])
+def test_deferred_edits_keep_live_clients_and_coalesce(tmp_path, outcome):
+    store, _, mykey = make_fallback(tmp_path)
+    original = mykey.read_bytes()
+    clients, active = store.agent.llmclients, store.agent.llmclient
+    store.agent.is_running = True
+    config = store.config()
+    for model in ("first", "last"):
+        config = store.change({"action": "save", "key": "native_oai_config_x", "revision": config["revision"],
+                               "values": {"model": model}}, defer_reload=True)
+        assert model.encode() in mykey.read_bytes()
+        assert store.agent.llmclients is clients and store.agent.llmclient is active
+    store.agent.is_running = False
+    if outcome == "apply":
+        store.apply_pending()
+        assert store.agent.llmclients[0].backend.model == "last"
+    else:
+        external = outcome == "external"
+        store.agent.fail_reload = not external
+        expected = original + b"# external edit\n" if external else original
+        if external:
+            mykey.write_bytes(expected)
+        with pytest.raises(RuntimeError, match="changed" if external else "restored"):
+            store.apply_pending()
+        assert mykey.read_bytes() == expected
+        assert store.agent.llmclients is clients and store.agent.llmclient is active
+    # No stale pending operation, including after failures.
+    store.apply_pending()
+
+
 def test_mykey_busy_revision_and_reload_failure_restore_bytes(tmp_path):
     store, _, mykey = make_fallback(tmp_path)
     original = mykey.read_bytes()

@@ -177,22 +177,25 @@ var GAHPlugin_web_sessions = (function(exports, jsxRuntime, react, sdk) {
         return next;
       });
     }, [current]);
+    const selection = react.useRef(null);
     const [target, setTarget] = react.useState(""), wanted = react.useRef("");
     const wantedTarget = react.useRef(null);
     const endSwitch = react.useRef(void 0);
     react.useEffect(() => () => {
-      var _a;
+      var _a, _b;
+      (_a = selection.current) == null ? void 0 : _a.abort();
       wanted.current = "";
       wantedTarget.current = null;
-      (_a = endSwitch.current) == null ? void 0 : _a.call(endSwitch);
+      (_b = endSwitch.current) == null ? void 0 : _b.call(endSwitch);
       endSwitch.current = void 0;
     }, []);
     const openChat = async (session, recent) => {
-      var _a, _b;
+      var _a, _b, _c;
       if (api.signal.aborted) return;
       const key = recent && session.project_id ? `p:${session.project_id}` : "";
       quiet.current = key && key !== current ? key : "";
       if (quiet.current) setToggled((old) => old[key] === void 0 ? { ...old, [key]: false } : old);
+      if (wanted.current === session.id) return;
       const inFlight = !!wanted.current;
       wanted.current = session.id;
       wantedTarget.current = { session, recent };
@@ -201,14 +204,19 @@ var GAHPlugin_web_sessions = (function(exports, jsxRuntime, react, sdk) {
       (_a = endSwitch.current) == null ? void 0 : _a.call(endSwitch);
       endSwitch.current = finish;
       sdk.pages.home();
-      if (inFlight) return;
+      if (inFlight) {
+        if (state.parallel_runs) (_b = selection.current) == null ? void 0 : _b.abort();
+        return;
+      }
       try {
         for (let id = ""; wanted.current && !api.signal.aborted && id !== wanted.current; ) {
           id = wanted.current;
           const picked = wantedTarget.current;
           let selectError = "";
           const ok = await run(async () => {
-            const next = await api.host.post("/api/sessions", { action: "select", id });
+            const controller = selection.current = new AbortController();
+            const next = await api.host.post("/api/sessions", { action: "select", id }, controller.signal);
+            if (controller.signal.aborted || api.signal.aborted || id !== wanted.current) return;
             api.setState(next, true);
             sdk.pages.home();
           }, (message) => {
@@ -227,10 +235,11 @@ var GAHPlugin_web_sessions = (function(exports, jsxRuntime, react, sdk) {
           }
         }
       } finally {
+        selection.current = null;
         wanted.current = "";
         wantedTarget.current = null;
         if (!api.signal.aborted) setTarget("");
-        (_b = endSwitch.current) == null ? void 0 : _b.call(endSwitch);
+        (_c = endSwitch.current) == null ? void 0 : _c.call(endSwitch);
         endSwitch.current = void 0;
       }
     };

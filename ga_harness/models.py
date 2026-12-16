@@ -423,6 +423,7 @@ class Models:
     def __init__(self, agent):
         self.agent = agent
         self.lock = threading.RLock()
+        self._pending_reload = None
 
     def _idle(self):
         q = getattr(self.agent, "task_queue", None)
@@ -968,9 +969,10 @@ class Models:
             raise ValueError("keep at least one model configuration")
         return True
 
-    def change(self, body):
+    def change(self, body, *, defer_reload=False):
         with self.lock:
-            self._idle()
+            if not defer_reload:
+                self._idle()
             path, original, data, revision = self._read(logical=False)
             if body.get("revision") != revision:
                 raise RuntimeError("model file changed; reload settings before saving")
@@ -1026,10 +1028,31 @@ class Models:
             if _same_data(before, result):
                 return self.config()  # nothing changed: keep the file and live sessions as they are
             payload = _mykey_source(original, before, result, str(path))
+            # Single-agent runs still own their clients and GA's imported config. Write now,
+            # but don't touch either until the task has released them. Coalesce consecutive
+            # edits against the last loaded file, never rolling back over an external edit.
+            pending = self._pending_reload
+            if pending and (path, original) != pending[:2]:
+                raise RuntimeError("model file changed before reload; wait for the running task to finish")
+            rollback = pending[2] if pending else original
+            affects_models = affects_models or bool(pending and pending[3])
+            _replace(path, payload)
+            self._pending_reload = (path, payload, rollback, affects_models, expanded)
+            if not defer_reload:
+                self.apply_pending()
+            return self.config()
+
+    def apply_pending(self):
+        with self.lock:
+            if not self._pending_reload:
+                return
+            path, payload, original, affects_models, expanded = self._pending_reload
+            self._pending_reload = None
+            if path.read_bytes() != payload:
+                raise RuntimeError("model file changed before reload; reload settings before saving")
             agent = self.agent
             old = agent.llmclients, agent.llmclient, getattr(agent, "llm_no", 0)
             try:
-                _replace(path, payload)
                 llmconfig.refresh_mykey()
                 if affects_models:
                     agent.load_llm_sessions()
@@ -1040,14 +1063,14 @@ class Models:
                         if not any(c.backend.name == wanted and c.backend.model == item["model"] for c in agent.llmclients):
                             raise RuntimeError()
             except Exception:
-                _replace(path, original)
+                if path.read_bytes() == payload:
+                    _replace(path, original)
                 llmconfig.refresh_mykey()
                 try:
                     agent.load_llm_sessions()  # also restore GA's configuration cache
                 finally:
                     agent.llmclients, agent.llmclient, agent.llm_no = old
                 raise RuntimeError("model reload failed; previous file and active model were restored") from None
-            return self.config()
 
     def _model_save(self, data, key, body):
         if key in data and not _supported(key, data[key]):

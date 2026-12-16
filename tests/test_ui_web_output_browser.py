@@ -826,6 +826,44 @@ def test_switch_preview_only_shows_the_latest_target(output_app, browser, proces
         page.close()
 
 
+def test_parallel_switch_does_not_wait_for_stale_selection(output_app, browser):
+    from types import SimpleNamespace
+
+    fe, _, base = output_app
+    fe.sessions.parallel = True
+    fe.runs = SimpleNamespace(active_for=lambda sid: None, listing=lambda: [])
+    default = fe.sessions.current()["id"]
+    for name in ("slow", "latest"):
+        messages = [{"role": "user", "status": "done", "text": name + " question"}]
+        assert fe.sessions.insert(name, title="Open " + name, messages=messages, state={}, updated=time.time())
+
+    page = browser.new_page(viewport={"width": 1280, "height": 800})
+    page.set_default_timeout(5000)
+    # Keep the first fetch pending until the host actually cancels its signal.
+    page.add_init_script("""const send = window.fetch.bind(window);
+        window.fetch = async (...args) => {
+            if (String(args[0]).includes('/api/sessions') && JSON.parse(args[1].body).id === 'slow') {
+                window.waiting = true;
+                await new Promise((resolve, reject) => args[1].signal.addEventListener('abort', () => {
+                    window.cancelled = true;
+                    reject(new DOMException('cancelled', 'AbortError'));
+                }));
+            }
+            return send(...args);
+        };""")
+    try:
+        page.goto(base)
+        page.locator(".gah-sess-open").filter(has_text="Open slow").first.click()
+        page.wait_for_function("window.waiting")
+        page.locator(".gah-sess-open").filter(has_text="Open latest").first.click()
+        page.locator("#scroll:visible").get_by_text("latest question", exact=True).last.wait_for()
+        assert page.evaluate("window.cancelled")
+        assert fe.sessions.current()["id"] == default
+        assert not page.locator(".gah-session-loading").count()
+    finally:
+        page.close()
+
+
 def test_history_stream_keeps_reader_position_and_live_navigation(output_app, browser):
     _, _, base = output_app
     page = browser.new_page(viewport={"width": 1100, "height": 560})

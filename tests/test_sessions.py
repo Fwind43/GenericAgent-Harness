@@ -208,6 +208,34 @@ def test_sessions_unread_tracking(tmp_path, monkeypatch):
         assert {"session_listing", "session_lookup"} <= {r[1] for r in db.execute("PRAGMA index_list(sessions)")}
 
 
+def test_page_navigation_keeps_default_and_host_history_isolated(tmp_path):
+    raw = agent()
+    store = Sessions(raw, tmp_path / "sessions.db")
+    default = store.current()["id"]
+    raw.history = ["host history"]
+    store.parallel = True
+    store.view(default)
+    first = store.change("new")["id"]
+    second = store.change("new")["id"]
+    assert store.change("select", first)["id"] == first
+    assert raw.history == ["host history"]
+    store.view()
+    assert store.current()["id"] == default
+
+    # Deleting the page's selection must not move the default even if another
+    # conversation is the best fallback for this page.
+    store.view(first)
+    store.change("pin", second)
+    assert store.change("delete", first)["id"] == second
+    store.view()
+    assert store.current()["id"] == default
+    store.view(second)
+    assert store.change("delete", default)["id"] == second
+    store.view()
+    assert store.current()["id"] == second
+    assert raw.history == ["host history"]
+
+
 def test_light_reads_use_covering_index(tmp_path, monkeypatch):
     store = Sessions(agent(), tmp_path / "sessions.db")
     sid = store.current()["id"]

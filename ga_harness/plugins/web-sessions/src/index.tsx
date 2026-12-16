@@ -156,31 +156,37 @@ export function Sessions({ api }: { api: PluginAPI }) {
     if (!keep) setToggled(old => { const next = { ...old }; delete next[current]; return next; });
   }, [current]);
   // Switching chats is optimistic: the clicked row is highlighted at once and the list stays
-  // clickable while the request is in flight. Clicks made meanwhile are not dropped; the
-  // newest one is opened as soon as the request in flight returns.
+  // clickable. Page-local selects can be cancelled; legacy host-wide writes must stay ordered.
+  const selection = useRef<AbortController | null>(null);
   const [target, setTarget] = useState(''), wanted = useRef('');
   const wantedTarget = useRef<{ session: Session; recent: boolean } | null>(null);
   const endSwitch = useRef<(() => void) | undefined>(undefined);
-  useEffect(() => () => { wanted.current = ''; wantedTarget.current = null; endSwitch.current?.(); endSwitch.current = undefined; }, []);
+  useEffect(() => () => { selection.current?.abort(); wanted.current = ''; wantedTarget.current = null; endSwitch.current?.(); endSwitch.current = undefined; }, []);
   const openChat = async (session: Session, recent: boolean) => {
     if (api.signal.aborted) return;
     const key = recent && session.project_id ? `p:${session.project_id}` : '';
     quiet.current = key && key !== current ? key : '';
     if (quiet.current) setToggled(old => old[key] === undefined ? { ...old, [key]: false } : old);
+    if (wanted.current === session.id) return;
     const inFlight = !!wanted.current;
     wanted.current = session.id; wantedTarget.current = { session, recent }; setTarget(session.id);
     // Keep one continuous transition across queued clicks, always naming the latest target.
     const finish = api.beginSessionSwitch(session);
     endSwitch.current?.(); endSwitch.current = finish;
     pages.home();
-    if (inFlight) return;
+    if (inFlight) {
+      if (state.parallel_runs) selection.current?.abort();
+      return;
+    }
     try {
       for (let id = ''; wanted.current && !api.signal.aborted && id !== wanted.current;) {
         id = wanted.current;
         const picked = wantedTarget.current;
         let selectError = '';
         const ok = await run(async () => {
-          const next = await api.host.post<HostState>('/api/sessions', { action: 'select', id });
+          const controller = selection.current = new AbortController();
+          const next = await api.host.post<HostState>('/api/sessions', { action: 'select', id }, controller.signal);
+          if (controller.signal.aborted || api.signal.aborted || id !== wanted.current) return;
           api.setState(next, true);
           pages.home();
         }, message => { selectError = message; });
@@ -198,7 +204,7 @@ export function Sessions({ api }: { api: PluginAPI }) {
         }
       }
     } finally {
-      wanted.current = ''; wantedTarget.current = null; if (!api.signal.aborted) setTarget('');
+      selection.current = null; wanted.current = ''; wantedTarget.current = null; if (!api.signal.aborted) setTarget('');
       endSwitch.current?.(); endSwitch.current = undefined;
     }
   };

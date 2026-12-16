@@ -81,7 +81,8 @@ export class PluginRuntime {
       },
       get: (path = '') => request(`/api/p/${m.name}/${path.replace(/^\/+/, '')}`, undefined, controller.signal),
       post: (path = '', body = {}) => request(`/api/p/${m.name}/${path.replace(/^\/+/, '')}`, body, controller.signal),
-      host: { get: path => request(path, undefined, controller.signal), post: (path, body = {}) => request(path, body, controller.signal) },
+      host: { get: path => request(path, undefined, controller.signal), post: (path, body = {}, signal) =>
+        request(path, body, signal ? AbortSignal.any([controller.signal, signal]) : controller.signal) },
       on: (kind, fn) => own(host.on('plugin', guard<{ plugin: string; kind: string; data: unknown }>(event => {
         if (event.plugin === m.name && event.kind === kind) guard(fn)(event.data);
       }))),

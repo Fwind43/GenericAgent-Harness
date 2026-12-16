@@ -38,7 +38,7 @@ export interface PluginAPI {
   every(ms: number, fn: () => void): Cleanup;
   el(tag: string, className?: string, text?: string): HTMLElement;
   h(tag: string, props?: Record<string, unknown> | null, ...children: DomChild[]): HTMLElement;
-  host: { get<T = unknown>(path: string): Promise<T>; post<T = unknown>(path: string, body?: unknown): Promise<T> };
+  host: { get<T = unknown>(path: string): Promise<T>; post<T = unknown>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> };
   /** Typed slots rendered inside the host's React tree: replace, wrap or take over host UI, or define slots for other plugins. */
   readonly slots: SlotsAPI;
 }

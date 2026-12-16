@@ -326,6 +326,7 @@ export class HostStore {
         }, true);
       });
       listen<Usage>('usage', usage => this.last(m => ({ ...m, usage }), true));
+      listen<{ text: string }>('notice', data => this.notice(data.text));
       listen<{ status: Message['status']; error?: string }>('done', data => {
         this.last(m => ({ ...m, status: data.status, error: data.error }), true);
         this.setState({ ...this.snapshot.state, running: false }); this.emit('done', data);

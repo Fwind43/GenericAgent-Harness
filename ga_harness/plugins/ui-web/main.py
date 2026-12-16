@@ -806,6 +806,14 @@ class WebFrontend:
                     return None
             return f"{self._epoch}-{self._seq}"
 
+    def _model_catalog(self, state):
+        catalog = self.models.catalog()
+        if state:
+            hit = model_keys.find(self.models.agent.llmclients, state.get("model_key"), state.get("model"))
+            if hit:
+                catalog["current"] = hit[0]
+        return catalog
+
     def snapshot(self, selected_row=None):
         # selected_row: the fully decoded current session a caller just got from the store
         # (session switch). Reused only while it is still the stored row, to skip a second parse.
@@ -841,16 +849,17 @@ class WebFrontend:
                     data["runs"] = [dict(run, seq=live["seq"]) if run["id"] == live["run_id"] else run
                                     for run in data["runs"]]
         if self.models:
-            data["models"] = self.models.catalog()
+            data["models"] = self._model_catalog(selected_state)
         data["plugins_enabled"] = self.plugins is not None
         if self.bound_port:
             data["local"] = {"url": self.url, "host": self.host, "port": self.bound_port}
         agent = self.ctx.get("ga.agent")
         if self.sessions and agent is not None:
-            data["effort"] = {"current": getattr(agent, "gah_reasoning_effort", None), "options": list(EFFORTS)}
-        pending = self.queued.get(data.get("session_id", ""))
+            effort = (selected_state or {}).get("effort", getattr(agent, "gah_reasoning_effort", None))
+            data["effort"] = {"current": effort, "options": list(EFFORTS)}
+        pending = self._resolved_picks(self.queued.get(data.get("session_id", "")))
         if pending:
-            data["queued"] = dict(pending)
+            data["queued"] = pending
         if self.sessions and self.runs:
             data["presets"] = presets.catalog(((selected_state if self.runs else None) or {}).get("preset"))
         # Messages decoded from the DB or copied from the live run are already private to this
@@ -1050,17 +1059,21 @@ class WebFrontend:
             return 400, {"error": "unknown reasoning effort"}
         with self.lock:
             busy = self._busy_session()
-            if busy is not None:
-                return self._queue(busy, "effort", value, getattr(agent, "gah_reasoning_effort", None))
             old = getattr(agent, "gah_reasoning_effort", None)
-            agent.gah_reasoning_effort = value
+            if busy is not None:
+                state = self.sessions.state_of(busy) if self.runs else None
+                return self._queue(busy, "effort", value, (state or {}).get("effort", old))
+            if not self.runs:
+                agent.gah_reasoning_effort = value
             try:
                 self.sessions.remember(effort=value)
             except RuntimeError as e:
-                agent.gah_reasoning_effort = old
+                if not self.runs:
+                    agent.gah_reasoning_effort = old
                 return 409, {"error": str(e)}
             except Exception:
-                agent.gah_reasoning_effort = old
+                if not self.runs:
+                    agent.gah_reasoning_effort = old
                 return 503, {"error": "session could not be saved"}
             snap = self.snapshot()
             self._broadcast("snapshot", snap)
@@ -1081,6 +1094,10 @@ class WebFrontend:
         pending = self.queued.setdefault(sid, {})
         if value == current:
             pending.pop(key, None)
+        elif key == "model":
+            # Configuration changes can reorder the catalog before this run ends.
+            client = self.models.agent.llmclients[value]
+            pending[key] = (model_keys.key_of(client), model_keys.name_of(client))
         else:
             pending[key] = value
         if not pending:
@@ -1089,12 +1106,22 @@ class WebFrontend:
         self._broadcast("snapshot", snap)
         return 200, snap
 
+    def _resolved_picks(self, pending):
+        picks = dict(pending or {})
+        if "model" in picks:
+            key, name = picks.pop("model")
+            # Never fall back to a different model with the same name after deletion.
+            hit = model_keys.find(self.models.agent.llmclients, key, None if key else name)
+            if hit:
+                picks["model"] = hit[0]
+        return picks
+
     def _apply_queued(self, sid):
         """Apply picks queued for ``sid`` once its run has ended."""
         if sid is None:
             return
         with self.lock:
-            pending = self.queued.pop(sid, None)
+            pending = self._resolved_picks(self.queued.pop(sid, None))
             if not pending:
                 return
             try:
@@ -1108,11 +1135,8 @@ class WebFrontend:
                     return
                 values = {}
                 if "model" in pending:
-                    agent = self.ctx.get("ga.agent")
-                    clients = getattr(agent, "llmclients", None) or []
-                    i = pending["model"]
-                    if 0 <= i < len(clients) and hasattr(clients[i], "backend"):
-                        values.update(model=model_keys.name_of(clients[i]), model_key=model_keys.key_of(clients[i]))
+                    client = self.models.agent.llmclients[pending["model"]]
+                    values.update(model=model_keys.name_of(client), model_key=model_keys.key_of(client))
                 if "effort" in pending:
                     values["effort"] = pending["effort"]
                 if values:
@@ -1181,20 +1205,26 @@ class WebFrontend:
             return 404, {"error": "model-store is not enabled"}
         with self.lock:
             busy = self._busy_session()
-            if busy is not None:
-                if configure:
-                    return 409, {"error": "wait for the running task to finish"}
+            if not configure and (busy is not None or self.runs):
                 index = body.get("id")
                 try:
-                    catalog = self.models.catalog()
+                    state = self.sessions.state_of(busy) if busy and self.runs else None
+                    catalog = self._model_catalog(state)
                 except Exception:
                     return 503, {"error": "model configuration could not be read"}
                 if type(index) is not int or index not in [x["id"] for x in catalog.get("items", [])]:
                     return 400, {"error": "unknown model"}
-                return self._queue(busy, "model", index, catalog.get("current"))
+                if busy is not None:
+                    return self._queue(busy, "model", index, catalog.get("current"))
             try:
-                settings = self.models.change(body) if configure else None
-                if not configure:
+                # Parallel runs have private worker clients; only the legacy in-process
+                # runner needs to defer reloading the host's model clients.
+                settings = self.models.change(body, defer_reload=self.running) if configure else None
+                if not configure and self.runs:
+                    # Worker selection comes from this session, not the shared host client.
+                    client = self.models.agent.llmclients[index]
+                    self.sessions.remember(model=model_keys.name_of(client), model_key=model_keys.key_of(client))
+                elif not configure:
                     previous = self.models.catalog().get("current")
                     self.models.select(body.get("id"))
                     agent = self.ctx.get("ga.agent")
@@ -1596,6 +1626,12 @@ class WebFrontend:
                 except Exception:
                     self.persistence_error = "会话保存失败，请勿关闭页面；重试切换会话可再次保存"
             self.running = self.aborting = False
+            if self.models:
+                try:
+                    self.models.apply_pending()
+                except Exception:
+                    logging.getLogger(__name__).error("deferred model reload failed")
+                    self._broadcast("notice", {"text": "模型配置重载失败，请重新打开设置检查配置"})
             self._broadcast("done", {"status": status, "error": error})
             if self.sessions:
                 self._broadcast("snapshot", self.snapshot())

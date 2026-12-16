@@ -235,14 +235,18 @@ class Sessions:
                    (sid, title, now, "", "{}", workspace, project_id, parent_id, now))
         return sid
 
-    def _select(self, db, sid, view=True):
-        # The host-wide selection stays "last chat opened anywhere": the default for a new tab
-        # and for callers without a client (CLI, run threads).
-        db.execute("INSERT OR REPLACE INTO meta VALUES ('current', ?)", (sid,))
-        if view and getattr(self._viewer, "sid", None):
+    def _select(self, db, sid, view=True, *, repair_default=False):
+        # Page navigation is request-local. Only unbound callers (CLI / legacy
+        # clients) and deletion of the fallback itself can move the default.
+        bound = getattr(self._viewer, "sid", None)
+        if not bound or repair_default:
+            db.execute("INSERT OR REPLACE INTO meta VALUES ('current', ?)", (sid,))
+        if view and bound:
             self._viewer.sid = sid
-        # Opening a chat reads it.
-        db.execute("UPDATE sessions SET read_at=MAX(read_at,updated,?) WHERE id=?", (time.time(), sid))
+        # Don't rewrite a potentially large state blob just to advance an already-current
+        # read marker. Background writes explicitly reset it, including on equal timestamps.
+        db.execute("UPDATE sessions SET read_at=MAX(updated,?) WHERE id=? AND read_at<updated",
+                   (time.time(), sid))
 
     def _init(self):
         if self._ready:
@@ -884,7 +888,7 @@ class Sessions:
                 if select:
                     self._select(db, sid)
             selected = self.get(sid)
-            if select:
+            if select and not getattr(self._viewer, "sid", None):
                 restore(self.agent, selected["state"])
             return selected
 
@@ -946,17 +950,19 @@ class Sessions:
                     # that must still be repointed, but without moving this client's own view.
                     shown = current["id"] in (sid, *extra)
                     host = db.execute("SELECT value FROM meta WHERE key='current'").fetchone()
-                    if shown or (host and host[0] in (sid, *extra)):
+                    repair = not host or host[0] in (sid, *extra)
+                    if shown or repair:
                         # Fall back to the next existing top-level chat (same project first, in sidebar
                         # order); only create a fresh one when nothing is left.
                         row = db.execute(
                             "SELECT id FROM sessions WHERE deleted=0 AND parent_id='' "
                             "ORDER BY project_id=? DESC,pinned DESC,updated DESC,id LIMIT 1",
                             (current["project_id"],)).fetchone()
-                        self._select(db, row[0] if row else self._new(db, *fallback), view=shown)
+                        self._select(db, row[0] if row else self._new(db, *fallback),
+                                     view=shown, repair_default=repair)
                 else:
                     self._select(db, sid)
             selected = self.current(tail=tail)
-            if selected["id"] != current["id"]:
+            if selected["id"] != current["id"] and not getattr(self._viewer, "sid", None):
                 restore(self.agent, selected["state"])
             return selected
