@@ -1,6 +1,6 @@
 import type { Attachment } from '../types';
 import { viewHeaders } from '../api';
-import { useState } from 'react';
+import { useState, type SyntheticEvent } from 'react';
 import { T } from '../i18n';
 import { Lightbox, plainClick } from './Lightbox';
 import type { LightboxImage } from './Lightbox';
@@ -51,6 +51,11 @@ export function PendingStrip({ items, onRemove }: { items: Pending[]; onRemove: 
   </div>;
 }
 
+// Keep the thumbnail's space through the initial scroll-to-bottom, even on a cache hit.
+function revealThumbnail({ currentTarget }: SyntheticEvent<HTMLImageElement>) {
+  requestAnimationFrame(() => { currentTarget.dataset.ready = ''; });
+}
+
 export function MessageAttachments({ items }: { items?: Attachment[] }) {
   const [open, setOpen] = useState<number | null>(null);
   if (!items?.length) return null;
@@ -61,7 +66,8 @@ export function MessageAttachments({ items }: { items?: Attachment[] }) {
   return <div className="gah-msg-attach">{items.map((a, i) => a.image
     ? <a key={i} href={a.url} className="gah-msg-img" title={a.name}
         onClick={event => { if (!plainClick(event)) return; event.preventDefault(); setOpen(images.indexOf(a)); }}>
-        <img src={a.url} alt={a.name} loading="lazy" /></a>
+        <img key={a.url} src={a.url} alt={a.name} loading="lazy" decoding="async"
+          onLoad={revealThumbnail} onError={revealThumbnail} /></a>
     : <a key={i} href={a.url} download={a.name} className="gah-msg-file" title={a.name}><span>📄</span><span className="gah-attach-name">{a.name}<small>{size(a.size)}</small></span></a>)}
     {open !== null && <Lightbox images={images.map(a => ({ url: a.url, name: a.name }))} start={open} onClose={() => setOpen(null)} />}
   </div>;

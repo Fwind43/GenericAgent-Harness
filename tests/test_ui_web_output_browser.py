@@ -160,6 +160,43 @@ def seeded_messages():
     ]
 
 
+def test_inline_media_loads_only_on_demand(output_app, browser, tmp_path):
+    import wave
+
+    fe, _, base = output_app
+    sound = tmp_path / "sample.wav"
+    with wave.open(str(sound), "wb") as wav:
+        wav.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+        wav.writeframes(bytes(16000))
+    clip = tmp_path / "clip.webm"
+    fe.messages = seeded_messages()
+    fe.messages[-1]["turns"][-1]["reply"] = (
+        f"![clip]({clip.as_uri()})\n\n![sound]({sound.as_uri()})"
+    )
+    page = browser.new_page()
+    requested = []
+    page.on("request", lambda req: requested.append(req.url) if req.url.endswith((clip.name, sound.name)) else None)
+    try:
+        page.goto(base)
+        video = page.locator(".body.md video.md-video")
+        audio = page.locator(".body.md audio.md-audio")
+        for player in (video, audio):
+            pw.expect(player).to_be_visible()
+            pw.expect(player).to_have_js_property("controls", True)
+            pw.expect(player).to_have_attribute("preload", "none")
+            # Resource selection has finished, but the browser is waiting for play().
+            pw.expect(player).to_have_js_property("networkState", 1)  # NETWORK_IDLE
+            assert player.evaluate("p => p.readyState") == 0  # HAVE_NOTHING
+        assert not requested
+        audio.evaluate("p => p.play()")
+        assert requested and all(url.endswith(sound.name) for url in requested)
+        assert audio.evaluate("p => p.duration") == pytest.approx(1)
+        with page.expect_request(lambda req: req.url.endswith(clip.name)):
+            video.evaluate("p => { p.play().catch(() => {}); }")  # No video codec fixture needed.
+    finally:
+        page.close()
+
+
 def shot(page, name):
     target = os.environ.get("GAH_OUTPUT_ARTIFACTS")
     if target:

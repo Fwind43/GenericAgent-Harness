@@ -311,6 +311,7 @@ dialog.gah-lightbox::backdrop{background:rgba(0,0,0,.82);backdrop-filter:blur(2p
 .gah-menu-item .gah-menu-check{flex:none;color:var(--accent)}
 .gah-msg-attach{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px;margin-bottom:6px}
 .gah-msg-img img{display:block;max-width:220px;max-height:220px;border-radius:10px;object-fit:cover}
+.gah-msg-img img:not([data-ready]){width:220px;height:160px;object-fit:contain}
 .gah-msg-file{display:flex;align-items:center;gap:8px;max-width:240px;padding:8px 10px;border:1px solid rgba(0,0,0,.11);border-radius:10px;color:inherit;text-decoration:none;font-size:12px}
 
 /* Message navigation rail (right edge of the chat, vertically centred on the thread) */

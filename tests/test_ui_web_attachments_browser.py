@@ -91,6 +91,51 @@ def open_page(browser, base, viewport=(1280, 900), init_script=None):
     return context, page, pages, errors
 
 
+@pytest.mark.parametrize("attachments", [False, True], ids=["inline", "attachments"])
+def test_long_gallery_loads_near_viewport(output_app, browser, attachments):
+    fe, _, base = output_app
+    if attachments:
+        fe.messages = []
+        for start in range(0, 60, 10):
+            fe.messages.extend(history(*(attachment(f"{i}.png", f"/test-img/{i}.png")
+                                         for i in range(start, start + 10))))
+    else:
+        fe.messages = history()
+        fe.messages[-1]["turns"][-1]["reply"] = "\n\n".join(
+            f"![pic {i}]({base.rstrip('/')}/test-img/{i}.png)" for i in range(60)
+        )
+    page = browser.new_page(viewport={"width": 390 if attachments else 1200, "height": 780})
+    requested = set()
+    body = png(480, 320, (25, 139, 124))
+
+    def serve(route):
+        requested.add(route.request.url.rsplit("/", 1)[-1])
+        route.fulfill(status=200, content_type="image/png", body=body)
+
+    try:
+        page.route("**/test-img/**", serve)
+        page.goto(base)
+        images = page.locator(".gah-msg-img img" if attachments else ".body.md img")
+        pw.expect(images).to_have_count(60)
+        pw.expect(images.last).to_have_attribute("loading", "lazy")
+        pw.expect(images.last).to_have_attribute("decoding", "async")
+        # Wait for the real aspect ratio, not just the placeholder in the viewport.
+        height = round(220 * 320 / 480) if attachments else 320
+        pw.expect(images.last).to_have_js_property("height", height)
+        pw.expect(images.last).to_be_in_viewport()
+        page.wait_for_function("""() => {
+            const s = document.getElementById('scroll');
+            return s.scrollHeight - s.scrollTop - s.clientHeight < 2;
+        }""")
+        assert "59.png" in requested and "0.png" not in requested
+        images.first.evaluate("el => el.scrollIntoView({block: 'center'})")
+        pw.expect(images.first).to_have_js_property("height", height)
+        pw.expect(images.first).to_be_in_viewport()
+        assert "0.png" in requested
+    finally:
+        page.close()
+
+
 def test_sent_image_previews_in_window(output_app, browser):
     fe, _, base = output_app
     fe.messages = history(attachment("red.png", "/test-img/red.png"), attachment("notes.txt", "/test-img/notes.txt", image=False),
@@ -102,6 +147,8 @@ def test_sent_image_previews_in_window(output_app, browser):
         # Keep href for middle/ctrl-click & context menu, but omit target="_blank" (#26).
         assert thumbs.first.get_attribute("href") == "/test-img/red.png"
         assert thumbs.first.get_attribute("target") is None
+        pw.expect(thumbs.first.locator("img")).to_have_attribute("loading", "lazy")
+        pw.expect(thumbs.first.locator("img")).to_have_attribute("decoding", "async")
         thumbs.first.click()
         box = page.locator("dialog.gah-lightbox")
         pw.expect(box).to_be_visible()

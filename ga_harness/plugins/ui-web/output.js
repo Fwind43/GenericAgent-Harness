@@ -395,7 +395,7 @@
       const media = mediaKind(path || raw);
       if (media && (path || allowedURL(raw, true))) {
         const player = make(media, 'md-' + media);
-        player.controls = true; player.preload = 'metadata';
+        player.controls = true; player.preload = 'none';
         if (media === 'video') player.playsInline = true;
         player.src = path ? fileURL(path) : raw;
         player.title = image.title || image.alt || path || raw;
@@ -414,9 +414,19 @@
         } else image.replaceWith(player);
         return;
       }
-      if (path) { image.src = fileURL(path); image.loading = 'lazy'; image.title = image.title || path; }
-      else if (!allowedURL(raw, true)) image.replaceWith(document.createTextNode(image.alt));
-      else { image.loading = 'lazy'; image.referrerPolicy = 'no-referrer'; }
+      if (!path && !allowedURL(raw, true)) {
+        image.replaceWith(document.createTextNode(image.alt));
+        return;
+      }
+      image.loading = 'lazy'; image.decoding = 'async';
+      // Without a size, a whole gallery can fit inside the browser's lazy-load margin.
+      // Release the estimate before paint, after scroll events for the initial bottom pin.
+      image.classList.add('md-img-pending');
+      const reveal = () => requestAnimationFrame(() => image.classList.remove('md-img-pending'));
+      image.addEventListener('load', reveal, { once: true });
+      image.addEventListener('error', reveal, { once: true });
+      if (path) { image.src = fileURL(path); image.title = image.title || path; }
+      else image.referrerPolicy = 'no-referrer';
     });
     node.querySelectorAll('input').forEach(input => { input.type = 'checkbox'; input.disabled = true; });
     node.querySelectorAll('pre').forEach(pre => {

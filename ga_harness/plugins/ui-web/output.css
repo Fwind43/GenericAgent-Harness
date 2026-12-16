@@ -143,6 +143,7 @@ details[open]>summary>.chev{transform:none}
 .md tr:last-child td{border-bottom:0}
 .md th[align=center],.md td[align=center]{text-align:center}.md th[align=right],.md td[align=right]{text-align:right}
 .md img{display:block;max-width:100%;height:auto;border-radius:7px;margin:12px 0}
+.md img.md-img-pending{width:320px;height:240px;object-fit:contain}
 .md-plain{white-space:pre-wrap}
 .md-code pre,.md-table,.tool-body pre{scrollbar-width:thin;scrollbar-color:var(--border) transparent}
 @media(max-width:760px){
