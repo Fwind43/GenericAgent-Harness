@@ -90,6 +90,24 @@ HOST_ASSETS = {
 }
 
 
+def _stat_etag(st):
+    return f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+
+
+def _etag_matches(header, etag, *, weak=True):
+    """Match ``If-None-Match`` (weak comparison, ``*``) or ``If-Range`` (strong comparison)."""
+    if not header or not etag:
+        return False
+    target = etag.removeprefix("W/").strip() if weak else etag.strip()
+    if weak:
+        for raw in header.split(","):
+            token = raw.strip()
+            if token == "*" or token.removeprefix("W/").strip() == target:
+                return True
+        return False
+    return header.strip() == target and not target.startswith("W/")
+
+
 def _fingerprint(body):
     return hashlib.sha256(body).hexdigest()[:24]
 
@@ -198,13 +216,8 @@ class _Handler(BaseHTTPRequestHandler):
         compressed bytes of an unchanging file so repeated loads cost no CPU.
         """
         compressible = ctype.startswith(COMPRESSIBLE)
-        if etag and code == 200 and etag in [t.strip() for t in (self.headers.get("If-None-Match") or "").split(",")]:
-            self.send_response(304)
-            self.send_header("ETag", etag)
-            self.send_header("Cache-Control", cache)
-            if compressible:
-                self.send_header("Vary", "Accept-Encoding")
-            self.end_headers()
+        if etag and code == 200 and _etag_matches(self.headers.get("If-None-Match"), etag):
+            self._send_not_modified(etag, cache, vary="Accept-Encoding" if compressible else None)
             return
         encoded = None
         if compressible and len(body) >= GZIP_MIN and self._accepts_gzip():
@@ -233,6 +246,16 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_not_modified(self, etag, cache, vary=None, extra_headers=None):
+        self.send_response(304)
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", cache)
+        if vary:
+            self.send_header("Vary", vary)
+        for name, value in extra_headers or ():
+            self.send_header(name, value)
+        self.end_headers()
+
     def _json(self, code, obj):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self._send_body(code, body, "application/json; charset=utf-8")
@@ -252,9 +275,9 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send_body(200, body, ctype, cache=cache, etag=f'"{digest}"',
                                    gz_key=(str(path), digest), nosniff=True)
         st = path.stat()
-        etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+        etag = _stat_etag(st)
         cache = IMMUTABLE if immutable else REVALIDATE
-        if etag in [t.strip() for t in (self.headers.get("If-None-Match") or "").split(",")]:
+        if _etag_matches(self.headers.get("If-None-Match"), etag):
             return self._send_body(200, b"", ctype, cache=cache, etag=etag)   # -> 304
         self._send_body(200, Path(path).read_bytes(), ctype, cache=cache, etag=etag,
                         gz_key=(str(path), st.st_mtime_ns, st.st_size), nosniff=True)
@@ -326,7 +349,11 @@ class _Handler(BaseHTTPRequestHandler):
             return self._json(403, {"error": str(e)})
         except LookupError as e:
             return self._json(404, {"error": str(e)})
-        size = target.stat().st_size
+        try:
+            st = target.stat()
+        except OSError as e:
+            return self._json(404, {"error": f"unreadable: {e}"})
+        size = st.st_size
         mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
         if query.get("info", [""])[0]:
             return self._json(200, {"path": str(target), "name": target.name, "size": size,
@@ -340,14 +367,22 @@ class _Handler(BaseHTTPRequestHandler):
         except OSError as e:
             return self._json(404, {"error": f"unreadable: {e}"})
         with fh:
+            st = os.fstat(fh.fileno())
+            size = st.st_size
+            etag = _stat_etag(st)
+            if _etag_matches(self.headers.get("If-None-Match"), etag):
+                self._send_not_modified(etag, REVALIDATE)
+                return
             if not inline and b"\0" not in fh.read(8192):
                 mime = "text/plain; charset=utf-8"     # never render HTML/JS from disk as active content
-            self._stream(fh, size, mime, lambda: self._file_headers(query, target, mime, inline))
+            self._stream(fh, size, mime, lambda: self._file_headers(query, target, mime, inline, etag), etag=etag)
 
-    def _stream(self, fh, size, mime, finish_headers):
+    def _stream(self, fh, size, mime, finish_headers, etag=None):
         """Send ``fh`` (``size`` bytes) honouring a single ``Range``; ``finish_headers`` adds the rest."""
         start, end = 0, size - 1
-        ranged = re.match(r"bytes=(\d*)-(\d*)$", self.headers.get("Range", "").strip())
+        if_range = self.headers.get("If-Range")
+        range_ok = not if_range or _etag_matches(if_range, etag, weak=False)
+        ranged = re.match(r"bytes=(\d*)-(\d*)$", self.headers.get("Range", "").strip()) if range_ok else None
         if ranged and size and (ranged.group(1) or ranged.group(2)):
             a, b = ranged.groups()
             if a:
@@ -381,8 +416,10 @@ class _Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass                                    # players abort ranges while seeking
 
-    def _file_headers(self, query, target, mime, inline):
-        self.send_header("Cache-Control", "no-store")
+    def _file_headers(self, query, target, mime, inline, etag=None):
+        self.send_header("Cache-Control", REVALIDATE)
+        if etag:
+            self.send_header("ETag", etag)
         self.send_header("X-Content-Type-Options", "nosniff")
         if mime != "application/pdf":
             # Opaque origin, no scripts: an SVG or text file opened in a tab cannot reach the API.
@@ -419,22 +456,33 @@ class _Handler(BaseHTTPRequestHandler):
         if mime.startswith("text/") or mime in ("application/javascript", "application/json", "image/svg+xml"):
             mime += "; charset=utf-8" if "charset" not in mime and mime != "image/svg+xml" else ""
         try:
-            size = target.stat().st_size
             fh = target.open("rb")
         except OSError as e:
             return self._json(404, {"error": f"unreadable: {e}"})
 
-        def finish():
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Security-Policy", self.SITE_CSP)
-            self.send_header("Referrer-Policy", "no-referrer")
-            # Sandboxed pages have an opaque (null) origin: module scripts and fetch() of sibling files are
-            # CORS requests. The capability URL already grants these bytes, so any origin may read them.
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.end_headers()
         with fh:
-            self._stream(fh, size, mime, finish)
+            st = os.fstat(fh.fileno())
+            size = st.st_size
+            etag = _stat_etag(st)
+            if _etag_matches(self.headers.get("If-None-Match"), etag):
+                self._send_not_modified(
+                    etag, REVALIDATE,
+                    extra_headers=[("Referrer-Policy", "no-referrer"),
+                                   ("Access-Control-Allow-Origin", "*")],
+                )
+                return
+
+            def finish():
+                self.send_header("Cache-Control", REVALIDATE)
+                self.send_header("ETag", etag)
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Security-Policy", self.SITE_CSP)
+                self.send_header("Referrer-Policy", "no-referrer")
+                # Sandboxed pages have an opaque (null) origin: module scripts and fetch() of sibling files are
+                # CORS requests. The capability URL already grants these bytes, so any origin may read them.
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+            self._stream(fh, size, mime, finish, etag=etag)
 
     def _plugin_route(self, method, path, body):
         name, _, sub = path[len("/api/p/"):].partition("/")
@@ -630,10 +678,17 @@ class _Handler(BaseHTTPRequestHandler):
             found = uploads.locate(path.removeprefix("/api/upload/"))
             if found is None:
                 return self._json(404, {"error": "not found"})
+            try:
+                st = found.stat()
+            except OSError:
+                return self._json(404, {"error": "not found"})
             info = uploads.describe(found)
             # Only vision formats render inline; anything else is a download (no HTML/SVG sniffing).
             ctype = info["mime"] if info["image"] else "application/octet-stream"
-            self._bytes(200, found.read_bytes(), ctype)
+            etag = _stat_etag(st)
+            if _etag_matches(self.headers.get("If-None-Match"), etag):
+                return self._send_body(200, b"", ctype, cache=REVALIDATE, etag=etag, nosniff=True)
+            self._send_body(200, found.read_bytes(), ctype, cache=REVALIDATE, etag=etag, nosniff=True)
         else:
             self._json(404, {"error": "not found"})
 

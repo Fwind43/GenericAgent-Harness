@@ -330,3 +330,46 @@ def test_tauri_bridge_respects_prevent_default_and_routes_target_blank(output_ap
         assert len(pages) == 1 and errors == []
     finally:
         context.close()
+
+
+def test_local_image_revalidates_with_304_and_refreshes_on_overwrite(output_app, browser, tmp_path):
+    import os
+
+    fe, _, base = output_app
+    pic = tmp_path / "cached.png"
+    pic.write_bytes(png(64, 48, (220, 40, 40)))
+    fe.messages = history()
+    fe.messages[-1]["turns"][-1]["reply"] = f"![pic]({pic.as_uri()})"
+
+    context = browser.new_context(locale="zh-CN", viewport={"width": 1200, "height": 800})
+    page = context.new_page()
+    responses = []
+    page.on("response", lambda r: responses.append((r.status, r.headers.get("etag"), r.request.all_headers().get("if-none-match")))
+            if "/api/file?" in r.url else None)
+    try:
+        # First load fetches 200 with ETag.
+        page.goto(base)
+        img = page.locator(".body.md img").first
+        pw.expect(img).to_have_js_property("naturalWidth", 64)
+        assert len(responses) == 1
+        first_etag = responses[0][1]
+        assert responses[0][0] == 200 and first_etag
+
+        # Reload sends If-None-Match and reuses cache via 304.
+        responses.clear()
+        page.reload()
+        pw.expect(img).to_have_js_property("naturalWidth", 64)
+        assert len(responses) == 1
+        assert responses[0][0] == 304 and responses[0][1] == first_etag and responses[0][2] == first_etag
+
+        # Overwrite on disk -> reload receives 200 with new image dimensions.
+        pic.write_bytes(png(96, 48, (40, 40, 220)))
+        st = pic.stat()
+        os.utime(pic, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+        responses.clear()
+        page.reload()
+        pw.expect(img).to_have_js_property("naturalWidth", 96)
+        assert len(responses) == 1
+        assert responses[0][0] == 200 and responses[0][1] != first_etag and responses[0][2] == first_etag
+    finally:
+        context.close()

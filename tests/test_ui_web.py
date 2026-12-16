@@ -826,3 +826,116 @@ def test_ui_web_entry_tokens_are_revoked_on_their_own(tmp_path, monkeypatch):
     finally:
         off()
         rt.dispose()
+
+
+def test_ui_web_file_etag_revalidation_and_range(tmp_path):
+    import os
+    from urllib.parse import quote
+    rt, fe, off, base = _start(tmp_path)
+    pic = tmp_path / "pic.png"
+    first = b"\x89PNG\r\n\x1a\nfirst-image-bytes"
+    pic.write_bytes(first)
+    url = base + "api/file?path=" + quote(str(pic), safe="")
+    try:
+        # ?info=1 metadata remains uncached JSON.
+        status, headers, body = _raw(url + "&info=1")
+        assert status == 200 and headers["Cache-Control"] == "no-store" and not headers.get("ETag")
+        assert json.loads(body)["size"] == len(first)
+
+        # First fetch returns 200 with ETag and private, no-cache.
+        status, headers, body = _raw(url)
+        assert status == 200 and body == first
+        assert headers["Cache-Control"] == "private, no-cache"
+        etag = headers["ETag"]
+        assert etag and etag.startswith('"') and etag.endswith('"')
+
+        # Revalidation with matching ETag (exact, proxy-weakened, or list) returns bodiless 304.
+        for inm in (etag, f"W/{etag}", f'"stale", {etag}'):
+            status, headers, body = _raw(url, headers={"If-None-Match": inm})
+            assert status == 304 and body == b""
+            assert headers["ETag"] == etag
+            assert headers["Cache-Control"] == "private, no-cache"
+
+        # Range with matching If-Range returns 206 with ETag and Cache-Control.
+        status, headers, body = _raw(url, headers={"Range": "bytes=0-7", "If-Range": etag})
+        assert status == 206 and body == first[:8]
+        assert headers["ETag"] == etag
+        assert headers["Cache-Control"] == "private, no-cache"
+
+        # Overwrite with same size but newer mtime -> ETag changes, 200 serves fresh bytes.
+        second = b"\x89PNG\r\n\x1a\nOTHER-image-bytes"
+        assert len(second) == len(first)
+        pic.write_bytes(second)
+        st = pic.stat()
+        os.utime(pic, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+
+        status, headers, body = _raw(url, headers={"If-None-Match": etag})
+        assert status == 200 and body == second
+        new_etag = headers["ETag"]
+        assert new_etag != etag
+        assert headers["Cache-Control"] == "private, no-cache"
+
+        # Stale If-Range falls back to full 200 instead of mixing ranges across versions.
+        status, headers, body = _raw(url, headers={"Range": "bytes=0-7", "If-Range": etag})
+        assert status == 200 and body == second and headers["ETag"] == new_etag
+
+        # Auth still runs before ETag checks: revoked/missing token gets 401, never 304.
+        fe.set_token("k" * 32)
+        status, _, _ = _raw(url, headers={"If-None-Match": new_etag})
+        assert status == 401
+        status, headers, body = _raw(url, headers={"X-GAH-Token": "k" * 32, "If-None-Match": new_etag})
+        assert status == 304 and body == b"" and headers["ETag"] == new_etag
+    finally:
+        off()
+        rt.dispose()
+
+
+def test_ui_web_upload_and_site_etag_revalidation(tmp_path, monkeypatch):
+    from ga_harness import uploads
+    monkeypatch.setattr(uploads, "ROOT", tmp_path / "uploads")
+    rt, fe, off, base = _start(tmp_path)
+    try:
+        # /api/upload/<day>/<id>_<name> revalidates via ETag + private, no-cache.
+        payload = b"\x89PNG\r\n\x1a\nupload-v1"
+        req = urllib.request.Request(
+            base + "api/upload",
+            data=payload,
+            headers={"X-File-Name": "shot.png", "Content-Type": "image/png"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as r:
+            uploaded = json.loads(r.read())["file"]
+        up_url = base + uploaded["url"].lstrip("/")
+        status, headers, body = _raw(up_url)
+        assert status == 200 and body == payload
+        assert headers["Cache-Control"] == "private, no-cache"
+        up_etag = headers["ETag"]
+        assert up_etag
+
+        status, headers, body = _raw(up_url, headers={"If-None-Match": up_etag})
+        assert status == 304 and body == b"" and headers["ETag"] == up_etag
+        assert headers["Cache-Control"] == "private, no-cache"
+
+        # /api/site/<cap>/<rel> revalidates and preserves CORS headers on 304.
+        site_dir = tmp_path / "site"
+        site_dir.mkdir()
+        index = site_dir / "index.html"
+        index.write_text("<h1>v1</h1>", encoding="utf-8")
+        site_url = base + fe.web.site(site_dir).lstrip("/") + "index.html"
+        status, headers, body = _raw(site_url)
+        assert status == 200 and body == b"<h1>v1</h1>"
+        assert headers["Cache-Control"] == "private, no-cache"
+        site_etag = headers["ETag"]
+        assert site_etag
+
+        status, headers, body = _raw(site_url, headers={"If-None-Match": site_etag})
+        assert status == 304 and body == b"" and headers["ETag"] == site_etag
+        assert headers["Cache-Control"] == "private, no-cache"
+        assert headers["Access-Control-Allow-Origin"] == "*"
+
+        index.write_text("<h1>v2-updated</h1>", encoding="utf-8")
+        status, headers, body = _raw(site_url, headers={"If-None-Match": site_etag})
+        assert status == 200 and body == b"<h1>v2-updated</h1>" and headers["ETag"] != site_etag
+    finally:
+        off()
+        rt.dispose()
