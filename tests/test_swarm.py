@@ -697,3 +697,35 @@ def test_task_board_thread_lifecycle_and_routes(env):
     assert _wait_until(lambda: len(env.runs.started) > before_runs)
     assert "新选题策划" in env.runs.started[-1]["text"]
     assert "写脚本" in env.runs.started[-1]["text"]
+
+def test_fired_and_off_roster_swarm_chats_are_deleted(env):
+    rpc = env.rpc
+    boss_id = env.boss_id
+    env.ctx.get("swarm.mode").toggle(boss_id, True)
+    rpc({"op": "hire", "session_id": boss_id, "name": "keeper", "role": "stays", "sop": "s"})
+    rpc({"op": "hire", "session_id": boss_id, "name": "leaver", "role": "goes", "sop": "s"})
+    keep_sid = rpc({"op": "send", "session_id": boss_id, "to": "keeper", "message": "hi"})["to_session"]
+    gone_sid = rpc({"op": "send", "session_id": boss_id, "to": "leaver", "message": "hi"})["to_session"]
+    assert _wait_until(lambda: len(env.runs.started) == 2)
+    for run in list(env.runs.started):
+        env.runs.finish(env.ctx, run["id"])
+
+    def alive():
+        return {row["id"] for row in env.sessions.listing()}
+
+    rpc({"op": "fire", "session_id": boss_id, "name": "leaver"})
+    assert _wait_until(lambda: gone_sid not in alive())
+    assert keep_sid in alive()
+
+    # A stray [Swarm] chat under the team that no roster member owns is swept on (re)load;
+    # unrelated child chats are left alone.
+    stray = env.sessions.create(title="[Swarm] ghost · main", workspace=str(env.ws), parent_id=boss_id)
+    other = env.sessions.create(title="side chat", workspace=str(env.ws), parent_id=boss_id)
+    env.ctx.close()
+    ctx2 = FakeCtx(env.ctx.services)
+    swarm_mod.apply(ctx2, {"max_peer_hops": 3, "stall_warn": 10})
+    try:
+        assert _wait_until(lambda: stray["id"] not in alive())
+        assert {keep_sid, other["id"], boss_id} <= alive()
+    finally:
+        ctx2.close()

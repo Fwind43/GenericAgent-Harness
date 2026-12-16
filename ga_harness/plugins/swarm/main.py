@@ -1376,6 +1376,29 @@ def apply(ctx, config):
         return {"ok": True, "name": member["name"], "updated": changed,
                 "model": member.get("model"), "effort": member.get("effort")}
 
+    def _purge_sessions(sids):
+        """Delete the child chats of a dismissed employee once their runs have stopped."""
+        if not sids:
+            return
+
+        def work():
+            pending = list(sids)
+            for _ in range(60):
+                left = []
+                for sid in pending:
+                    try:
+                        sessions.change("delete", sid)
+                    except RuntimeError:
+                        left.append(sid)  # run still winding down; retry
+                    except Exception:
+                        log.debug("swarm: purge %s failed", sid, exc_info=True)
+                pending = left
+                if not pending:
+                    break
+                time.sleep(0.5)
+
+        threading.Thread(target=work, name="swarm-purge", daemon=True).start()
+
     def fire(body):
         sid = _sid(body)
         team, _, _, _ = _require_team(sid, boss_only=True)
@@ -1385,6 +1408,7 @@ def apply(ctx, config):
             if member is None:
                 raise ValueError(f"unknown employee {body.get('name')!r}")
             member["removed"] = True
+            doomed = [slot["session"] for slot in (member.get("threads") or {}).values() if slot.get("session")]
             for slot in (member.get("threads") or {}).values():
                 _clear_inbox(slot)
                 if slot.get("status") == "running" and slot.get("run_id"):
@@ -1401,6 +1425,7 @@ def apply(ctx, config):
                 runs.cancel(rid)
             except Exception:
                 pass
+        _purge_sessions(doomed)
         _publish()
         return {"ok": True, "removed": member["name"]}
 
@@ -2129,7 +2154,34 @@ def apply(ctx, config):
             _wake_from_reflect,
         )
 
+    def _sweep_orphans():
+        """Delete [Swarm] child chats whose employee is no longer on any roster."""
+        listing = getattr(sessions, "listing", None)
+        if not callable(listing):
+            return
+        with lock:
+            owners = set(teams)
+            keep = {
+                slot["session"]
+                for team in teams.values()
+                for m in team["members"].values() if not m.get("removed")
+                for slot in (m.get("threads") or {}).values()
+                if slot.get("session")
+            }
+        try:
+            rows = listing()
+        except Exception:
+            log.debug("swarm: orphan sweep listing failed", exc_info=True)
+            return
+        _purge_sessions([
+            row["id"] for row in rows
+            if row.get("parent_id") in owners
+            and str(row.get("title") or "").startswith("[Swarm]")
+            and row["id"] not in keep
+        ])
+
     store.save()
+    _sweep_orphans()
     ctx.scope.add(runs.register_rpc("swarm", rpc))
     ctx.scope.add(runs.register_worker_plugin("swarm-worker"))
     ctx.scope.add(runs.register_worker_plugin("ga-steer"))
