@@ -54,8 +54,9 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 from ga_harness import model_keys, paths, presets, uploads
-from ga_harness.message_summary import (OUTLINE_TEXT, MessageTail, clip_outline as _clip_outline,
-                                        page_stub as _page_stub, text_digest as _text_digest)
+from ga_harness.message_summary import (OUTLINE_TEXT, MessageTail, accumulate_stats as _accumulate_stats,
+                                        clip_outline as _clip_outline, page_stub as _page_stub,
+                                        text_digest as _text_digest)
 from ga_harness.sessions import EFFORTS, apply_effort
 from ga_harness.startup import progress
 
@@ -319,11 +320,15 @@ def _tail_page(data):
         total = data.get("messages_total", len(items))
         tail = items[-MESSAGES_FULL_TAIL:]
         if total > len(tail):
-            data.update(messages_start=total - len(tail), messages_total=total, messages=tail)
+            start = total - len(tail)
+            if len(items) == total and "history_stats" not in data:
+                data["history_stats"] = _accumulate_stats(items[:start], end=start)
+            data.update(messages_start=start, messages_total=total, messages=tail)
         else:
             # A complete transcript keeps the original snapshot/event shape.
             data.pop("messages_start", None)
             data.pop("messages_total", None)
+            data.pop("history_stats", None)
     return data
 
 
@@ -855,7 +860,10 @@ class WebFrontend:
                     else:
                         selected = self.sessions.current(tail=SNAPSHOT_TAIL)
                     messages, selected_state = selected["messages"], selected["state"]
-                data["messages_total"] = (live or selected).get("messages_total", len(messages))
+                source = live or selected
+                data["messages_total"] = source.get("messages_total", len(messages))
+                if "history_stats" in source:
+                    data["history_stats"] = source["history_stats"]
                 private_messages = True
                 data.update(session_id=selected["id"], messages=messages,
                             running=active is not None, run_id=active["id"] if active else None,

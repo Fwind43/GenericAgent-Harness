@@ -6,14 +6,17 @@ import { fileURLToPath } from 'node:url';
 
 // Compile the real store and request layer; only React/i18n are irrelevant here.
 const built = await build({
-  stdin: { contents: "export { HostStore } from './store'; export { request, REQUEST_TIMEOUT_MS, setViewing, viewing } from './api';", resolveDir: fileURLToPath(new URL('../src/', import.meta.url)) },
+  stdin: {
+    contents: "export { HostStore } from './store'; export { request, REQUEST_TIMEOUT_MS, setViewing, viewing } from './api'; export { sessionStats } from './components/SessionStats';",
+    resolveDir: fileURLToPath(new URL('../src/', import.meta.url)),
+  },
   bundle: true, write: false, platform: 'node', format: 'esm',
   plugins: [{ name: 'ui-stubs', setup(b) {
-    b.onResolve({ filter: /^(react|\.\/i18n)$/ }, args => ({ path: args.path, namespace: 'ui-stubs' }));
-    b.onLoad({ filter: /.*/, namespace: 'ui-stubs' }, () => ({ contents: 'export const useSyncExternalStore = () => {}; export const T = (zh, en) => en; export const errorText = e => String(e);' }));
+    b.onResolve({ filter: /^(react|\.\.?\/i18n)$/ }, args => ({ path: args.path, namespace: 'ui-stubs' }));
+    b.onLoad({ filter: /.*/, namespace: 'ui-stubs' }, () => ({ contents: 'export const useEffect = () => {}; export const useState = v => [typeof v === "function" ? v() : v, () => {}]; export const useSyncExternalStore = () => {}; export const T = (zh, en) => en; export const errorText = e => String(e);' }));
   } }],
 });
-const { HostStore, request, REQUEST_TIMEOUT_MS, setViewing, viewing } = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}`);
+const { HostStore, request, REQUEST_TIMEOUT_MS, setViewing, viewing, sessionStats } = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}`);
 let requests, timers, nextTimer, sources, originals;
 const drain = async () => { for (let i = 0; i < 12; ++i) await Promise.resolve(); };
 const state = (id = 'a', extra = {}) => ({ session_id: id, running: false, parallel_runs: true, messages: [], runs: [], ...extra });
@@ -75,6 +78,59 @@ test('tail snapshots leave holes, retain loaded pages on append and never replac
   assert.deepEqual(rows().slice(191), items.slice(191));
   assert.equal(rows()[0].partial, true);
   assert.equal(rows()[190].partial, true);
+});
+
+test('history_stats preserves full session totals across unloaded holes without double counting once loaded', () => {
+  const store = new HostStore();
+  const makeMsg = i => ({
+    role: 'assistant',
+    text: `m${i}`,
+    turns: [{ turn: 1, llm: { seconds: 4, ttft: 1 }, tools: [{ seconds: 1 }], usage: { input: 100, output: 30, cache_read: 50 } }],
+  });
+  const all = Array.from({ length: 20 }, (_, i) => makeMsg(i));
+  const historyStats = {
+    end: 8, runs: 8, steps: 8, llm: 32, tools: 8, ttft: 8, ttft_n: 8,
+    gen_out: 240, gen_sec: 24, input: 800, output: 240, cached: 400, usage_seen: true,
+  };
+  store.setState(state('a', { messages_start: 8, messages_total: 20, history_stats: historyStats, messages: all.slice(8) }));
+  const snap = store.getSnapshot().state;
+  const full = sessionStats(all);
+  assert.deepEqual(sessionStats(snap.messages, undefined, snap.history_stats), full);
+  // Once all prefix messages are hydrated, history_stats is ignored rather than double counted.
+  assert.deepEqual(sessionStats(all, undefined, snap.history_stats), full);
+  // Switching to another short session clears history_stats.
+  store.setState(state('b', { messages: all.slice(0, 2) }));
+  assert.equal(store.getSnapshot().state.history_stats, undefined);
+});
+
+test('loadEarlierOutlines fetches one chunk at a time from newest missing gap backwards', async () => {
+  const store = new HostStore();
+  const items = Array.from({ length: 120 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', text: String(i) }));
+  store.setState(state('a', { messages_start: 108, messages_total: 120, messages: items.slice(108) }));
+  const stubs = (a, b) => items.slice(a, b).map(m => ({ ...m, partial: true }));
+
+  const first = store.loadEarlierOutlines(40);
+  assert.equal(requests.length, 1);
+  assert.match(requests[0].url, /start=68&end=108.*outlines=1/);
+  await answer(0, { session_id: 'a', start: 68, messages: stubs(68, 108) });
+  assert.equal(await first, true);
+  assert.equal(67 in store.getSnapshot().state.messages, false);
+  assert.equal(store.getSnapshot().state.messages[68].text, '68');
+
+  const second = store.loadEarlierOutlines(40);
+  assert.equal(requests.length, 2);
+  assert.match(requests[1].url, /start=28&end=68.*outlines=1/);
+  await answer(1, { session_id: 'a', start: 28, messages: stubs(28, 68) });
+  assert.equal(await second, true);
+
+  const third = store.loadEarlierOutlines(40);
+  assert.equal(requests.length, 3);
+  assert.match(requests[2].url, /start=0&end=28.*outlines=1/);
+  await answer(2, { session_id: 'a', start: 0, messages: stubs(0, 28) });
+  assert.equal(await third, true);
+
+  assert.equal(await store.loadEarlierOutlines(40), false);
+  assert.equal(requests.length, 3);
 });
 
 test('history retries failed pages, shares requests and preserves loaded rows on append', async () => {

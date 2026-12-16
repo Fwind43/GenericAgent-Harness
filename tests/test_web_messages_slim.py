@@ -140,6 +140,9 @@ def test_session_selection_and_events_only_send_the_last_page(tmp_path, monkeypa
             for data in (selected, fe.snapshot(), event):
                 assert (data["messages_start"], data["messages_total"]) == (1000, 1012)
                 assert [x["text"] for x in data["messages"]] == [x["text"] for x in messages[-12:]]
+                assert data["history_stats"]["end"] == 1000
+                assert data["history_stats"]["runs"] == 1000
+                assert data["history_stats"]["steps"] == 1000
         query = {"session_id": [sid], "start": ["14"], "end": ["26"]}
         status, page = fe.message_page(query)
         assert status == 200 and page["total"] == 1012
@@ -194,3 +197,63 @@ def test_session_select_broadcasts_lightweight_event_not_full_snapshot(tmp_path)
     finally:
         off()
         rt.dispose()
+
+
+def test_history_stats_tracks_updates_truncation_and_backfill(tmp_path):
+    from ga_harness.message_summary import MessageTail, accumulate_stats
+    from ga_harness.sessions import Sessions
+    from tests.test_sessions import agent
+
+    def rich_assistant(i, *, llm=4.0, ttft=1.0, tool_sec=0.5, inp=100, out=20, cached=50):
+        return {
+            "role": "assistant",
+            "text": f"reply {i}",
+            "turns": [{
+                "turn": 1,
+                "reply": f"reply {i}",
+                "llm": {"seconds": llm, "ttft": ttft},
+                "tools": [{"name": "t", "seconds": tool_sec}],
+                "usage": {"input": inp, "output": out, "cache_read": cached},
+            }],
+        }
+
+    sessions = Sessions(agent(), tmp_path / "sessions.sqlite3")
+    try:
+        sid = sessions.current()["id"]
+        msgs = []
+        for i in range(16):
+            msgs.append({"role": "user", "text": f"q {i}"})
+            msgs.append(rich_assistant(i))
+        sessions.save(msgs)
+
+        def check_tail():
+            row = sessions.get(sid, tail=MessageTail(12))
+            assert (row["messages_start"], row["messages_total"]) == (len(msgs) - 12, len(msgs))
+            expected = accumulate_stats(msgs[:len(msgs) - 12], end=len(msgs) - 12)
+            assert row["history_stats"] == expected
+
+        check_tail()
+
+        # Incremental append + in-place edit of last message (checkpoint pattern).
+        msgs.append({"role": "user", "text": "q 16"})
+        msgs.append(rich_assistant(16, llm=2.0, ttft=0.5, inp=200, out=40, cached=100))
+        sessions.save(msgs)
+        check_tail()
+
+        msgs[-1] = rich_assistant(16, llm=6.0, ttft=0.5, inp=500, out=80, cached=250)
+        sessions.save(msgs)
+        check_tail()
+
+        # Truncation (rewind / worldline switch).
+        msgs = msgs[:20]
+        sessions.save(msgs)
+        check_tail()
+
+        # Simulate an upgraded pre-existing DB without session_stats: one-time backfill restores it.
+        with sessions._db() as db:
+            db.execute("DELETE FROM session_stats WHERE session_id=?", (sid,))
+        check_tail()
+        with sessions._db() as db:
+            assert db.execute("SELECT msg_count FROM session_stats WHERE session_id=?", (sid,)).fetchone()[0] == 20
+    finally:
+        sessions.close()

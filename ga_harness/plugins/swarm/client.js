@@ -15,6 +15,39 @@
     return [...groups.values()];
   }
   const DEFAULT_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+  function splitAcpModel(value) {
+    if (!value || !value.toLowerCase().startsWith("acp:")) return null;
+    const rest = value.slice(4);
+    const colon = rest.indexOf(":");
+    const agent = (colon < 0 ? rest : rest.slice(0, colon)).trim().toLowerCase();
+    if (!agent) return null;
+    const subModel = colon < 0 ? "" : rest.slice(colon + 1).trim();
+    return { agent, subModel };
+  }
+  const acpOptionCache = /* @__PURE__ */ new Map();
+  const acpOptionFlights = /* @__PURE__ */ new Map();
+  function fetchAcpOptions(api, agent, refresh = false) {
+    if (!refresh) {
+      const cached = acpOptionCache.get(agent);
+      if (cached) return Promise.resolve(cached);
+      const pending = acpOptionFlights.get(agent);
+      if (pending) return pending;
+    }
+    const url = `/api/p/acp-agents/options?agent=${encodeURIComponent(agent)}${refresh ? "&refresh=1" : ""}`;
+    const req = api.host.get(url).then(
+      (data) => {
+        acpOptionCache.set(agent, data);
+        if (acpOptionFlights.get(agent) === req) acpOptionFlights.delete(agent);
+        return data;
+      },
+      (err) => {
+        if (acpOptionFlights.get(agent) === req) acpOptionFlights.delete(agent);
+        throw err;
+      }
+    );
+    acpOptionFlights.set(agent, req);
+    return req;
+  }
   const SwarmIcon = () => /* @__PURE__ */ jsxRuntime.jsxs("svg", { className: "gah-sw-icon", viewBox: "0 0 16 16", width: "14", height: "14", "aria-hidden": "true", fill: "none", stroke: "currentColor", strokeWidth: "1.4", children: [
     /* @__PURE__ */ jsxRuntime.jsx("circle", { cx: "8", cy: "3.2", r: "1.7" }),
     /* @__PURE__ */ jsxRuntime.jsx("circle", { cx: "3.2", cy: "12", r: "1.7" }),
@@ -1409,6 +1442,11 @@
   function RosterPanel({ view, state, busy, api, post, openSession }) {
     var _a, _b, _c, _d, _e, _f;
     const [catalog, setCatalog] = react.useState(null);
+    const [acpOptions, setAcpOptions] = react.useState(() => {
+      const init = {};
+      for (const [k, data] of acpOptionCache) init[k] = { status: "ready", data };
+      return init;
+    });
     react.useEffect(() => {
       let alive = true;
       api.post("models", { session_id: view.id }).then((res) => {
@@ -1419,6 +1457,37 @@
         alive = false;
       };
     }, [api, view.id]);
+    const activeAcpKey = react.useMemo(() => {
+      const available = new Set(((catalog == null ? void 0 : catalog.acp_agents) || []).filter((a) => a.available).map((a) => a.name));
+      if (!available.size) return "";
+      const ids = /* @__PURE__ */ new Set();
+      for (const m of view.members) {
+        const parsed = splitAcpModel(m.model);
+        if (parsed && available.has(parsed.agent)) ids.add(parsed.agent);
+      }
+      return [...ids].sort().join(",");
+    }, [view.members, catalog == null ? void 0 : catalog.acp_agents]);
+    const loadAgentOptions = react.useCallback((agent, refresh = false) => {
+      setAcpOptions((prev) => {
+        var _a2, _b2, _c2;
+        if (!refresh && (((_a2 = prev[agent]) == null ? void 0 : _a2.status) === "ready" || ((_b2 = prev[agent]) == null ? void 0 : _b2.status) === "loading")) return prev;
+        return { ...prev, [agent]: { status: "loading", data: (_c2 = prev[agent]) == null ? void 0 : _c2.data } };
+      });
+      fetchAcpOptions(api, agent, refresh).then((data) => {
+        setAcpOptions((prev) => ({ ...prev, [agent]: { status: "ready", data } }));
+      }).catch((err) => {
+        setAcpOptions((prev) => {
+          var _a2;
+          return { ...prev, [agent]: { status: "error", data: (_a2 = prev[agent]) == null ? void 0 : _a2.data, error: sdk.errorText(err) } };
+        });
+      });
+    }, [api]);
+    react.useEffect(() => {
+      if (!activeAcpKey) return;
+      for (const agent of activeAcpKey.split(",")) {
+        if (agent) loadAgentOptions(agent);
+      }
+    }, [activeAcpKey, loadAgentOptions]);
     const baseEfforts = ((_a = catalog == null ? void 0 : catalog.efforts) == null ? void 0 : _a.length) ? catalog.efforts : ((_c = (_b = state.effort) == null ? void 0 : _b.options) == null ? void 0 : _c.length) ? state.effort.options : DEFAULT_EFFORTS;
     const bossModelItem = view.me === "boss" ? (_e = (_d = state.models) == null ? void 0 : _d.items) == null ? void 0 : _e.find((it) => {
       var _a2;
@@ -1457,10 +1526,23 @@
         /* @__PURE__ */ jsxRuntime.jsx("b", { children: sdk.T("老板还没有招募员工", "No employees hired yet") }),
         /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("直接告诉老板你的目标，老板会根据需要自行招募员工并分工。", "Tell the Boss your goal and they will hire employees as needed.") })
       ] }) : /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-roster-list", children: view.members.map((m) => {
+        var _a2, _b2, _c2, _d2, _e2, _f2, _g, _h;
         const currentModel = m.model_key || m.model || "";
+        const acp = splitAcpModel(m.model);
+        const selectValue = acp ? `acp:${acp.agent}` : currentModel;
         const availableAcp = ((catalog == null ? void 0 : catalog.acp_agents) || []).filter((a) => a.available);
-        const knownModel = !currentModel || Boolean(catalog == null ? void 0 : catalog.models.some((r) => (r.key || r.name) === currentModel)) || availableAcp.some((a) => a.model === currentModel);
-        const effortOptions = m.effort && !baseEfforts.includes(m.effort) ? [...baseEfforts, m.effort] : baseEfforts;
+        const acpRow = acp ? ((catalog == null ? void 0 : catalog.acp_agents) || []).find((a) => a.name === acp.agent) : void 0;
+        const acpEntry = acp ? acpOptions[acp.agent] : void 0;
+        const rawAcpChoices = ((_c2 = (_b2 = (_a2 = acpEntry == null ? void 0 : acpEntry.data) == null ? void 0 : _a2.model) == null ? void 0 : _b2.options) == null ? void 0 : _c2.length) ? acpEntry.data.model.options : ((acpRow == null ? void 0 : acpRow.models) || []).map((v) => ({ value: v, name: v }));
+        const acpChoices = (acp == null ? void 0 : acp.subModel) && !rawAcpChoices.some((o) => o.value === acp.subModel) ? [{ value: acp.subModel, name: acp.subModel }, ...rawAcpChoices] : rawAcpChoices;
+        const acpDefaultId = ((_e2 = (_d2 = acpEntry == null ? void 0 : acpEntry.data) == null ? void 0 : _d2.model) == null ? void 0 : _e2.current) || "";
+        const acpDefaultName = acpDefaultId ? ((_f2 = acpChoices.find((o) => o.value === acpDefaultId)) == null ? void 0 : _f2.name) || acpDefaultId : "";
+        const acpLoading = Boolean(acp && (acpEntry == null ? void 0 : acpEntry.status) === "loading" && !acpChoices.length);
+        const acpError = Boolean(acp && (acpEntry == null ? void 0 : acpEntry.status) === "error" && !acpChoices.length);
+        const knownModel = !selectValue || Boolean(catalog == null ? void 0 : catalog.models.some((r) => (r.key || r.name) === selectValue)) || availableAcp.some((a) => a.model === selectValue);
+        const acpEfforts = (((_h = (_g = acpEntry == null ? void 0 : acpEntry.data) == null ? void 0 : _g.effort) == null ? void 0 : _h.options) || []).map((o) => o.value).filter((v) => /^[a-z]{2,12}$/i.test(v));
+        const memberBaseEfforts = acpEfforts.length ? acpEfforts : baseEfforts;
+        const effortOptions = m.effort && !memberBaseEfforts.includes(m.effort) ? [...memberBaseEfforts, m.effort] : memberBaseEfforts;
         const showSummary = Boolean(m.summary && m.summary !== m.role);
         const showSub = showSummary || m.threads.length > 0;
         return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: `gah-sw-card gah-sw-member-row state-${m.status}`, "data-member": m.name, children: [
@@ -1479,14 +1561,14 @@
                 catalog ? /* @__PURE__ */ jsxRuntime.jsxs(
                   "select",
                   {
-                    className: "gah-sw-model-select",
+                    className: `gah-sw-model-select${acp ? " is-acp" : ""}`,
                     "aria-label": sdk.T(`为 ${m.name} 选择模型`, `Model for ${m.name}`),
-                    value: currentModel,
+                    value: selectValue,
                     disabled: busy,
                     onChange: (e) => void post("model", { name: m.name, model: e.target.value }),
                     children: [
                       /* @__PURE__ */ jsxRuntime.jsx("option", { value: "", children: sdk.T("跟随老板模型", "Inherit Boss") }),
-                      !knownModel ? /* @__PURE__ */ jsxRuntime.jsx("option", { value: currentModel, children: m.model || currentModel }) : null,
+                      !knownModel ? /* @__PURE__ */ jsxRuntime.jsx("option", { value: selectValue, children: acp ? acp.agent : m.model || selectValue }) : null,
                       groupModels(catalog.models).map((g, gi) => {
                         const opts = g.rows.map((r) => /* @__PURE__ */ jsxRuntime.jsx(
                           "option",
@@ -1503,6 +1585,39 @@
                     ]
                   }
                 ) : /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-model-tag", children: m.model || sdk.T("默认模型", "Default") }),
+                catalog && acp ? /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
+                  /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-model-div", "aria-hidden": "true" }),
+                  /* @__PURE__ */ jsxRuntime.jsxs(
+                    "select",
+                    {
+                      className: "gah-sw-acp-model-select",
+                      "aria-label": sdk.T(`为 ${m.name} 选择 ${acp.agent} 模型`, `${acp.agent} model for ${m.name}`),
+                      title: acpChoices.length ? sdk.T(`${acp.agent} 模型`, `${acp.agent} model`) : (acpEntry == null ? void 0 : acpEntry.error) || sdk.T(`加载 ${acp.agent} 可用模型`, `Load ${acp.agent} models`),
+                      value: acp.subModel,
+                      disabled: busy || acpLoading,
+                      onChange: (e) => {
+                        const sub = e.target.value;
+                        void post("model", { name: m.name, model: sub ? `acp:${acp.agent}:${sub}` : `acp:${acp.agent}` });
+                      },
+                      children: [
+                        /* @__PURE__ */ jsxRuntime.jsx("option", { value: "", children: acpLoading ? sdk.T("加载模型中…", "Loading…") : acpDefaultName ? sdk.T(`默认: ${acpDefaultName}`, `Default: ${acpDefaultName}`) : sdk.T("模型: 默认", "Model: default") }),
+                        acpChoices.map((opt) => /* @__PURE__ */ jsxRuntime.jsx("option", { value: opt.value, children: opt.name }, opt.value))
+                      ]
+                    }
+                  ),
+                  acpError ? /* @__PURE__ */ jsxRuntime.jsx(
+                    "button",
+                    {
+                      type: "button",
+                      className: "gah-sw-acp-retry",
+                      disabled: busy,
+                      title: (acpEntry == null ? void 0 : acpEntry.error) || sdk.T("重试加载模型", "Retry loading models"),
+                      "aria-label": sdk.T("重试加载模型", "Retry loading models"),
+                      onClick: () => loadAgentOptions(acp.agent, true),
+                      children: "↻"
+                    }
+                  ) : null
+                ] }) : null,
                 /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-model-div", "aria-hidden": "true" }),
                 /* @__PURE__ */ jsxRuntime.jsxs(
                   "select",

@@ -79,8 +79,47 @@ function groupModels(rows: ModelRow[]): Array<{ label: string; rows: ModelRow[] 
   return [...groups.values()];
 }
 type AgentRow = { name: string; model: string; available: boolean; models: string[] };
+type AcpChoice = { value: string; name: string };
+type AcpOption = { id?: string; current?: string; label?: string; options?: AcpChoice[] };
+type AcpOptions = { model?: AcpOption; effort?: AcpOption; stale?: string };
+type AcpOptionsEntry = { status: 'loading' | 'ready' | 'error'; data?: AcpOptions; error?: string };
 type Catalog = { models: ModelRow[]; efforts?: string[]; acp_agents?: AgentRow[] };
 const DEFAULT_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+function splitAcpModel(value?: string | null): { agent: string; subModel: string } | null {
+  if (!value || !value.toLowerCase().startsWith('acp:')) return null;
+  const rest = value.slice(4);
+  const colon = rest.indexOf(':');
+  const agent = (colon < 0 ? rest : rest.slice(0, colon)).trim().toLowerCase();
+  if (!agent) return null;
+  const subModel = colon < 0 ? '' : rest.slice(colon + 1).trim();
+  return { agent, subModel };
+}
+
+const acpOptionCache = new Map<string, AcpOptions>();
+const acpOptionFlights = new Map<string, Promise<AcpOptions>>();
+function fetchAcpOptions(api: PluginAPI, agent: string, refresh = false): Promise<AcpOptions> {
+  if (!refresh) {
+    const cached = acpOptionCache.get(agent);
+    if (cached) return Promise.resolve(cached);
+    const pending = acpOptionFlights.get(agent);
+    if (pending) return pending;
+  }
+  const url = `/api/p/acp-agents/options?agent=${encodeURIComponent(agent)}${refresh ? '&refresh=1' : ''}`;
+  const req = api.host.get<AcpOptions>(url).then(
+    data => {
+      acpOptionCache.set(agent, data);
+      if (acpOptionFlights.get(agent) === req) acpOptionFlights.delete(agent);
+      return data;
+    },
+    err => {
+      if (acpOptionFlights.get(agent) === req) acpOptionFlights.delete(agent);
+      throw err;
+    },
+  );
+  acpOptionFlights.set(agent, req);
+  return req;
+}
 
 const SwarmIcon = () => (
   <svg className="gah-sw-icon" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.4">
@@ -1617,6 +1656,11 @@ function RosterPanel({ view, state, busy, api, post, openSession }: {
   openSession: (id: string, title?: string) => Promise<void>;
 }) {
   const [catalog, setCatalog] = useState<Catalog | null>(null);
+  const [acpOptions, setAcpOptions] = useState<Record<string, AcpOptionsEntry>>(() => {
+    const init: Record<string, AcpOptionsEntry> = {};
+    for (const [k, data] of acpOptionCache) init[k] = { status: 'ready', data };
+    return init;
+  });
   useEffect(() => {
     let alive = true;
     api.post<Catalog>('models', { session_id: view.id }).then(res => {
@@ -1624,6 +1668,36 @@ function RosterPanel({ view, state, busy, api, post, openSession }: {
     }).catch(() => {});
     return () => { alive = false; };
   }, [api, view.id]);
+
+  const activeAcpKey = useMemo(() => {
+    const available = new Set((catalog?.acp_agents || []).filter(a => a.available).map(a => a.name));
+    if (!available.size) return '';
+    const ids = new Set<string>();
+    for (const m of view.members) {
+      const parsed = splitAcpModel(m.model);
+      if (parsed && available.has(parsed.agent)) ids.add(parsed.agent);
+    }
+    return [...ids].sort().join(',');
+  }, [view.members, catalog?.acp_agents]);
+
+  const loadAgentOptions = useCallback((agent: string, refresh = false) => {
+    setAcpOptions(prev => {
+      if (!refresh && (prev[agent]?.status === 'ready' || prev[agent]?.status === 'loading')) return prev;
+      return { ...prev, [agent]: { status: 'loading', data: prev[agent]?.data } };
+    });
+    fetchAcpOptions(api, agent, refresh).then(data => {
+      setAcpOptions(prev => ({ ...prev, [agent]: { status: 'ready', data } }));
+    }).catch(err => {
+      setAcpOptions(prev => ({ ...prev, [agent]: { status: 'error', data: prev[agent]?.data, error: errorText(err) } }));
+    });
+  }, [api]);
+
+  useEffect(() => {
+    if (!activeAcpKey) return;
+    for (const agent of activeAcpKey.split(',')) {
+      if (agent) loadAgentOptions(agent);
+    }
+  }, [activeAcpKey, loadAgentOptions]);
 
   const baseEfforts = catalog?.efforts?.length
     ? catalog.efforts
@@ -1676,13 +1750,33 @@ function RosterPanel({ view, state, busy, api, post, openSession }: {
           <div className="gah-sw-roster-list">
             {view.members.map(m => {
               const currentModel = m.model_key || m.model || '';
+              const acp = splitAcpModel(m.model);
+              const selectValue = acp ? `acp:${acp.agent}` : currentModel;
               const availableAcp = (catalog?.acp_agents || []).filter(a => a.available);
-              const knownModel = !currentModel
-                || Boolean(catalog?.models.some(r => (r.key || r.name) === currentModel))
-                || availableAcp.some(a => a.model === currentModel);
-              const effortOptions = m.effort && !baseEfforts.includes(m.effort)
-                ? [...baseEfforts, m.effort]
-                : baseEfforts;
+              const acpRow = acp ? (catalog?.acp_agents || []).find(a => a.name === acp.agent) : undefined;
+              const acpEntry = acp ? acpOptions[acp.agent] : undefined;
+              const rawAcpChoices: AcpChoice[] = acpEntry?.data?.model?.options?.length
+                ? acpEntry.data.model.options
+                : (acpRow?.models || []).map(v => ({ value: v, name: v }));
+              const acpChoices: AcpChoice[] = acp?.subModel && !rawAcpChoices.some(o => o.value === acp.subModel)
+                ? [{ value: acp.subModel, name: acp.subModel }, ...rawAcpChoices]
+                : rawAcpChoices;
+              const acpDefaultId = acpEntry?.data?.model?.current || '';
+              const acpDefaultName = acpDefaultId
+                ? (acpChoices.find(o => o.value === acpDefaultId)?.name || acpDefaultId)
+                : '';
+              const acpLoading = Boolean(acp && acpEntry?.status === 'loading' && !acpChoices.length);
+              const acpError = Boolean(acp && acpEntry?.status === 'error' && !acpChoices.length);
+              const knownModel = !selectValue
+                || Boolean(catalog?.models.some(r => (r.key || r.name) === selectValue))
+                || availableAcp.some(a => a.model === selectValue);
+              const acpEfforts = (acpEntry?.data?.effort?.options || [])
+                .map(o => o.value)
+                .filter(v => /^[a-z]{2,12}$/i.test(v));
+              const memberBaseEfforts = acpEfforts.length ? acpEfforts : baseEfforts;
+              const effortOptions = m.effort && !memberBaseEfforts.includes(m.effort)
+                ? [...memberBaseEfforts, m.effort]
+                : memberBaseEfforts;
               const showSummary = Boolean(m.summary && m.summary !== m.role);
               const showSub = showSummary || m.threads.length > 0;
               return (
@@ -1705,15 +1799,15 @@ function RosterPanel({ view, state, busy, api, post, openSession }: {
                       <div className="gah-sw-model-group">
                         {catalog ? (
                           <select
-                            className="gah-sw-model-select"
+                            className={`gah-sw-model-select${acp ? ' is-acp' : ''}`}
                             aria-label={T(`为 ${m.name} 选择模型`, `Model for ${m.name}`)}
-                            value={currentModel}
+                            value={selectValue}
                             disabled={busy}
                             onChange={e => void post('model', { name: m.name, model: e.target.value })}
                           >
                             <option value="">{T('跟随老板模型', 'Inherit Boss')}</option>
                             {!knownModel ? (
-                              <option value={currentModel}>{m.model || currentModel}</option>
+                              <option value={selectValue}>{acp ? acp.agent : (m.model || selectValue)}</option>
                             ) : null}
                             {groupModels(catalog.models).map((g, gi) => {
                               const opts = g.rows.map(r => (
@@ -1735,6 +1829,43 @@ function RosterPanel({ view, state, busy, api, post, openSession }: {
                         ) : (
                           <span className="gah-sw-model-tag">{m.model || T('默认模型', 'Default')}</span>
                         )}
+                        {catalog && acp ? (
+                          <>
+                            <span className="gah-sw-model-div" aria-hidden="true" />
+                            <select
+                              className="gah-sw-acp-model-select"
+                              aria-label={T(`为 ${m.name} 选择 ${acp.agent} 模型`, `${acp.agent} model for ${m.name}`)}
+                              title={acpChoices.length ? T(`${acp.agent} 模型`, `${acp.agent} model`) : (acpEntry?.error || T(`加载 ${acp.agent} 可用模型`, `Load ${acp.agent} models`))}
+                              value={acp.subModel}
+                              disabled={busy || acpLoading}
+                              onChange={e => {
+                                const sub = e.target.value;
+                                void post('model', { name: m.name, model: sub ? `acp:${acp.agent}:${sub}` : `acp:${acp.agent}` });
+                              }}
+                            >
+                              <option value="">
+                                {acpLoading
+                                  ? T('加载模型中…', 'Loading…')
+                                  : acpDefaultName
+                                    ? T(`默认: ${acpDefaultName}`, `Default: ${acpDefaultName}`)
+                                    : T('模型: 默认', 'Model: default')}
+                              </option>
+                              {acpChoices.map(opt => (
+                                <option key={opt.value} value={opt.value}>{opt.name}</option>
+                              ))}
+                            </select>
+                            {acpError ? (
+                              <button
+                                type="button"
+                                className="gah-sw-acp-retry"
+                                disabled={busy}
+                                title={acpEntry?.error || T('重试加载模型', 'Retry loading models')}
+                                aria-label={T('重试加载模型', 'Retry loading models')}
+                                onClick={() => loadAgentOptions(acp.agent, true)}
+                              >↻</button>
+                            ) : null}
+                          </>
+                        ) : null}
                         <span className="gah-sw-model-div" aria-hidden="true" />
                         <select
                           className={`gah-sw-effort-select${m.effort ? ' is-set' : ''}`}

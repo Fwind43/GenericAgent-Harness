@@ -16,6 +16,11 @@ export interface MessageStatsSummary {
   steps: number; llm: number; tools: number; ttft: number; ttft_n: number;
   gen_out: number; gen_sec: number; input: number; output: number; cached: number; usage_seen: boolean;
 }
+export interface HistoryStatsSummary extends MessageStatsSummary {
+  /** Number of messages summarized (``messages[0 .. end - 1]``). */
+  end: number;
+  runs: number;
+}
 export interface Message {
   /** Historical index entry. The body is fetched only when this page is visible. */
   page_stub?: boolean;
@@ -58,6 +63,8 @@ export interface MessagePage {
   /** Wire-only offset. The host exposes a sparse array with absolute row indices. */
   messages_start?: number;
   messages_total?: number;
+  /** Aggregate stats for ``messages[0 .. end - 1]`` omitted from a tail-only page. */
+  history_stats?: HistoryStatsSummary;
 }
 export interface RunEvent extends MessagePage {
   run_id: string; session_id: string; seq: number; run?: Run;

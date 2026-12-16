@@ -113,8 +113,8 @@ export function App() {
   // A plugin page route replaces the whole chat column; slots stay mounted (hidden) for plugins.
   const page = pages.current(usePages());
   const busy = state.running || changing || sending || switching;
-  // Every assistant message contributes a run, even when it is only a page stub.
-  const hasStats = state.messages.some(m => m.role === 'assistant');
+  // Every assistant message contributes a run, even when it is only a page stub or in history_stats.
+  const hasStats = state.messages.some(m => m?.role === 'assistant') || (state.history_stats?.runs ?? 0) > 0;
   // Render only the newest messages; switching to a long session otherwise mounts every turn at once.
   const { first, end, earlier, before, after, jump } = useMessageWindow(state.session_id, state.messages, scroll, stick);
   // Repeated failures in a row collapse into the last one; a run is keyed by where it starts.
@@ -411,7 +411,7 @@ export function App() {
           <button type="button" id="stop" className="stop" hidden={!state.running} disabled={stopping} onClick={abort}>{T('停止', 'Stop')}</button>
           <button type="submit" id="send" disabled={switching || changing || sending || uploading || (!draft.trim() && !ready.length)}>{T('发送', 'Send')}</button>
         </div>
-      </form>{hasStats ? <SessionStats messages={state.messages} /> : <div className="hint">{T('Enter 发送 · Shift+Enter 换行 · 同一时间只运行一个任务', 'Enter to send · Shift+Enter for a new line · one task at a time')}</div>}</footer>
+      </form>{hasStats ? <SessionStats messages={state.messages} history={state.history_stats} /> : <div className="hint">{T('Enter 发送 · Shift+Enter 换行 · 同一时间只运行一个任务', 'Enter to send · Shift+Enter for a new line · one task at a time')}</div>}</footer>
     </div><Slot name="right" /><Slot name="overlay" />
   </>;
 }

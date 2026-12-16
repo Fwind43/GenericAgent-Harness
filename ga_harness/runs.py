@@ -14,6 +14,7 @@ import time
 import uuid
 
 from . import model_keys, presets, uploads
+from .message_summary import accumulate_stats, add_stats, finalize_stats
 from .run_output import apply_event
 from .sessions import settle
 from .worker import run_worker
@@ -315,7 +316,21 @@ class Runs:
                     items = live["messages"]
                     result = {"run_id": rid, "seq": live["seq"]}
                     if window is not None:
-                        result.update(messages_start=window.indices(len(items))[0], messages_total=len(items))
+                        start = window.indices(len(items))[0]
+                        result.update(messages_start=start, messages_total=len(items))
+                        if start > 0:
+                            cached = live.get("_prefix_stats")
+                            if cached and cached[0] == start:
+                                prefix = cached[1]
+                            elif cached and cached[0] < start:
+                                prefix = dict(cached[1])
+                                for msg in items[cached[0]:start]:
+                                    add_stats(prefix, msg)
+                                live["_prefix_stats"] = (start, prefix)
+                            else:
+                                prefix = accumulate_stats(items[:start], keep_internal=True)
+                                live["_prefix_stats"] = (start, prefix)
+                            result["history_stats"] = finalize_stats(prefix, end=start)
                         items = items[window]
                     return dict(result, messages=copy.deepcopy(items))
         return None

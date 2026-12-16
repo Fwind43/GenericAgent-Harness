@@ -122,9 +122,15 @@ export class HostStore {
     this.runSeq = new Map((state.runs ?? []).map(run => [run.id, run.seq]));
     const prev = this.snapshot.state;
     if (Array.isArray(state.messages)) {
-      const { messages_start, messages_total, ...rest } = state;
-      const start = messages_total === (messages_start ?? 0) + state.messages.length ? messages_start : 0;
-      state = { ...rest, messages: this.mergePage(state.messages, start, prev.session_id === state.session_id) };
+      const { messages_start, messages_total, history_stats, ...rest } = state;
+      const windowed = messages_total !== undefined && messages_total === (messages_start ?? 0) + state.messages.length;
+      const start = windowed ? (messages_start ?? 0) : 0;
+      const sameSession = prev.session_id === state.session_id;
+      const merged = this.mergePage(state.messages, start, sameSession);
+      const keepHistory = windowed
+        ? (start ? history_stats : undefined)
+        : (sameSession && merged.findIndex(m => !m) >= 0 ? (history_stats ?? prev.history_stats) : undefined);
+      state = { ...rest, history_stats: keepHistory, messages: merged };
     }
     this.update({ state });
   };
@@ -184,8 +190,12 @@ export class HostStore {
     let next: HostState = { ...state, runs };
     if (current) {
       if (event.messages) {
-        const start = event.messages_total === (event.messages_start ?? 0) + event.messages.length ? event.messages_start : 0;
+        const windowed = event.messages_total !== undefined && event.messages_total === (event.messages_start ?? 0) + event.messages.length;
+        const start = windowed ? (event.messages_start ?? 0) : 0;
         next.messages = this.mergePage(event.messages, start);
+        next.history_stats = windowed
+          ? (start ? event.history_stats : undefined)
+          : (next.messages.findIndex(m => !m) >= 0 ? (event.history_stats ?? state.history_stats) : undefined);
       }
       else if (folds) {
         const old = state.messages[index], message = event.message ?? fold(old, event);
@@ -401,6 +411,16 @@ export class HostStore {
   }
   report(error: unknown) { this.notice(errorText(error)); }
   private loadingPages = new Map<string, Promise<boolean>>();
+  /** Load one page of missing outlines (newest gap first) for on-demand navigation scrolling. */
+  loadEarlierOutlines(limit = 40): Promise<boolean> {
+    const { messages } = this.snapshot.state;
+    let end = messages.length;
+    while (end > 0 && messages[end - 1]) end--;
+    if (!end) return Promise.resolve(false);
+    let start = end - 1;
+    while (start > 0 && end - start < limit && !messages[start - 1]) start--;
+    return this.loadMessages(start, end, true);
+  }
   /** Only an explicit navigation or totals request needs the missing previews. */
   async loadOutlines() {
     const version = this.historyVersion;

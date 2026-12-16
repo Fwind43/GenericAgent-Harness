@@ -953,6 +953,10 @@ def test_history_pages_only_on_demand_and_keeps_position(conductor_app, browser,
         pw.expect(button).to_contain_text("14")
         if process:
             pw.expect(rows.last.locator(".gah-proc-head")).to_contain_text("26")
+        else:
+            # Session stats must show full-session totals immediately, with no "load totals" button.
+            pw.expect(page.locator(".gah-stats button")).to_have_count(0)
+            pw.expect(page.locator(".gah-stats")).to_contain_text("13")
         assert pages == []
         # Track the first previously rendered row through an automatic prepend.
         page.wait_for_function("el => el.scrollTop > 96", arg=box.element_handle())
@@ -979,6 +983,9 @@ def test_history_pages_only_on_demand_and_keeps_position(conductor_app, browser,
         button.evaluate("el => el.click()")
         pw.expect(rows).to_have_count(14 if process else 28)
         pw.expect(button).to_have_count(0)
+        if not process:
+            pw.expect(page.locator(".gah-stats")).to_contain_text("14")
+            pw.expect(page.locator(".gah-stats button")).to_have_count(0)
         assert pages == [(2, 14), (0, 2)]
         assert not errors, errors
     finally:
@@ -1145,3 +1152,138 @@ def test_conductor_process_shows_event_notifications(conductor_app, browser):
     ev.locator("summary").click()
     assert "triage it" in ev.inner_text()
     page.close()
+
+
+def test_message_nav_shows_scrollbar_and_loads_outlines_lazily_on_scroll_up(output_app, browser):
+    from urllib.parse import parse_qs, urlsplit
+
+    fe, _, base = output_app
+    messages = []
+    for i in range(60):
+        messages.append({"role": "user", "status": "done", "text": f"question {i}"})
+        messages.append({"role": "assistant", "status": "done", "text": f"answer {i}",
+                         "turns": [{"turn": 1, "status": "done", "reply": f"answer {i}", "tools": []}]})
+    fe.sessions.save(messages)
+    fe.messages = messages
+    page = browser.new_page(locale="zh-CN", viewport={"width": 1280, "height": 720})
+    page.set_default_timeout(5000)
+    outline_reqs, errors = [], []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+
+    def record(req):
+        url = urlsplit(req.url)
+        if url.path == "/api/messages":
+            q = parse_qs(url.query)
+            if q.get("outlines") == ["1"]:
+                outline_reqs.append((int(q["start"][0]), int(q["end"][0])))
+
+    page.on("request", record)
+    try:
+        page.goto(base)
+        page.wait_for_selector("#scroll .msg")
+        # Hovering opens the panel without fetching the whole history upfront.
+        page.locator(".gah-msg-nav-node").last.hover()
+        panel = page.locator(".gah-msg-nav-panel")
+        pw.expect(panel).to_be_visible()
+        items = panel.locator(".gah-msg-nav-item")
+        pw.expect(items).to_have_count(6)
+        pw.expect(panel.locator(".gah-msg-nav-more")).to_be_visible()
+        assert outline_reqs == []
+        # Panel scrollbar must not be hidden.
+        assert panel.evaluate("el => getComputedStyle(el).scrollbarWidth") != "none"
+
+        # Wheeling up at the top loads one page (40 messages = 20 questions), not all 60.
+        panel.dispatch_event("wheel", {"deltaY": -120})
+        pw.expect(items).to_have_count(26)
+        assert outline_reqs == [(68, 108)]
+        metrics = panel.evaluate("el => ({sh: el.scrollHeight, ch: el.clientHeight, st: el.scrollTop})")
+        assert metrics["sh"] > metrics["ch"], metrics
+        assert metrics["st"] > 0, metrics
+
+        # Scrolling up near the top loads the next page and keeps scroll position anchored.
+        panel.evaluate("el => { el.scrollTop = 10; }")
+        pw.expect(items).to_have_count(46)
+        assert outline_reqs == [(68, 108), (28, 68)]
+        assert panel.evaluate("el => el.scrollTop") > 100
+
+        # Clicking the top button loads the final remaining page and hides the button.
+        panel.locator(".gah-msg-nav-more").evaluate("el => el.click()")
+        pw.expect(items).to_have_count(60)
+        pw.expect(panel.locator(".gah-msg-nav-more")).to_have_count(0)
+        assert outline_reqs == [(68, 108), (28, 68), (0, 28)]
+        assert not errors, errors
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("width", [390, 360])
+def test_mobile_acp_composer_controls_do_not_overlap_send_button(output_app, browser, width):
+    fe, _, base = output_app
+    models_dir = PLUGINS / "web-models"
+    acp_dir = PLUGINS / "acp-agents"
+    fe.web.register("web-models", script=models_dir / "client.js", style=models_dir / "client.css", order=30)
+    fe.web.register(
+        "acp-agents",
+        script=acp_dir / "client.js",
+        style=acp_dir / "client.css",
+        order=35,
+        routes={
+            ("GET", "agents"): lambda req: (200, {
+                "items": [{"id": "agy", "name": "Antigravity", "available": True}],
+                "default": "agy",
+            }),
+            ("GET", "direct"): lambda req: (200, {
+                "agent": "agy", "enabled": True, "model": "gemini-4-neon", "effort": "high",
+            }),
+            ("GET", "options"): lambda req: (200, {
+                "model": {
+                    "id": "model", "current": "gemini-4-neon",
+                    "options": [{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}],
+                },
+                "effort": {
+                    "id": "effort", "current": "high",
+                    "options": [{"value": "high", "name": "High"}, {"value": "xhigh", "name": "Extra High"}],
+                },
+            }),
+        },
+    )
+    page = browser.new_page(locale="zh-CN", viewport={"width": width, "height": 844})
+    errors = []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    try:
+        page.goto(base)
+        controls = page.locator(".acp-controls")
+        pw.expect(controls).to_be_visible()
+        pw.expect(controls.locator("select")).to_have_count(3)
+        pw.expect(controls.locator("button.acp-refresh")).to_be_visible()
+
+        box = page.evaluate("""() => {
+            const form = document.getElementById('form').getBoundingClientRect();
+            const send = document.getElementById('send').getBoundingClientRect();
+            const ctrl = document.querySelector('.acp-controls');
+            const cr = ctrl.getBoundingClientRect();
+            const wrap = ctrl.closest('[data-gah-plugin="web-models"]').getBoundingClientRect();
+            return {
+                formRight: form.right, sendLeft: send.left, sendRight: send.right,
+                ctrlRight: cr.right, wrapRight: wrap.right,
+                scrollW: ctrl.scrollWidth, clientW: ctrl.clientWidth,
+                pageOverflow: document.documentElement.scrollWidth - window.innerWidth,
+            };
+        }""")
+        assert box["ctrlRight"] <= box["sendLeft"] + 0.5, box
+        assert box["wrapRight"] <= box["sendLeft"] + 0.5, box
+        assert box["sendRight"] <= box["formRight"] + 0.5, box
+        assert box["pageOverflow"] <= 0, box
+        # Scrolling the controls strip horizontally reaches the refresh button at the tail.
+        assert box["scrollW"] > box["clientW"], box
+        scrolled = page.evaluate("""() => {
+            const ctrl = document.querySelector('.acp-controls');
+            ctrl.scrollLeft = ctrl.scrollWidth;
+            const cr = ctrl.getBoundingClientRect();
+            const btn = ctrl.querySelector('.acp-refresh').getBoundingClientRect();
+            return { scrollLeft: ctrl.scrollLeft, btnRight: btn.right, ctrlRight: cr.right };
+        }""")
+        assert scrolled["scrollLeft"] > 0 and scrolled["btnRight"] <= scrolled["ctrlRight"] + 1, scrolled
+        assert not errors, errors
+    finally:
+        page.close()

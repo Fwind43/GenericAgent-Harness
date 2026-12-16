@@ -1,4 +1,10 @@
-.acp-controls { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
+.acp-controls {
+  display: flex; align-items: center; gap: 4px; min-width: 0; max-width: 100%;
+  overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch; scrollbar-width: none;
+}
+.acp-controls::-webkit-scrollbar { display: none; }
+.acp-controls > * { flex: none; }
 .acp-controls select,
 .acp-controls button {
   height: 26px; max-width: 180px; padding: 0 6px; border: 1px solid var(--border, #d0d7de);
@@ -56,3 +62,11 @@
 .acp-channel-row:hover .acp-caret, .acp-channel.open .acp-caret { color: var(--text); }
 .acp-channel.open .acp-caret { transform: rotate(90deg); }
 .acp-menu-empty { padding: 16px; color: var(--muted); font-size: 13px; }
+@media (max-width: 760px) {
+  .acp-controls select,
+  .acp-controls button {
+    height: 30px; max-width: 136px; padding: 0 6px; border-radius: 8px; font-size: 12.5px;
+  }
+  .acp-controls .acp-agent { max-width: 112px; }
+  .acp-controls .acp-refresh { min-width: 30px; padding: 0 4px; }
+}

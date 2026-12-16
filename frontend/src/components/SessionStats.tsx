@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react';
 import { T } from '../i18n';
-import { host } from '../store';
-import type { Message } from '../types';
+import type { HistoryStatsSummary, Message } from '../types';
 
 const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
 
@@ -36,11 +35,36 @@ export function tokens(n: number) {
 }
 
 /** Session totals from the persisted turns; segments without data are omitted.
- *  ``now`` (Unix seconds) adds the elapsed part of an in-flight LLM call. */
-export function sessionStats(messages: Message[], now?: number) {
+ *  ``now`` (Unix seconds) adds the elapsed part of an in-flight LLM call.
+ *  ``history`` supplies pre-aggregated totals for ``messages[0 .. history.end - 1]``
+ *  while older pages remain unloaded. */
+export function sessionStats(messages: Message[], now?: number, history?: HistoryStatsSummary) {
   let runs = 0, steps = 0, llm = 0, tools = 0, ttft = 0, ttftN = 0, genOut = 0, genSec = 0;
   let input = 0, output = 0, cached = 0, usageSeen = false;
-  for (const m of messages) {
+  let start = 0;
+  if (history && history.end > 0 && history.end <= messages.length) {
+    let hasHole = false;
+    for (let i = 0; i < history.end; i++) {
+      if (!messages[i]) { hasHole = true; break; }
+    }
+    if (hasHole) {
+      start = history.end;
+      runs = num(history.runs);
+      steps = num(history.steps);
+      llm = num(history.llm);
+      tools = num(history.tools);
+      ttft = num(history.ttft);
+      ttftN = num(history.ttft_n);
+      genOut = num(history.gen_out);
+      genSec = num(history.gen_sec);
+      input = num(history.input);
+      output = num(history.output);
+      cached = num(history.cached);
+      usageSeen = !!history.usage_seen;
+    }
+  }
+  for (let i = start; i < messages.length; i++) {
+    const m = messages[i];
     if (m?.role !== 'assistant') continue;
     runs += 1;
     const turns = m.turns ?? [];
@@ -88,18 +112,13 @@ export function sessionStats(messages: Message[], now?: number) {
   return groups;
 }
 
-export function SessionStats({ messages }: { messages: Message[] }) {
-  const live = messages.some(m => (m.turns ?? []).some(t => inFlight(m, t)));
+export function SessionStats({ messages, history }: { messages: Message[]; history?: HistoryStatsSummary }) {
+  const live = messages.some(m => (m?.turns ?? []).some(t => inFlight(m, t)));
   const now = useNow(live);
-  const groups = sessionStats(messages, live ? now : undefined);
-  const incomplete = messages.findIndex(m => !m) >= 0;
-  if (!groups.length && !incomplete) return null;
+  const groups = sessionStats(messages, live ? now : undefined, history);
+  if (!groups.length) return null;
   return (
     <div className="gah-stats" aria-label={T('会话统计', 'Session stats')}>
-      {incomplete && <button type="button" className="gah-stats-group" onClick={() => void host.loadOutlines()}
-        title={T('仅统计已加载消息，点击查看全部', 'Loaded messages only. Click for session totals.')}>
-        {T('已加载 · 查看全部', 'Loaded · Show totals')}
-      </button>}
       {groups.map((g, i) => (
         <span key={i} className="gah-stats-group">
           {i > 0 && <span className="gah-stats-sep" aria-hidden="true">|</span>}

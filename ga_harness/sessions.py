@@ -14,7 +14,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from . import model_keys, startup
-from .message_summary import MessageTail, SnapshotTail, page_stub
+from .message_summary import (MessageTail, SnapshotTail, accumulate_stats, add_stats,
+                              empty_stats, finalize_stats, page_stub, subtract_stats)
 
 log = logging.getLogger(__name__)
 
@@ -267,6 +268,9 @@ class Sessions:
             # Keep history previews on separate pages from large tool results and full texts.
             db.execute("CREATE TABLE IF NOT EXISTS session_previews (session_id TEXT NOT NULL, idx INTEGER NOT NULL,"
                        " digest BLOB NOT NULL, preview TEXT NOT NULL, PRIMARY KEY (session_id, idx)) WITHOUT ROWID")
+            # Cached session-wide stats totals so tail-only opens avoid scanning history.
+            db.execute("CREATE TABLE IF NOT EXISTS session_stats (session_id TEXT PRIMARY KEY,"
+                       " msg_count INTEGER NOT NULL, last_digest BLOB NOT NULL, stats TEXT NOT NULL) WITHOUT ROWID")
             db.execute("CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, title TEXT NOT NULL, updated REAL NOT NULL, messages TEXT NOT NULL, state TEXT NOT NULL, deleted INTEGER NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             columns = {r[1] for r in db.execute("PRAGMA table_info(sessions)")}
@@ -494,6 +498,37 @@ class Sessions:
         return json.dumps(page_stub(message), ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 
     _UPSERT_PREVIEW = "INSERT OR REPLACE INTO session_previews (session_id,idx,digest,preview) VALUES (?,?,?,?)"
+    _UPSERT_STATS = "INSERT OR REPLACE INTO session_stats (session_id,msg_count,last_digest,stats) VALUES (?,?,?,?)"
+
+    @classmethod
+    def _compute_stats(cls, db, sid):
+        """Backfill/recompute aggregate stats for all stored messages of ``sid`` from previews."""
+        total = empty_stats()
+        missing = []
+        for idx, digest, preview in db.execute(
+            "SELECT m.idx,m.digest,p.preview FROM session_messages AS m INDEXED BY session_message_digest "
+            "LEFT JOIN session_previews AS p ON p.session_id=m.session_id AND p.idx=m.idx AND p.digest=m.digest "
+            "WHERE m.session_id=? ORDER BY m.idx", (sid,)
+        ):
+            if preview is None:
+                missing.append((idx, digest))
+            else:
+                add_stats(total, json.loads(preview))
+        for offset in range(0, len(missing), 400):
+            batch = missing[offset:offset + 400]
+            digests_by_idx = dict(batch)
+            placeholders = ",".join("?" for _ in batch)
+            repairs = []
+            for idx, raw in db.execute(
+                "SELECT idx,COALESCE(head,body) FROM session_messages "
+                f"WHERE session_id=? AND idx IN ({placeholders})", (sid, *digests_by_idx)
+            ):
+                stub = page_stub(json.loads(raw))
+                add_stats(total, stub)
+                repairs.append((sid, idx, digests_by_idx[idx],
+                                json.dumps(stub, ensure_ascii=False, allow_nan=False, separators=(",", ":"))))
+            db.executemany(cls._UPSERT_PREVIEW, repairs)
+        return finalize_stats(total, keep_internal=True)
 
     @classmethod
     def _snapshot(cls, db, sid, keep, *, start=0, end=None):
@@ -551,8 +586,10 @@ class Sessions:
             cls._reject_partial(messages)
         old = dict(db.execute("SELECT idx, digest FROM session_messages WHERE session_id=?", (sid,)).fetchall())
         rows = []
+        last_digest = b""
         for i, body in enumerate(bodies):
             digest = digests[i] if digests is not None else cls._digest(body)
+            last_digest = digest
             if old.get(i) != digest:
                 if heads is not None:
                     head = heads[i]
@@ -561,18 +598,67 @@ class Sessions:
                 else:
                     head = None
                 rows.append((sid, i, digest, body, head))
+        truncated = bool(old) and max(old) >= len(bodies)
+        new_previews = [
+            (i, digest, page_stub(messages[i] if messages is not None else json.loads(head or body)))
+            for _, i, digest, body, head in rows
+        ]
+        # Update cached session totals before overwriting/deleting old previews.
+        # For small transcripts or bulk rewrites with ``messages`` already in memory,
+        # accumulate directly without reading or decoding old DB rows.
+        total_stats = None
+        if bodies and (rows or truncated):
+            if messages is not None and (not old or len(bodies) <= 32 or len(rows) * 2 >= len(bodies)):
+                total_stats = accumulate_stats(messages, keep_internal=True)
+            elif not old:
+                total_stats = accumulate_stats((stub for _, _, stub in new_previews), keep_internal=True)
+            else:
+                cached = db.execute(
+                    "SELECT msg_count, last_digest, stats FROM session_stats WHERE session_id=?", (sid,)
+                ).fetchone()
+                if cached is not None and cached[0] == len(old) and cached[1] == old.get(len(old) - 1, b""):
+                    removed = [i for _, i, *_ in rows if i in old]
+                    if truncated:
+                        removed.extend(i for i in old if i >= len(bodies))
+                    old_previews = {}
+                    for offset in range(0, len(removed), 400):
+                        batch = removed[offset:offset + 400]
+                        placeholders = ",".join("?" for _ in batch)
+                        for idx, digest, raw_preview in db.execute(
+                            f"SELECT idx,digest,preview FROM session_previews WHERE session_id=? AND idx IN ({placeholders})",
+                            (sid, *batch),
+                        ):
+                            if digest == old.get(idx):
+                                old_previews[idx] = raw_preview
+                    if len(old_previews) == len(removed):
+                        total_stats = json.loads(cached[2])
+                        for raw_preview in old_previews.values():
+                            add_stats(total_stats, json.loads(raw_preview), sign=-1)
+                        for _, _, stub in new_previews:
+                            add_stats(total_stats, stub)
+                        total_stats = finalize_stats(total_stats, keep_internal=True)
         if rows:
             db.executemany(
                 "INSERT OR REPLACE INTO session_messages (session_id,idx,digest,body,head) VALUES (?,?,?,?,?)",
                 rows,
             )
             db.executemany(cls._UPSERT_PREVIEW, (
-                (sid, i, digest, cls._preview(messages[i] if messages is not None else json.loads(head or body)))
-                for _, i, digest, body, head in rows
+                (sid, i, digest, json.dumps(stub, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
+                for i, digest, stub in new_previews
             ))
-        if old and max(old) >= len(bodies):
+        if truncated:
             db.execute("DELETE FROM session_messages WHERE session_id=? AND idx>=?", (sid, len(bodies)))
             db.execute("DELETE FROM session_previews WHERE session_id=? AND idx>=?", (sid, len(bodies)))
+        if not bodies:
+            db.execute("DELETE FROM session_stats WHERE session_id=?", (sid,))
+        elif rows or truncated:
+            if total_stats is None:
+                total_stats = (accumulate_stats(messages, keep_internal=True)
+                               if messages is not None else cls._compute_stats(db, sid))
+            db.execute(cls._UPSERT_STATS, (
+                sid, len(bodies), last_digest,
+                json.dumps(total_stats, ensure_ascii=False, allow_nan=False, separators=(",", ":")),
+            ))
         db.execute("UPDATE sessions SET messages='' WHERE id=? AND messages<>''", (sid,))
         if messages is not None:
             live = int(has_running(messages))
@@ -601,11 +687,39 @@ class Sessions:
                 if legacy:
                     items = json.loads(legacy)
                     total = len(items)
+                    start = max(0, total - max(0, tail.size))
+                    result.update(messages_start=start, messages_total=total, messages=items[start:])
+                    if start > 0:
+                        result["history_stats"] = accumulate_stats(items[:start], end=start)
                 else:
-                    total = cls._message_count(db, result["id"])
-                start = max(0, total - max(0, tail.size))
-                result.update(messages_start=start, messages_total=total,
-                              messages=items[start:] if legacy else cls._range(db, result["id"], start, total))
+                    sid = result["id"]
+                    total = cls._message_count(db, sid)
+                    start = max(0, total - max(0, tail.size))
+                    tail_rows = db.execute(
+                        "SELECT digest, body FROM session_messages WHERE session_id=? AND idx>=? AND idx<? ORDER BY idx",
+                        (sid, start, total)).fetchall()
+                    tail_msgs = json.loads("[" + ",".join(r[1] for r in tail_rows) + "]")
+                    result.update(messages_start=start, messages_total=total, messages=tail_msgs)
+                    if start > 0:
+                        if tail_rows:
+                            last_digest = tail_rows[-1][0]
+                        else:
+                            last_row = db.execute(
+                                "SELECT digest FROM session_messages WHERE session_id=? AND idx=?", (sid, total - 1)
+                            ).fetchone()
+                            last_digest = last_row[0] if last_row else b""
+                        cached = db.execute(
+                            "SELECT msg_count, last_digest, stats FROM session_stats WHERE session_id=?", (sid,)
+                        ).fetchone()
+                        if cached is not None and cached[0] == total and cached[1] == last_digest:
+                            total_stats = json.loads(cached[2])
+                        else:
+                            total_stats = cls._compute_stats(db, sid)
+                            db.execute(cls._UPSERT_STATS, (
+                                sid, total, last_digest,
+                                json.dumps(total_stats, ensure_ascii=False, allow_nan=False, separators=(",", ":")),
+                            ))
+                        result["history_stats"] = subtract_stats(total_stats, tail_msgs, end=start)
             else:
                 result["messages"] = json.loads(legacy) if legacy else cls._load(db, result["id"], legacy, tail=tail)
         if "state" in result:

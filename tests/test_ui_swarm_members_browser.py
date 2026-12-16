@@ -429,3 +429,118 @@ def test_activity_windows_long_feeds_and_follows_only_at_tail(output_app, browse
         assert not errors, errors
     finally:
         page.close()
+
+
+def test_swarm_roster_acp_submodel_picker(output_app, browser):
+    fe, _, base = output_app
+    swarm_dir = PLUGINS / "swarm"
+    sid = fe.sessions.current(light=True)["id"]
+    state = _mock_swarm_snapshot(sid)
+    model_updates = []
+    option_calls = []
+
+    def handle_model(req):
+        body = req.get("body") or {}
+        model_updates.append(body)
+        for member in state["view"]["members"]:
+            if member["name"] == body.get("name"):
+                if "model" in body:
+                    member["model"] = body["model"] or None
+                    member["model_key"] = None
+                if "effort" in body:
+                    member["effort"] = body["effort"] or None
+        fe.broadcast("snapshot", fe.snapshot())
+        return 200, {"ok": True}
+
+    def handle_acp_options(req):
+        agent = (req.get("query") or {}).get("agent") or ""
+        option_calls.append(agent)
+        if agent == "agy":
+            return 200, {
+                "model": {
+                    "id": "model",
+                    "current": "gemini-4-neon",
+                    "options": [
+                        {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                        {"value": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5"},
+                    ],
+                },
+            }
+        if agent == "codex":
+            return 200, {
+                "model": {
+                    "id": "model",
+                    "current": "gpt-6.2-codex",
+                    "options": [
+                        {"value": "gpt-6.2-codex", "name": "GPT 6.2 Codex"},
+                        {"value": "gpt-6.2-mini", "name": "GPT 6.2 Mini"},
+                    ],
+                },
+            }
+        return 404, {"error": "unknown agent"}
+
+    fe.web.register(
+        "acp-agents",
+        routes={("GET", "options"): handle_acp_options},
+    )
+    fe.web.register(
+        "swarm",
+        script=swarm_dir / "client.js",
+        style=swarm_dir / "client.css",
+        order=37,
+        routes={
+            ("POST", "models"): lambda req: (200, {
+                "models": [{"key": "m1", "name": "Claude Opus", "provider": "claude", "provider_id": "p1"}],
+                "efforts": ["low", "medium", "high", "xhigh", "max"],
+                "acp_agents": [
+                    {"name": "agy", "model": "acp:agy", "available": True, "models": ["gemini-4-neon"]},
+                    {"name": "codex", "model": "acp:codex", "available": True, "models": []},
+                ],
+            }),
+            ("POST", "model"): handle_model,
+        },
+    )
+    fe.ctx.on("web.snapshot", lambda data, nxt: nxt({**data, "swarm": state}))
+
+    page = browser.new_page(locale="zh-CN", viewport={"width": 1280, "height": 860})
+    errors = []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    try:
+        page.goto(base)
+        page.wait_for_selector("header .gah-sw-chip")
+        page.locator("header .gah-sw-chip").click()
+        page.locator(".gah-sw-pop button", has_text="团队动态").click()
+        page.get_by_role("tab", name="员工花名册").click()
+
+        dl_card = page.locator(".gah-sw-card[data-member='下载员']")
+        dl_agent = dl_card.locator(".gah-sw-model-select")
+        dl_sub = dl_card.locator(".gah-sw-acp-model-select")
+        pw.expect(dl_agent).to_have_value("acp:agy")
+        pw.expect(dl_sub).to_be_visible()
+        pw.expect(dl_sub).to_have_value("gemini-4-neon")
+        # Wait for rich options from /api/p/acp-agents/options to populate claude-sonnet-5-5.
+        pw.expect(dl_sub.locator("option[value='claude-sonnet-5-5']")).to_have_count(1)
+
+        dl_sub.select_option("claude-sonnet-5-5")
+        pw.expect(dl_sub).to_have_value("claude-sonnet-5-5")
+        assert model_updates[-1] == {"name": "下载员", "model": "acp:agy:claude-sonnet-5-5", "session_id": sid}
+
+        dl_sub.select_option("")
+        pw.expect(dl_sub).to_have_value("")
+        assert model_updates[-1] == {"name": "下载员", "model": "acp:agy", "session_id": sid}
+
+        # Native-model member has no ACP sub-model picker until switched to an ACP agent.
+        ed_card = page.locator(".gah-sw-card[data-member='剪辑师']")
+        pw.expect(ed_card.locator(".gah-sw-acp-model-select")).to_have_count(0)
+        ed_card.locator(".gah-sw-model-select").select_option("acp:codex")
+        ed_sub = ed_card.locator(".gah-sw-acp-model-select")
+        pw.expect(ed_sub).to_be_visible()
+        # Even though catalog.acp_agents had models=[], options probe populates codex models.
+        pw.expect(ed_sub.locator("option[value='gpt-6.2-codex']")).to_have_count(1)
+        ed_sub.select_option("gpt-6.2-codex")
+        pw.expect(ed_sub).to_have_value("gpt-6.2-codex")
+        assert model_updates[-1] == {"name": "剪辑师", "model": "acp:codex:gpt-6.2-codex", "session_id": sid}
+        assert "agy" in option_calls and "codex" in option_calls
+        assert not errors, errors
+    finally:
+        page.close()

@@ -1,9 +1,11 @@
 import { host } from '../store';
 import { useMessageNotice } from '../message-notices';
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject, type UIEvent, type WheelEvent } from 'react';
 import { T } from '../i18n';
 import type { Message } from '../types';
 import { conductorWakeLabel, isConductorWake, isHiddenMessage } from './ChatMessage';
+
+const OUTLINE_PAGE = 40;
 
 // Right-hand rail of message nodes: one tick per user message. Hovering expands it into a
 // list of every question (current one bold with an accent tick); click scrolls the thread.
@@ -58,8 +60,12 @@ function unchanged(a: OutlineProps, b: OutlineProps) {
 
 const Outline = memo(function Outline({ messages, scroll, first, jump, open, setOpen }: OutlineProps) {
   const describe = useMessageNotice();
-  // The closed rail covers cached questions only. Opening it requests the missing previews.
-  useEffect(() => { if (open) void host.loadOutlines(); }, [open]);
+  const hasEarlier = useMemo(() => messages.findIndex(m => !m) >= 0, [messages]);
+  const [loading, setLoading] = useState(false);
+  const loadingRef = useRef(false);
+  const reqToken = useRef(0);
+  const anchorHeight = useRef<number | null>(null);
+  const lastTop = useRef(0);
   const nodes = useMemo(() => {
     const out: { index: number; question: string; answer: string }[] = [];
     messages.forEach((m, index) => {
@@ -77,10 +83,54 @@ const Outline = memo(function Outline({ messages, scroll, first, jump, open, set
   const show = () => { window.clearTimeout(closer.current); setOpen(true); };
   const hide = (delay = 120) => { window.clearTimeout(closer.current); closer.current = window.setTimeout(() => setOpen(false), delay); };
   useEffect(() => () => window.clearTimeout(closer.current), []);
-  // Opening the list keeps the current message in view inside a long, scrolling panel.
+  const loadMore = useCallback(async () => {
+    if (loadingRef.current || !hasEarlier) return;
+    loadingRef.current = true;
+    setLoading(true);
+    const token = ++reqToken.current;
+    anchorHeight.current = panel.current ? panel.current.scrollHeight : null;
+    try {
+      const ok = await host.loadEarlierOutlines(OUTLINE_PAGE);
+      if (!ok && reqToken.current === token) anchorHeight.current = null;
+    } finally {
+      if (reqToken.current === token) {
+        loadingRef.current = false;
+        setLoading(false);
+      }
+    }
+  }, [hasEarlier]);
+  // Do not fetch the whole history on open; only fetch one page if the tail has no visible user nodes yet.
+  useEffect(() => {
+    if (open && hasEarlier && !nodes.length) void loadMore();
+  }, [open, hasEarlier, nodes.length, loadMore]);
+  // Opening the list keeps the current message in view once; later scroll-up prepends preserve scroll anchor.
   useLayoutEffect(() => {
-    if (open) panel.current?.querySelector<HTMLElement>('.gah-msg-nav-item.active')?.scrollIntoView({ block: 'nearest' });
+    anchorHeight.current = null;
+    if (!open || !panel.current) return;
+    panel.current.querySelector<HTMLElement>('.gah-msg-nav-item.active')?.scrollIntoView({ block: 'nearest' });
+    lastTop.current = panel.current.scrollTop;
+  }, [open]);
+  useLayoutEffect(() => {
+    if (!open || anchorHeight.current === null || !panel.current) return;
+    const el = panel.current;
+    const delta = el.scrollHeight - anchorHeight.current;
+    if (delta > 0) {
+      el.scrollTop += delta;
+      lastTop.current = el.scrollTop;
+    }
+    anchorHeight.current = null;
   }, [open, nodes.length]);
+  const onPanelScroll = useCallback((e: UIEvent<HTMLDivElement>) => {
+    const el = e.currentTarget;
+    const top = el.scrollTop;
+    const goingUp = top < lastTop.current;
+    lastTop.current = top;
+    if (goingUp && top <= 48 && hasEarlier) void loadMore();
+  }, [hasEarlier, loadMore]);
+  const onPanelWheel = useCallback((e: WheelEvent<HTMLDivElement>) => {
+    const el = e.currentTarget;
+    if (e.deltaY < 0 && el.scrollTop <= 2 && hasEarlier) void loadMore();
+  }, [hasEarlier, loadMore]);
   const [box, setBox] = useState<{ top: number; height: number } | null>(null);
   const measure = useCallback(() => {
     const node = scroll.current;
@@ -115,7 +165,6 @@ const Outline = memo(function Outline({ messages, scroll, first, jump, open, set
     node.addEventListener('scroll', onScroll, { passive: true });
     return () => { ro.disconnect(); node.removeEventListener('scroll', onScroll); cancelAnimationFrame(frame); };
   }, [measure]);
-  const hasEarlier = messages.length > 0 && !messages[0];
   if ((nodes.length < 2 && !hasEarlier) || !box) return null;
   const label = (i: number, q: string) => T('跳到第 ', 'Jump to message ') + (i + 1) + T(' 条：', ': ') + q;
   return <nav className={'gah-msg-nav' + (open ? ' open' : '')} aria-label={T('消息导航', 'Message navigation')}
@@ -130,7 +179,10 @@ const Outline = memo(function Outline({ messages, scroll, first, jump, open, set
         aria-label={label(i, n.question)} aria-current={n.index === active ? 'true' : undefined}
         onClick={() => jump(n.index)}><span /></button>)}
     </div>
-    {open && <div className="gah-msg-nav-panel" ref={panel}>
+    {open && <div className="gah-msg-nav-panel" ref={panel} onScroll={onPanelScroll} onWheel={onPanelWheel}>
+      {hasEarlier && <button type="button" className="gah-msg-nav-more" disabled={loading} onClick={() => void loadMore()}>
+        {loading ? T('正在加载…', 'Loading…') : T('↑ 加载更早消息', '↑ Load earlier')}
+      </button>}
       {nodes.map((n, i) => <button key={n.index} type="button"
         className={'gah-msg-nav-item' + (n.index === active ? ' active' : '')}
         aria-label={label(i, n.question)} aria-current={n.index === active ? 'true' : undefined}
