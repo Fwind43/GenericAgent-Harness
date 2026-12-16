@@ -357,6 +357,7 @@ const isUserReply = (m: Message) => m.role === 'user' && !isConductorWake(m) && 
 function askFate(messages: Message[] | undefined, index: number | null): AskFate {
   if (!messages || index == null) return 'open';
   for (const later of messages.slice(index + 1)) {
+    if (!later) continue;
     if (isUserReply(later)) return 'answered';
     if (asksUser(later)) return 'superseded';
   }

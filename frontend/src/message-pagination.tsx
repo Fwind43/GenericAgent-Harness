@@ -193,9 +193,9 @@ export function useMessageWindow(
   // Only mounted rows need their full bodies, including recent replies over the inline budget.
   useEffect(() => {
     for (let stop = end; stop > first;) {
-      if (!messages[stop - 1]?.partial) { stop--; continue; }
+      if (messages[stop - 1] && !messages[stop - 1].partial) { stop--; continue; }
       let start = stop - 1;
-      while (start > first && stop - start < PAGE && messages[start - 1]?.partial) start--;
+      while (start > first && stop - start < PAGE && (!messages[start - 1] || messages[start - 1].partial)) start--;
       void host.loadMessages(start, stop);
       stop = start;
     }

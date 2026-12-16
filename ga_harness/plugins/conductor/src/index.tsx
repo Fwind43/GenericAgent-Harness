@@ -583,8 +583,13 @@ function ProcessHistory({ sid, messages, position }: {
   }, [items.length > 0 || first > 0]);
   useEffect(pin, [items.length, steps, tail?.status]);
   if (!items.length && !first) return <div className="gah-proc-empty">{T('\u6682\u65e0\u6267\u884c\u8fc7\u7a0b', 'No execution steps yet')}</div>;
-  // Keep run numbers stable as earlier pages are inserted.
-  let run = messages.slice(0, first).filter(m => m.role === 'assistant' && (m.stats?.steps ?? m.turns?.length)).length;
+  // Missing pages have no run counts. Use the absolute message number until the prefix is known.
+  let run: number | null = 0;
+  for (let i = 0; i < first; i++) {
+    const m = messages[i];
+    if (!m) { run = null; break; }
+    if (m.role === 'assistant' && (m.stats?.steps ?? m.turns?.length)) run++;
+  }
   return <div className="gah-proc" ref={root}>
     {earlier}
     {before}
@@ -592,13 +597,13 @@ function ProcessHistory({ sid, messages, position }: {
       const text = message.text ?? '';
       const event = message.role === 'user' && (text || message.partial);
       const process = message.role === 'assistant' && (message.turns?.length || message.partial);
-      if (process) run++;
+      if (process && run !== null) run++;
       return <div key={index} className="gah-history-row" data-message-index={index}>
         {event ? <details className="gah-proc-event">
           <summary><span className="gah-proc-event-tag">{notice(message)?.label ?? eventLabel(message)}</span><span className="gah-proc-event-text">{text.replace(/\s+/g, ' ').trim().slice(0, 240)}</span></summary>
           <div className="gah-proc-event-body">{text}</div>
         </details> : process ? <section className="gah-proc-run">
-          <div className="gah-proc-head">{message.status === 'running' ? T('\u540e\u53f0\u5de5\u4f5c\u4e2d', 'Working') : `${T('\u7b2c ', 'Run ')}${run}${T(' \u8f6e', '')}`} · {message.turns?.length ?? 0}{T(' \u6b65', ' steps')}</div>
+          <div className="gah-proc-head">{message.status === 'running' ? T('\u540e\u53f0\u5de5\u4f5c\u4e2d', 'Working') : run === null ? `${T('\u6d88\u606f ', 'Message ')}${index + 1}` : `${T('\u7b2c ', 'Run ')}${run}${T(' \u8f6e', '')}`} · {message.turns?.length ?? 0}{T(' \u6b65', ' steps')}</div>
           <ProcessLog message={message} />
         </section> : null}
       </div>;

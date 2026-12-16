@@ -951,6 +951,8 @@ def test_history_pages_only_on_demand_and_keeps_position(conductor_app, browser,
         count = 6 if process else 12
         pw.expect(rows).to_have_count(count)
         pw.expect(button).to_contain_text("14")
+        if process:
+            pw.expect(rows.last.locator(".gah-proc-head")).to_contain_text("26")
         assert pages == []
         # Track the first previously rendered row through an automatic prepend.
         page.wait_for_function("el => el.scrollTop > 96", arg=box.element_handle())

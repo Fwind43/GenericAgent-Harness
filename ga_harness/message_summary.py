@@ -11,6 +11,12 @@ class SnapshotTail:
     size: int
 
 
+@dataclass(frozen=True)
+class MessageTail:
+    """Only the newest messages, with absolute page coordinates on the session row."""
+    size: int
+
+
 def text_digest(message):
     text = message.get("text")
     if isinstance(text, str):

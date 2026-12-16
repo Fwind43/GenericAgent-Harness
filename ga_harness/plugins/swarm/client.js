@@ -461,7 +461,7 @@
     )) });
   }
   function BossProcessLog({ sid, messages, position }) {
-    var _a;
+    var _a, _b, _c;
     const root = react.useRef(null);
     const stick = react.useRef(((_a = position.current) == null ? void 0 : _a.stick) ?? true);
     const { first, end, earlier, before, after } = sdk.useMessageWindow(sid, messages, root, stick, position);
@@ -469,19 +469,24 @@
     if (!items.length && !first) {
       return /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-empty", children: sdk.T("老板还没有执行记录", "No boss execution steps yet") });
     }
-    let run = messages.slice(0, first).filter((m) => {
-      var _a2, _b;
-      return m.role === "assistant" && (((_a2 = m.stats) == null ? void 0 : _a2.steps) ?? ((_b = m.turns) == null ? void 0 : _b.length));
-    }).length;
+    let run = 0;
+    for (let i = 0; i < first; i++) {
+      const m = messages[i];
+      if (!m) {
+        run = null;
+        break;
+      }
+      if (m.role === "assistant" && (((_b = m.stats) == null ? void 0 : _b.steps) ?? ((_c = m.turns) == null ? void 0 : _c.length))) run++;
+    }
     return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-proc gah-sw-boss-proc", ref: root, children: [
       earlier,
       before,
       items.map(({ message, index }) => {
-        var _a2, _b;
+        var _a2, _b2;
         const text = message.text ?? "";
         const isUser = message.role === "user" && (text || message.partial);
         const isRun = message.role === "assistant" && (((_a2 = message.turns) == null ? void 0 : _a2.length) || message.partial);
-        if (isRun) run++;
+        if (isRun && run !== null) run++;
         return /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-history-row", "data-message-index": index, children: isUser ? /* @__PURE__ */ jsxRuntime.jsxs("details", { className: "gah-proc-event", children: [
           /* @__PURE__ */ jsxRuntime.jsxs("summary", { children: [
             /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-proc-event-tag", children: message.source === "swarm" || text.startsWith("[Swarm]") ? sdk.T("团队唤醒", "Team wake") : sdk.T("用户消息", "User") }),
@@ -490,9 +495,9 @@
           /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-proc-event-body", children: text })
         ] }) : isRun ? /* @__PURE__ */ jsxRuntime.jsxs("section", { className: "gah-proc-run", children: [
           /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-proc-head", children: [
-            message.status === "running" ? sdk.T("老板处理中", "Boss working") : `${sdk.T("第 ", "Run ")}${run}${sdk.T(" 轮", "")}`,
+            message.status === "running" ? sdk.T("老板处理中", "Boss working") : run === null ? `${sdk.T("消息 ", "Message ")}${index + 1}` : `${sdk.T("第 ", "Run ")}${run}${sdk.T(" 轮", "")}`,
             " · ",
-            ((_b = message.turns) == null ? void 0 : _b.length) ?? 0,
+            ((_b2 = message.turns) == null ? void 0 : _b2.length) ?? 0,
             sdk.T(" 步", " steps")
           ] }),
           /* @__PURE__ */ jsxRuntime.jsx(sdk.ProcessLog, { message })

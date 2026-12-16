@@ -1,3 +1,4 @@
+import { host } from '../store';
 import { useMessageNotice } from '../message-notices';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { T } from '../i18n';
@@ -50,14 +51,15 @@ function unchanged(a: OutlineProps, b: OutlineProps) {
   if (b.open || a.messages.length !== b.messages.length) return false;
   for (let i = 0; i < a.messages.length; i++) {
     const prev = a.messages[i], next = b.messages[i];
-    if (prev !== next && (prev.role === 'user' || next.role === 'user')) return false;
+    if (prev !== next && (prev?.role === 'user' || next?.role === 'user')) return false;
   }
   return true;
 }
 
 const Outline = memo(function Outline({ messages, scroll, first, jump, open, setOpen }: OutlineProps) {
   const describe = useMessageNotice();
-  // The outline covers all questions, including pages that haven't been mounted yet.
+  // The closed rail covers cached questions only. Opening it requests the missing previews.
+  useEffect(() => { if (open) void host.loadOutlines(); }, [open]);
   const nodes = useMemo(() => {
     const out: { index: number; question: string; answer: string }[] = [];
     messages.forEach((m, index) => {
@@ -78,7 +80,7 @@ const Outline = memo(function Outline({ messages, scroll, first, jump, open, set
   // Opening the list keeps the current message in view inside a long, scrolling panel.
   useLayoutEffect(() => {
     if (open) panel.current?.querySelector<HTMLElement>('.gah-msg-nav-item.active')?.scrollIntoView({ block: 'nearest' });
-  }, [open]);
+  }, [open, nodes.length]);
   const [box, setBox] = useState<{ top: number; height: number } | null>(null);
   const measure = useCallback(() => {
     const node = scroll.current;
@@ -113,13 +115,16 @@ const Outline = memo(function Outline({ messages, scroll, first, jump, open, set
     node.addEventListener('scroll', onScroll, { passive: true });
     return () => { ro.disconnect(); node.removeEventListener('scroll', onScroll); cancelAnimationFrame(frame); };
   }, [measure]);
-  if (nodes.length < 2 || !box) return null;
+  const hasEarlier = messages.length > 0 && !messages[0];
+  if ((nodes.length < 2 && !hasEarlier) || !box) return null;
   const label = (i: number, q: string) => T('跳到第 ', 'Jump to message ') + (i + 1) + T(' 条：', ': ') + q;
   return <nav className={'gah-msg-nav' + (open ? ' open' : '')} aria-label={T('消息导航', 'Message navigation')}
     style={{ top: box.top + box.height / 2 }} onMouseEnter={show} onMouseLeave={() => hide()}
     onFocus={show} onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) hide(0); }}
     onKeyDown={e => { if (e.key === 'Escape') { setOpen(false); (document.activeElement as HTMLElement | null)?.blur(); } }}>
     <div className="gah-msg-nav-rail" aria-hidden={open || undefined}>
+      {hasEarlier && !nodes.length && <button type="button" className="gah-msg-nav-node"
+        aria-label={T('加载消息导航', 'Load message navigation')} onClick={show}><span /></button>}
       {nodes.map((n, i) => <button key={n.index} type="button" tabIndex={open ? -1 : 0}
         className={'gah-msg-nav-node' + (n.index === active ? ' active' : '')}
         aria-label={label(i, n.question)} aria-current={n.index === active ? 'true' : undefined}

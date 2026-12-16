@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { T } from '../i18n';
+import { host } from '../store';
 import type { Message } from '../types';
 
 const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
@@ -40,7 +41,7 @@ export function sessionStats(messages: Message[], now?: number) {
   let runs = 0, steps = 0, llm = 0, tools = 0, ttft = 0, ttftN = 0, genOut = 0, genSec = 0;
   let input = 0, output = 0, cached = 0, usageSeen = false;
   for (const m of messages) {
-    if (m.role !== 'assistant') continue;
+    if (m?.role !== 'assistant') continue;
     runs += 1;
     const turns = m.turns ?? [];
     if (m.page_stub && m.stats) {
@@ -91,9 +92,14 @@ export function SessionStats({ messages }: { messages: Message[] }) {
   const live = messages.some(m => (m.turns ?? []).some(t => inFlight(m, t)));
   const now = useNow(live);
   const groups = sessionStats(messages, live ? now : undefined);
-  if (!groups.length) return null;
+  const incomplete = messages.findIndex(m => !m) >= 0;
+  if (!groups.length && !incomplete) return null;
   return (
     <div className="gah-stats" aria-label={T('会话统计', 'Session stats')}>
+      {incomplete && <button type="button" className="gah-stats-group" onClick={() => void host.loadOutlines()}
+        title={T('仅统计已加载消息，点击查看全部', 'Loaded messages only. Click for session totals.')}>
+        {T('已加载 · 查看全部', 'Loaded · Show totals')}
+      </button>}
       {groups.map((g, i) => (
         <span key={i} className="gah-stats-group">
           {i > 0 && <span className="gah-stats-sep" aria-hidden="true">|</span>}

@@ -612,7 +612,7 @@
     return null;
   }
   function ProcessHistory({ sid, messages, position }) {
-    var _a, _b, _c;
+    var _a, _b, _c, _d, _e;
     const notice = sdk.useMessageNotice();
     const root = react.useRef(null), stick = react.useRef(((_a = position.current) == null ? void 0 : _a.stick) ?? true);
     const { first, end, earlier, before, after } = sdk.useMessageWindow(sid, messages, root, stick, position);
@@ -646,10 +646,15 @@
     }, [items.length > 0 || first > 0]);
     react.useEffect(pin, [items.length, steps, tail == null ? void 0 : tail.status]);
     if (!items.length && !first) return /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-proc-empty", children: sdk.T("暂无执行过程", "No execution steps yet") });
-    let run = messages.slice(0, first).filter((m) => {
-      var _a2, _b2;
-      return m.role === "assistant" && (((_a2 = m.stats) == null ? void 0 : _a2.steps) ?? ((_b2 = m.turns) == null ? void 0 : _b2.length));
-    }).length;
+    let run = 0;
+    for (let i = 0; i < first; i++) {
+      const m = messages[i];
+      if (!m) {
+        run = null;
+        break;
+      }
+      if (m.role === "assistant" && (((_d = m.stats) == null ? void 0 : _d.steps) ?? ((_e = m.turns) == null ? void 0 : _e.length))) run++;
+    }
     return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-proc", ref: root, children: [
       earlier,
       before,
@@ -658,7 +663,7 @@
         const text = message.text ?? "";
         const event = message.role === "user" && (text || message.partial);
         const process = message.role === "assistant" && (((_a2 = message.turns) == null ? void 0 : _a2.length) || message.partial);
-        if (process) run++;
+        if (process && run !== null) run++;
         return /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-history-row", "data-message-index": index, children: event ? /* @__PURE__ */ jsxRuntime.jsxs("details", { className: "gah-proc-event", children: [
           /* @__PURE__ */ jsxRuntime.jsxs("summary", { children: [
             /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-proc-event-tag", children: ((_b2 = notice(message)) == null ? void 0 : _b2.label) ?? eventLabel(message) }),
@@ -667,7 +672,7 @@
           /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-proc-event-body", children: text })
         ] }) : process ? /* @__PURE__ */ jsxRuntime.jsxs("section", { className: "gah-proc-run", children: [
           /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-proc-head", children: [
-            message.status === "running" ? sdk.T("后台工作中", "Working") : `${sdk.T("第 ", "Run ")}${run}${sdk.T(" 轮", "")}`,
+            message.status === "running" ? sdk.T("后台工作中", "Working") : run === null ? `${sdk.T("消息 ", "Message ")}${index + 1}` : `${sdk.T("第 ", "Run ")}${run}${sdk.T(" 轮", "")}`,
             " · ",
             ((_c2 = message.turns) == null ? void 0 : _c2.length) ?? 0,
             sdk.T(" 步", " steps")

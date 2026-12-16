@@ -51,6 +51,32 @@ afterEach(() => {
   }
 });
 
+test('tail snapshots leave holes, retain loaded pages on append and never replace bodies with late previews', async () => {
+  const store = new HostStore();
+  const items = Array.from({ length: 216 }, (_, i) => ({ role: 'user', text: String(i) }));
+  const tail = total => state('a', { messages_start: total - 12, messages_total: total, messages: items.slice(total - 12, total) });
+  store.setState(tail(215));
+  const rows = () => store.getSnapshot().state.messages;
+  assert.equal(rows().length, 215);
+  assert.equal(202 in rows(), false);
+  assert.equal(rows()[203].text, '203');
+  assert.equal(requests.length, 0);
+  const previews = store.loadOutlines();
+  assert.match(requests[0].url, /start=3&end=203.*outlines=1/);
+  const page = store.loadMessages(191, 203);
+  await answer(1, { session_id: 'a', start: 191, messages: items.slice(191, 203) });
+  assert.equal(await page, true);
+  store.setState(tail(216));
+  const stubs = (a, b) => items.slice(a, b).map(m => ({ ...m, partial: true }));
+  await answer(0, { session_id: 'a', start: 3, messages: stubs(3, 203) });
+  assert.match(requests[2].url, /start=0&end=3.*outlines=1/);
+  await answer(2, { session_id: 'a', start: 0, messages: stubs(0, 3) });
+  await previews;
+  assert.deepEqual(rows().slice(191), items.slice(191));
+  assert.equal(rows()[0].partial, true);
+  assert.equal(rows()[190].partial, true);
+});
+
 test('history retries failed pages, shares requests and preserves loaded rows on append', async () => {
   const store = new HostStore();
   const stub = { role: 'user', partial: true, text: 'same preview', text_digest: 'v1' };

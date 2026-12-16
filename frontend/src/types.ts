@@ -54,7 +54,12 @@ export interface Run {
   id: string; session_id: string; source: string; status: Status | 'cancelling'; seq: number;
   workspace: string; project_id?: string | null; created: number; ended?: number | null; error?: string | null;
 }
-export interface RunEvent {
+export interface MessagePage {
+  /** Wire-only offset. The host exposes a sparse array with absolute row indices. */
+  messages_start?: number;
+  messages_total?: number;
+}
+export interface RunEvent extends MessagePage {
   run_id: string; session_id: string; seq: number; run?: Run;
   messages?: Message[]; message?: Message; name?: string; data?: Json;
   /** Durable run events: message fields (``head``) and the one turn they changed. */
@@ -71,7 +76,7 @@ export interface DesktopWindow {
   width?: number; height?: number; focusable?: boolean; tray?: string; data?: Record<string, unknown>;
 }
 export interface WebManifest { name: string; rev: number; script?: string; style?: string; head?: string; order?: number; desktop?: DesktopWindow[] }
-export interface HostState {
+export interface HostState extends MessagePage {
   _snapshot_id?: string;
   running: boolean; messages: Message[]; session_id?: string; sessions?: Session[];
   web_plugins?: WebManifest[]; scope?: Scope; plugins_enabled?: boolean;

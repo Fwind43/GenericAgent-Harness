@@ -1,6 +1,7 @@
 """Issue #20/#22: page payloads trim long assistant text and tool args, keep a bounded full tail."""
 import importlib
 import json
+import threading
 from types import SimpleNamespace
 
 main = importlib.import_module("ga_harness.plugins.ui-web.main")
@@ -87,7 +88,8 @@ def test_outline_keeps_tail_within_byte_budget():
 
 
 def _host(messages):
-    return SimpleNamespace(sessions=None, runs=None, _transcript=lambda sid: (200, messages))
+    return SimpleNamespace(sessions=None, runs=None, messages=messages, lock=threading.RLock(),
+                           _transcript=lambda sid: (200, messages))
 
 
 def test_message_page_full_text_flag_and_cap():
@@ -109,6 +111,47 @@ def test_tool_data_field_args_and_both():
     status, body = main.WebFrontend.tool_data(host, dict(q, field=["both"]))
     assert status == 200 and body["args"] == args and body["data"] == "ok"
     assert main.WebFrontend.tool_data(host, dict(q, field=["nope"]))[0] == 400
+
+
+def test_session_selection_and_events_only_send_the_last_page(tmp_path, monkeypatch):
+    from ga_harness.sessions import Sessions
+    from tests.test_sessions import agent
+    from tests.test_ui_web import _start
+
+    rt, fe, off, _ = _start(tmp_path)
+    sessions = fe.sessions = Sessions(agent(), tmp_path / "sessions.sqlite3")
+    fe.runs = SimpleNamespace(active_for=lambda sid: None, listing=lambda: [],
+                              live_snapshot=lambda sid, **kw: None, busy=False)
+    try:
+        sid = sessions.current()["id"]
+        messages = [_assistant(f"reply {i}") for i in range(1012)]
+        sessions.save(messages)
+        sessions.change("new")
+        # Fail if selection or refresh scans previews or the full transcript.
+        with monkeypatch.context() as m:
+            def unexpected(*args, **kwargs):
+                raise AssertionError("read historical rows on initial load")
+
+            m.setattr(Sessions, "_snapshot", unexpected)
+            m.setattr(Sessions, "_load", unexpected)
+            code, selected = fe.session_action({"action": "select", "id": sid})
+            assert code == 200
+            event = main._slim_event({"messages": messages})
+            for data in (selected, fe.snapshot(), event):
+                assert (data["messages_start"], data["messages_total"]) == (1000, 1012)
+                assert [x["text"] for x in data["messages"]] == [x["text"] for x in messages[-12:]]
+        query = {"session_id": [sid], "start": ["14"], "end": ["26"]}
+        status, page = fe.message_page(query)
+        assert status == 200 and page["total"] == 1012
+        assert [m["turns"] for m in page["messages"]] == [m["turns"] for m in messages[14:26]]
+        status, outlines = fe.message_page(dict(query, outlines=["1"]))
+        assert status == 200 and len(outlines["messages"]) == 12
+        assert all(x["partial"] and "turns" not in x for x in outlines["messages"])
+        assert outlines["messages"][0]["text"] == "reply 14"
+    finally:
+        off()
+        rt.dispose()
+        sessions.close()
 
 
 def test_session_select_broadcasts_lightweight_event_not_full_snapshot(tmp_path):

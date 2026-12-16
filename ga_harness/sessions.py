@@ -14,7 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from . import model_keys, startup
-from .message_summary import SnapshotTail, page_stub
+from .message_summary import MessageTail, SnapshotTail, page_stub
 
 log = logging.getLogger(__name__)
 
@@ -496,18 +496,18 @@ class Sessions:
     _UPSERT_PREVIEW = "INSERT OR REPLACE INTO session_previews (session_id,idx,digest,preview) VALUES (?,?,?,?)"
 
     @classmethod
-    def _snapshot(cls, db, sid, keep):
+    def _snapshot(cls, db, sid, keep, *, start=0, end=None):
         # This index covers the history scan. Check digests too: older applications
         # sharing a database can rewrite a branch without updating its previews.
         last = db.execute("SELECT MAX(idx) FROM session_messages WHERE session_id=?", (sid,)).fetchone()[0]
         if last is None:
             return []
-        cut = max(0, last + 1 - max(0, keep))
+        cut = max(0, last + 1 - max(0, keep)) if end is None else min(end, last + 1)
         parts, missing = [], []
         for idx, digest, preview in db.execute(
             "SELECT m.idx,m.digest,p.preview FROM session_messages AS m INDEXED BY session_message_digest "
             "LEFT JOIN session_previews AS p ON p.session_id=m.session_id AND p.idx=m.idx AND p.digest=m.digest "
-            "WHERE m.session_id=? AND m.idx<? ORDER BY m.idx", (sid, cut)
+            "WHERE m.session_id=? AND m.idx>=? AND m.idx<? ORDER BY m.idx", (sid, start, cut)
         ):
             if preview is None:
                 missing.append((idx, digest, len(parts)))
@@ -528,9 +528,10 @@ class Sessions:
                 parts[pos] = preview
                 repairs.append((sid, idx, digest, preview))
             db.executemany(cls._UPSERT_PREVIEW, repairs)
-        parts.extend(row[0] for row in db.execute(
-            "SELECT body FROM session_messages WHERE session_id=? AND idx>=? ORDER BY idx", (sid, cut)
-        ))
+        if end is None:
+            parts.extend(row[0] for row in db.execute(
+                "SELECT body FROM session_messages WHERE session_id=? AND idx>=? ORDER BY idx", (sid, cut)
+            ))
         return json.loads("[" + ",".join(parts) + "]")
 
     @classmethod
@@ -596,7 +597,17 @@ class Sessions:
             legacy = result["messages"]
             if not legacy and db is None:
                 raise RuntimeError("decoding a migrated transcript needs the open connection")
-            result["messages"] = json.loads(legacy) if legacy else cls._load(db, result["id"], legacy, tail=tail)
+            if isinstance(tail, MessageTail):
+                if legacy:
+                    items = json.loads(legacy)
+                    total = len(items)
+                else:
+                    total = cls._message_count(db, result["id"])
+                start = max(0, total - max(0, tail.size))
+                result.update(messages_start=start, messages_total=total,
+                              messages=items[start:] if legacy else cls._range(db, result["id"], start, total))
+            else:
+                result["messages"] = json.loads(legacy) if legacy else cls._load(db, result["id"], legacy, tail=tail)
         if "state" in result:
             result["state"] = json.loads(result["state"])
         return result
@@ -647,8 +658,21 @@ class Sessions:
             with self._db() as db:
                 return self._decode(db.execute(f"SELECT {cols} FROM {table} WHERE id=? AND deleted=0", (sid,)).fetchone(), db, tail=tail)
 
-    def message_range(self, sid, start, end):
-        """Return (total_count, full_messages[start:end]) for one live chat."""
+    @staticmethod
+    def _message_count(db, sid):
+        # Indices form a dense zero-based prefix. MAX seeks to its end; COUNT scans it.
+        last = db.execute("SELECT MAX(idx) FROM session_messages WHERE session_id=?", (sid,)).fetchone()[0]
+        return 0 if last is None else last + 1
+
+    @staticmethod
+    def _range(db, sid, start, end):
+        rows = db.execute(
+            "SELECT body FROM session_messages WHERE session_id=? AND idx>=? AND idx<? ORDER BY idx",
+            (sid, start, end))
+        return json.loads("[" + ",".join(row[0] for row in rows) + "]")
+
+    def message_range(self, sid, start, end, *, outlines=False):
+        """Return (total_count, messages[start:end]); only touch previews on explicit request."""
         start = max(0, int(start))
         end = max(start, int(end))
         with self.lock:
@@ -657,21 +681,14 @@ class Sessions:
                 row = db.execute("SELECT messages FROM sessions WHERE id=? AND deleted=0", (sid,)).fetchone()
                 if row is None:
                     raise ValueError("session not found")
-                legacy = row["messages"]
-                if legacy:
-                    text = legacy
-                    total = None
-                else:
-                    total = db.execute("SELECT COUNT(*) FROM session_messages WHERE session_id=?", (sid,)).fetchone()[0]
-                    rows = db.execute(
-                        "SELECT body FROM session_messages WHERE session_id=? AND idx>=? AND idx<? ORDER BY idx",
-                        (sid, start, end),
-                    ).fetchall()
-                    text = "[" + ",".join(r[0] for r in rows) + "]"
-        if total is None:
-            all_msgs = json.loads(text)
-            return len(all_msgs), all_msgs[start:end]
-        return total, json.loads(text)
+                if row["messages"]:
+                    items = json.loads(row["messages"])
+                    page = items[start:end]
+                    return len(items), [page_stub(m) for m in page] if outlines else page
+                total = self._message_count(db, sid)
+                if outlines:
+                    return total, self._snapshot(db, sid, 0, start=start, end=end)
+                return total, self._range(db, sid, start, end)
 
     def message_at(self, sid, index):
         """Return one full message by 0-based index, or None if out of range."""

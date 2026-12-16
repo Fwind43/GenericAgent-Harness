@@ -54,7 +54,7 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 from ga_harness import model_keys, paths, presets, uploads
-from ga_harness.message_summary import (OUTLINE_TEXT, SnapshotTail, clip_outline as _clip_outline,
+from ga_harness.message_summary import (OUTLINE_TEXT, MessageTail, clip_outline as _clip_outline,
                                         page_stub as _page_stub, text_digest as _text_digest)
 from ga_harness.sessions import EFFORTS, apply_effort
 from ga_harness.startup import progress
@@ -212,14 +212,12 @@ def _slim_messages(messages, *, keep_text=False):
     return [_page_message(m, keep_text=keep_text) for m in messages] if isinstance(messages, list) else messages
 
 
-# Opening a long conversation used to ship every turn of every message. Pages render only
-# the newest messages, so older ones go out as outlines: same position in the list (every
-# index the page sends back stays absolute), enough for counters, navigation and branch
-# signatures, while the bodies come from ``GET /api/messages`` once they are scrolled to.
+# A snapshot carries one tail page with absolute coordinates, not a transcript of
+# previews. Older bodies and navigation outlines are separate range requests.
 # In addition to the item cap (MESSAGES_FULL_TAIL), snapshots enforce a per-message and total
 # byte budget so a burst of huge replies cannot stall remote /api/state or select transfers.
 MESSAGES_FULL_TAIL = 12
-SNAPSHOT_TAIL = SnapshotTail(MESSAGES_FULL_TAIL)
+SNAPSHOT_TAIL = MessageTail(MESSAGES_FULL_TAIL)
 MESSAGES_FULL_BYTES = 256 * 1024
 MESSAGE_FULL_MAX_BYTES = 128 * 1024
 MESSAGES_PAGE_MAX = 200
@@ -314,12 +312,28 @@ def _snapshot_messages(messages):
     return history + _outline_messages(_slim_messages(messages[cut:]))
 
 
+def _tail_page(data):
+    """Normalize both full (legacy/events) and already windowed (DB/live) transcripts."""
+    items = data.get("messages")
+    if isinstance(items, list):
+        total = data.get("messages_total", len(items))
+        tail = items[-MESSAGES_FULL_TAIL:]
+        if total > len(tail):
+            data.update(messages_start=total - len(tail), messages_total=total, messages=tail)
+        else:
+            # A complete transcript keeps the original snapshot/event shape.
+            data.pop("messages_start", None)
+            data.pop("messages_total", None)
+    return data
+
+
 def _slim_event(data):
     """A run event as sent to pages: same envelope, prompt text left out."""
     if not isinstance(data, dict):
         return data
     out = dict(data)
     if "messages" in out:
+        _tail_page(out)
         out["messages"] = _snapshot_messages(out["messages"])
     if "message" in out:
         out["message"] = _slim_message(out["message"])
@@ -829,7 +843,7 @@ class WebFrontend:
                 active = self.runs.active_for(selected["id"])
                 # Incremental run events resume from the live transcript; pair it
                 # with its own stream position so no fragment is lost or doubled.
-                live = self.runs.live_snapshot(selected["id"]) if active else None
+                live = self.runs.live_snapshot(selected["id"], window=slice(-MESSAGES_FULL_TAIL, None)) if active else None
                 if live:
                     # The live copy replaces the stored transcript, so do not parse that one.
                     messages, selected_state = live["messages"], self.sessions.state_of(selected["id"])
@@ -841,6 +855,7 @@ class WebFrontend:
                     else:
                         selected = self.sessions.current(tail=SNAPSHOT_TAIL)
                     messages, selected_state = selected["messages"], selected["state"]
+                data["messages_total"] = (live or selected).get("messages_total", len(messages))
                 private_messages = True
                 data.update(session_id=selected["id"], messages=messages,
                             running=active is not None, run_id=active["id"] if active else None,
@@ -864,6 +879,7 @@ class WebFrontend:
             data["presets"] = presets.catalog(((selected_state if self.runs else None) or {}).get("preset"))
         # Messages decoded from the DB or copied from the live run are already private to this
         # snapshot; only share-prone data needs copying.
+        _tail_page(data)
         fresh = data.pop("messages") if private_messages else None
         data = copy.deepcopy(data)
         if fresh is not None:
@@ -1400,8 +1416,8 @@ class WebFrontend:
     def message_page(self, query):
         """GET /api/messages?session_id=SID&start=I&end=J[&full_text=1]: whole messages ``[I, J)`` of a transcript.
 
-        Snapshots carry older messages as outlines (see ``_outline_messages``); pages fetch
-        the bodies of the ones they show from here. At most ``MESSAGES_PAGE_MAX`` per call.
+        ``outlines=1`` reads only lightweight previews for navigation and totals.
+        At most ``MESSAGES_PAGE_MAX`` messages per call.
         ``full_text=1`` retains un-trimmed assistant ``text`` (capped to ``MESSAGES_FULL_TEXT_MAX``).
         """
         try:
@@ -1410,32 +1426,29 @@ class WebFrontend:
         except (TypeError, ValueError):
             return 400, {"error": "start and end must be integers"}
         full_text = (query.get("full_text", [""])[0] or "").lower() in ("1", "true")
+        outlines = query.get("outlines", [""])[0] == "1"
         page_max = MESSAGES_FULL_TEXT_MAX if full_text else MESSAGES_PAGE_MAX
+        end = max(start, min(end, start + page_max))
         sid = query.get("session_id", [None])[0]
         if sid and self.sessions:
             try:
-                live = self.runs.live_snapshot(sid) if self.runs else None
+                live = self.runs.live_snapshot(sid, window=slice(start, end)) if self.runs else None
                 if live:
-                    messages = live["messages"]
-                    end = max(start, min(end, len(messages), start + page_max))
-                    return 200, {"session_id": sid, "start": start, "total": len(messages),
-                                 "messages": _slim_messages(messages[start:end], keep_text=full_text)}
-                capped = max(start, min(end, start + page_max))
-                total, page = self.sessions.message_range(sid, start, capped)
-                return 200, {"session_id": sid, "start": start, "total": total,
-                             "messages": _slim_messages(page, keep_text=full_text)}
+                    total, page = live["messages_total"], live["messages"]
+                else:
+                    total, page = self.sessions.message_range(sid, start, end, outlines=outlines)
             except ValueError as e:
                 return 404, {"error": str(e)}
             except Exception as e:  # noqa: BLE001
                 return 503, {"error": f"session storage could not be read: {e}"}
-        status, messages = self._transcript(sid)
-        if status != 200:
-            return status, messages
-        if not isinstance(messages, list):
-            return 404, {"error": "session has no messages"}
-        end = max(start, min(end, len(messages), start + page_max))
-        return 200, {"session_id": sid, "start": start, "total": len(messages),
-                     "messages": _slim_messages(messages[start:end], keep_text=full_text)}
+        else:
+            with self.lock:
+                total, page = len(self.messages), self.messages[start:end]
+        if outlines:
+            page = [m if m.get("partial") else _page_stub(m) for m in page]
+        else:
+            page = _slim_messages(page, keep_text=full_text)
+        return 200, {"session_id": sid, "start": start, "total": total, "messages": page}
 
     def tool_data(self, query):
         """GET /api/tool-data?session_id=SID&index=I&turn=N&tool=K[&field=data|args|both]: one full tool payload.
@@ -1455,10 +1468,9 @@ class WebFrontend:
         sid = query.get("session_id", [None])[0]
         if sid and self.sessions:
             try:
-                live = self.runs.live_snapshot(sid) if self.runs else None
+                live = self.runs.live_snapshot(sid, window=slice(index, index + 1)) if self.runs else None
                 if live:
-                    messages = live["messages"]
-                    message = messages[index] if isinstance(messages, list) and 0 <= index < len(messages) else None
+                    message = live["messages"][0] if index >= 0 and live["messages"] else None
                 else:
                     message = self.sessions.message_at(sid, index)
             except ValueError as e:

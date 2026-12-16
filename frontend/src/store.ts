@@ -87,6 +87,27 @@ export class HostStore {
     if (!batch) this.flush();
     else if (!this.flushTimer) this.flushTimer = setTimeout(this.flush, 50);
   }
+  // Page requests must not cross a switch, rewind, or replacement of the transcript.
+  private historyVersion = 0;
+  private mergePage(messages: Message[], start = 0, sameSession = true) {
+    const prev = this.snapshot.state.messages;
+    const reusable = sameSession && start + messages.length >= prev.length && start <= prev.length
+      && messages.every((item, i) => {
+        const old = prev[start + i];
+        if (!old) return true;
+        if (old.role !== item.role || old.run_id !== item.run_id || old.created_at !== item.created_at) return false;
+        if (item.role === 'user') return old.text_digest && item.text_digest
+          ? old.text_digest === item.text_digest : old.text === item.text;
+        return true;
+      });
+    if (!reusable) ++this.historyVersion;
+    if (!start) return reusable ? keepLoaded(prev, messages) : messages;
+    const result = reusable ? prev.slice(0, start) : new Array<Message>(start);
+    messages.forEach((m, i) => {
+      result[start + i] = reusable && matchesOutline(m, prev[start + i]) ? prev[start + i] : m;
+    });
+    return result;
+  }
   setState = (state: HostState) => {
     const id = isServerSnapshot(state) ? state._snapshot_id : undefined;
     if (id) {
@@ -100,8 +121,11 @@ export class HostStore {
     setViewing(state.session_id);
     this.runSeq = new Map((state.runs ?? []).map(run => [run.id, run.seq]));
     const prev = this.snapshot.state;
-    if (prev.session_id === state.session_id && Array.isArray(state.messages) && Array.isArray(prev.messages))
-      state = { ...state, messages: keepLoaded(prev.messages, state.messages) };
+    if (Array.isArray(state.messages)) {
+      const { messages_start, messages_total, ...rest } = state;
+      const start = messages_total === (messages_start ?? 0) + state.messages.length ? messages_start : 0;
+      state = { ...rest, messages: this.mergePage(state.messages, start, prev.session_id === state.session_id) };
+    }
     this.update({ state });
   };
   // The latest navigation owns the indicator; an older request's cleanup cannot dismiss it.
@@ -142,7 +166,7 @@ export class HostStore {
     // whole message; fold them into the local copy so unchanged turns keep
     // their identity and memoized rendering.
     const folds = current && !event.messages && (kind === 'run.event' || !!event.message);
-    const index = folds ? state.messages.findLastIndex(item => item.role === 'assistant' && item.run_id === event.run_id) : -1;
+    const index = folds ? state.messages.findLastIndex(item => item?.role === 'assistant' && item.run_id === event.run_id) : -1;
     // A missed initial event or fragment cannot be folded: reload the live transcript.
     if (folds && (index < 0 || (kind === 'run.event' && last !== undefined && event.seq !== last + 1))) {
       this.resync(kind, event); return;
@@ -159,7 +183,10 @@ export class HostStore {
     const runs = record ? [record, ...(state.runs ?? []).filter(run => run.id !== record.id)] : state.runs;
     let next: HostState = { ...state, runs };
     if (current) {
-      if (event.messages) next = { ...next, messages: keepLoaded(state.messages, event.messages) };
+      if (event.messages) {
+        const start = event.messages_total === (event.messages_start ?? 0) + event.messages.length ? event.messages_start : 0;
+        next.messages = this.mergePage(event.messages, start);
+      }
       else if (folds) {
         const old = state.messages[index], message = event.message ?? fold(old, event);
         if (message !== old) {
@@ -306,10 +333,10 @@ export class HostStore {
       listen<unknown>('plugin', data => this.emit('plugin', data));
       listen<{ task: string; model?: string; reasoning_effort?: string; created_at?: number }>('start', data => {
         const state = this.snapshot.state;
-        this.setState({ ...state, running: true, messages: [...state.messages,
+        this.setState({ ...state, running: true, messages: state.messages.concat(
           { role: 'user', text: data.task, status: 'done', created_at: data.created_at },
           { role: 'assistant', text: '', status: 'running', model: data.model, reasoning_effort: data.reasoning_effort, created_at: data.created_at },
-        ] });
+        ) });
         this.emit('start', data);
       });
       listen<{ text: string }>('chunk', data => this.last(m => ({ ...m, text: (m.text ?? '') + data.text }), true));
@@ -374,31 +401,51 @@ export class HostStore {
   }
   report(error: unknown) { this.notice(errorText(error)); }
   private loadingPages = new Map<string, Promise<boolean>>();
-  /** Share the same in-flight page across views. Only expose a fully hydrated range. */
-  loadMessages(start: number, end: number): Promise<boolean> {
+  /** Only an explicit navigation or totals request needs the missing previews. */
+  async loadOutlines() {
+    const version = this.historyVersion;
+    let end = this.snapshot.state.messages.length;
+    while (end > 0 && version === this.historyVersion) {
+      const { messages } = this.snapshot.state;
+      while (end && messages[end - 1]) end--;
+      if (!end) break;
+      let start = end - 1;
+      while (start && end - start < 200 && !messages[start - 1]) start--;
+      if (!await this.loadMessages(start, end, true)) return;
+      end = start;
+    }
+  }
+  /** Share the same in-flight page across views. Never downgrade a hydrated message. */
+  loadMessages(start: number, end: number, outlines = false): Promise<boolean> {
     const { session_id: sid = '', messages } = this.snapshot.state;
     if (start < 0 || end <= start || end > messages.length) return Promise.resolve(false);
-    if (!messages.slice(start, end).some(m => m.partial)) return Promise.resolve(true);
-    const key = `${sid}:${start}:${end}`;
+    // Array.some skips the holes left by a tail-only snapshot.
+    let i = start;
+    while (i < end && messages[i] && (outlines || !messages[i].partial)) i++;
+    if (i === end) return Promise.resolve(true);
+    const version = this.historyVersion;
+    const key = `${version}:${sid}:${start}:${end}:${outlines}`;
     const pending = this.loadingPages.get(key);
     if (pending) return pending;
     const query = new URLSearchParams({ start: String(start), end: String(end) });
     if (sid) query.set('session_id', sid);
+    if (outlines) query.set('outlines', '1');
     const load = request<{ session_id?: string; start: number; messages: Message[] }>(`/api/messages?${query}`).then(page => {
       const state = this.snapshot.state;
-      if ((state.session_id ?? '') !== sid || (page.session_id ?? '') !== sid || page.start !== start
+      if (version !== this.historyVersion || (state.session_id ?? '') !== sid || (page.session_id ?? '') !== sid || page.start !== start
           || !Array.isArray(page.messages) || page.messages.length !== end - start || end > state.messages.length) return false;
       const next = state.messages.slice();
       for (const [offset, full] of page.messages.entries()) {
         const index = start + offset;
-        if (!next[index].partial) continue;
-        if (!matchesOutline(next[index], full)) return false;
+        const old = next[index];
+        if (old && (outlines || !old.partial)) continue;
+        if (old && !matchesOutline(old, full)) return false;
         next[index] = full;
       }
       this.update({ state: { ...state, messages: next } });
       return true;
     }, error => {
-      if ((this.snapshot.state.session_id ?? '') === sid) this.report(error);
+      if (version === this.historyVersion && (this.snapshot.state.session_id ?? '') === sid) this.report(error);
       return false;
     }).finally(() => this.loadingPages.delete(key));
     this.loadingPages.set(key, load);

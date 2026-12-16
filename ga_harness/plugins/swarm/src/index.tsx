@@ -610,7 +610,13 @@ function BossProcessLog({ sid, messages, position }: {
   if (!items.length && !first) {
     return <div className="gah-sw-empty">{T('老板还没有执行记录', 'No boss execution steps yet')}</div>;
   }
-  let run = messages.slice(0, first).filter(m => m.role === 'assistant' && (m.stats?.steps ?? m.turns?.length)).length;
+  // Missing pages have no run counts. Use the absolute message number until the prefix is known.
+  let run: number | null = 0;
+  for (let i = 0; i < first; i++) {
+    const m = messages[i];
+    if (!m) { run = null; break; }
+    if (m.role === 'assistant' && (m.stats?.steps ?? m.turns?.length)) run++;
+  }
   return (
     <div className="gah-proc gah-sw-boss-proc" ref={root}>
       {earlier}
@@ -619,7 +625,7 @@ function BossProcessLog({ sid, messages, position }: {
         const text = message.text ?? '';
         const isUser = message.role === 'user' && (text || message.partial);
         const isRun = message.role === 'assistant' && (message.turns?.length || message.partial);
-        if (isRun) run++;
+        if (isRun && run !== null) run++;
         return (
           <div key={index} className="gah-history-row" data-message-index={index}>
             {isUser ? (
@@ -635,7 +641,7 @@ function BossProcessLog({ sid, messages, position }: {
             ) : isRun ? (
               <section className="gah-proc-run">
                 <div className="gah-proc-head">
-                  {message.status === 'running' ? T('老板处理中', 'Boss working') : `${T('第 ', 'Run ')}${run}${T(' 轮', '')}`}
+                  {message.status === 'running' ? T('老板处理中', 'Boss working') : run === null ? `${T('消息 ', 'Message ')}${index + 1}` : `${T('第 ', 'Run ')}${run}${T(' 轮', '')}`}
                   {' · '}{message.turns?.length ?? 0}{T(' 步', ' steps')}
                 </div>
                 <ProcessLog message={message} />

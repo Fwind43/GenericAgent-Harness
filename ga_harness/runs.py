@@ -303,17 +303,21 @@ class Runs:
             row = db.execute("SELECT * FROM runs WHERE session_id=? AND status IN ('running','cancelling')", (session_id,)).fetchone()
             return dict(row) if row else None
 
-    def live_snapshot(self, session_id):
+    def live_snapshot(self, session_id, *, window=None):
         """In-memory transcript and stream position of the session's active run.
 
-        The stored transcript lags stream fragments by up to one flush interval,
-        so a client that resumes incremental events must start from this copy.
+        A slice limits copying to a requested page. Capture the absolute range,
+        total and stream position under the same lock as the messages.
         """
         with self.lock:
             for rid, live in self.live.items():
                 if live["session_id"] == session_id:
-                    return {"run_id": rid, "seq": live["seq"],
-                            "messages": copy.deepcopy(live["messages"])}
+                    items = live["messages"]
+                    result = {"run_id": rid, "seq": live["seq"]}
+                    if window is not None:
+                        result.update(messages_start=window.indices(len(items))[0], messages_total=len(items))
+                        items = items[window]
+                    return dict(result, messages=copy.deepcopy(items))
         return None
 
     @property
