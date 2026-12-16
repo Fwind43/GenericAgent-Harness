@@ -1324,3 +1324,105 @@ def test_mobile_acp_composer_controls_do_not_overlap_send_button(output_app, bro
         assert not errors, errors
     finally:
         page.close()
+
+
+def test_swarm_hidden_tail_auto_backfills_and_stays_visible(output_app, browser):
+    from urllib.parse import parse_qs, urlsplit
+
+    fe, _, base = output_app
+    sid = fe.sessions.current(light=True)["id"]
+
+    def swarm_snapshot(data, nxt):
+        data["swarm"] = {"enabled": [sid]}
+        return nxt(data)
+
+    off_hook = fe.ctx.on("web.snapshot", swarm_snapshot)
+
+    def silent_wake(n):
+        return [
+            {"role": "user", "status": "done", "source": "swarm",
+             "text": f"[Swarm] 1 new message(s)\n#1 From worker: step {n}\nHandle this update now."},
+            {"role": "assistant", "status": "done", "text": f"internal note {n}", "turns": [
+                {"turn": 1, "status": "done", "reply": f"internal note {n}", "tools": [
+                    {"id": f"{n}.0", "name": "swarm_send", "args": {"to": "worker", "text": "go"},
+                     "status": "done", "ok": True, "data": "ok"}]}]},
+        ]
+
+    def report_turn(n, text):
+        return [
+            {"role": "user", "status": "done", "source": "swarm",
+             "text": f"[Swarm] 1 new message(s)\n#2 From worker: milestone {n}\nHandle this update now."},
+            {"role": "assistant", "status": "done", "text": text, "turns": [
+                {"turn": 1, "status": "done", "reply": "", "tools": [
+                    {"id": f"r{n}.0", "name": "swarm_report", "args": {"text": text},
+                     "status": "done", "ok": True, "data": "sent"}]}]},
+        ]
+
+    messages = [
+        {"role": "user", "status": "done", "text": "Initial goal"},
+        {"role": "assistant", "status": "done", "text": "Starting now", "turns": [
+            {"turn": 1, "status": "done", "reply": "Starting now", "tools": []}]},
+    ]
+    for i in range(25):  # 50 hidden messages between initial goal and latest report
+        messages.extend(silent_wake(i))
+    messages.append({"role": "user", "status": "done", "text": "How is progress?"})
+    messages.append({"role": "assistant", "status": "done", "text": "Latest visible report", "turns": [
+        {"turn": 1, "status": "done", "reply": "", "tools": [
+            {"id": "rep.0", "name": "swarm_report", "args": {"text": "Latest visible report"},
+             "status": "done", "ok": True, "data": "sent"}]}]})
+    for i in range(43):  # 86 hidden messages (> WINDOW=36) at the tail
+        messages.extend(silent_wake(100 + i))
+
+    fe.sessions.save(messages)
+    fe.messages = messages
+    page = browser.new_page(locale="zh-CN", viewport={"width": 1100, "height": 640})
+    page.set_default_timeout(8000)
+    reqs, errors = [], []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    page.on("request", lambda r: reqs.append((int(parse_qs(urlsplit(r.url).query)["start"][0]),
+                                              int(parse_qs(urlsplit(r.url).query)["end"][0])))
+            if urlsplit(r.url).path == "/api/messages" else None)
+    try:
+        # Opening a Swarm boss chat whose tail is all hidden must auto-backfill instead of showing a blank screen.
+        page.goto(base)
+        msgs = page.locator("#scroll .msg")
+        pw.expect(msgs).to_have_count(2)
+        pw.expect(msgs.nth(0)).to_contain_text("How is progress?")
+        pw.expect(msgs.nth(1)).to_contain_text("Latest visible report")
+        pw.expect(msgs.nth(1)).to_be_in_viewport()
+        # Exponential step growth finds the visible turn past 86 hidden messages in at most 2 fetches.
+        assert 1 <= len(reqs) <= 3, reqs
+        # Hidden messages past the last visible turn must not create phantom bottom spacer height.
+        spacers = page.evaluate("""() => [...document.querySelectorAll('#thread .gah-history-spacer')]
+            .map(el => parseFloat(el.style.height || '0'))""")
+        assert spacers == [0, 0], spacers
+
+        # Appending more silent background wake-ups live must keep the latest visible report on screen.
+        messages = messages + silent_wake(200) + silent_wake(201)
+        fe.sessions.save(messages)
+        fe.messages = messages
+        fe.broadcast("snapshot", fe.snapshot())
+        pw.expect(msgs).to_have_count(2)
+        pw.expect(msgs.nth(1)).to_contain_text("Latest visible report")
+        pw.expect(msgs.nth(1)).to_be_in_viewport()
+
+        # One click on "Show earlier" skips all 50 hidden messages in between and reveals the initial goal.
+        btn = page.locator("#scroll .gah-load-earlier")
+        pw.expect(btn).to_be_visible()
+        btn.evaluate("el => el.click()")
+        pw.expect(msgs).to_have_count(4)
+        pw.expect(msgs.nth(0)).to_contain_text("Initial goal")
+        pw.expect(msgs.nth(1)).to_contain_text("Starting now")
+        pw.expect(btn).to_have_count(0)
+
+        # A subsequent live visible swarm_report renders immediately alongside the existing conversation.
+        messages = messages + report_turn(300, "Brand new report")
+        fe.sessions.save(messages)
+        fe.messages = messages
+        fe.broadcast("snapshot", fe.snapshot())
+        pw.expect(msgs).to_have_count(5)
+        pw.expect(msgs.last).to_contain_text("Brand new report")
+        assert not errors, errors
+    finally:
+        page.close()
+        off_hook()

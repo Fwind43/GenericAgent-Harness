@@ -89,9 +89,28 @@ const Outline = memo(function Outline({ messages, scroll, first, jump, open, set
     setLoading(true);
     const token = ++reqToken.current;
     anchorHeight.current = panel.current ? panel.current.scrollHeight : null;
+    let step = OUTLINE_PAGE;
+    let anyOk = false;
     try {
-      const ok = await host.loadEarlierOutlines(OUTLINE_PAGE);
-      if (!ok && reqToken.current === token) anchorHeight.current = null;
+      while (reqToken.current === token) {
+        const before = host.getSnapshot().state.messages;
+        let end = before.length;
+        while (end > 0 && before[end - 1]) end--;
+        if (!end) break;
+        const start = Math.max(0, end - step);
+        const ok = await host.loadEarlierOutlines(step);
+        if (!ok || reqToken.current !== token) break;
+        anyOk = true;
+        const after = host.getSnapshot().state.messages;
+        let found = false;
+        for (let i = start; i < end; i++) {
+          const m = after[i];
+          if (m && m.role === 'user' && !isHiddenMessage(m)) { found = true; break; }
+        }
+        if (found) break;
+        step = Math.min(200, step * 2);
+      }
+      if (!anyOk && reqToken.current === token) anchorHeight.current = null;
     } finally {
       if (reqToken.current === token) {
         loadingRef.current = false;

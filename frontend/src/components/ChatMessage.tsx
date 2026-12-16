@@ -1,5 +1,5 @@
 import { useMessageNotice } from '../message-notices';
-import { Fragment, createContext, memo, useContext, useEffect, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { Fragment, createContext, memo, useCallback, useContext, useEffect, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { request } from '../api';
 import { T } from '../i18n';
 import { host } from '../store';
@@ -345,7 +345,7 @@ function SteerBubble({ text, received, swarm = false }: { text: string; received
 }
 type TalkItem = { at: number; order: number; key: string; node: ReactNode; user?: boolean };
 /** A question the user is meant to answer: ask_user that has not failed. */
-const isQuestion = (tool: ToolCall) => window.GAHOutput.isAskUser(tool.name) && (tool.status !== 'done' || tool.ok);
+const isQuestion = (tool: ToolCall) => !!window?.GAHOutput?.isAskUser?.(tool.name) && (tool.status !== 'done' || tool.ok);
 const asksUser = (m?: Message) => m?.role === 'assistant' && (m.turns ?? []).some(turn => turn?.tools.some(isQuestion));
 /** What became of a message's ask_user after it: the user replied ('answered'), a later
  * question took its place ('superseded'), or it is still waiting ('open'). Wake-ups,
@@ -362,6 +362,28 @@ function askFate(messages: Message[] | undefined, index: number | null): AskFate
     if (asksUser(later)) return 'superseded';
   }
   return 'open';
+}
+function hasTalkItems(
+  m: Message, turns: Turn[], running: boolean, hideClosing: boolean,
+  quietChat: boolean, last: boolean, queue: QueueItem[] | undefined,
+): boolean {
+  for (let index = 0; index < turns.length; index++) {
+    const turn = turns[index];
+    for (const tool of turn.tools) {
+      if (SAY_TOOLS.has(tool.name) && sayText(tool).trim()) return true;
+      if (tool.name === SWARM_ASK_TOOL && (tool.status !== 'done' || tool.ok) && swarmAskText(tool)) return true;
+      if (isQuestion(tool)) return true;
+    }
+    const closing = turn.reply?.trim() || '';
+    if (closing && index < turns.length - 1 && turn.tools.length && turn.tools.every(tool => tool.name === FINISH_TOOL)) {
+      return true;
+    }
+  }
+  if (m.notes?.length) return true;
+  const fin = turns.at(-1);
+  if (!hideClosing && fin && !running && fin.reply?.trim()) return true;
+  if (quietChat && running && last && (queue ?? []).some(q => q.state === 'steering' && !!q.text)) return true;
+  return false;
 }
 function talkItems(m: Message, turns: Turn[], running: boolean, fate: AskFate, hideClosing = false, swarm = false): TalkItem[] {
   const items: TalkItem[] = [];
@@ -434,6 +456,40 @@ type QueueItem = { id: string; text: string; state?: string };
 /** Run-queue items of the open session (messages sent while a run is busy). */
 const getQueue = () => (host.getSnapshot().state as unknown as { queue?: QueueItem[] }).queue;
 const useQueue = () => useSyncExternalStore(host.subscribe, getQueue, getQueue);
+/**
+ * Whether a loaded message renders nothing in the chat thread (quiet Conductor/Swarm
+ * background wake-ups and internal coordination turns with nothing spoken to the user).
+ * Mirrors MessageView so chat history pagination skips hidden turns instead of rendering
+ * a blank window or unmounting visible messages behind hidden tails.
+ */
+export function useChatMessageHidden() {
+  const conductorChat = useConductorChat();
+  const swarmBossChat = useSwarmBossChat();
+  const describe = useMessageNotice();
+  const queue = useQueue();
+  return useCallback((messages: Message[], index: number) => {
+    const m = messages[index];
+    if (!m || m.partial) return false;
+    if (m.role === 'user') {
+      if (describe(m)) return false;
+      if (isConductorWake(m)) return isQuietConductorWake(m);
+      if (isSwarmWake(m)) return swarmBossChat;
+      return false;
+    }
+    if (m.role !== 'assistant') return false;
+    if (m.status === 'aborted' || m.status === 'error') return false;
+    const quietChat = conductorChat || swarmBossChat;
+    const turns = shownTurns(m, (m.turns ?? []).filter(Boolean));
+    const running = m.status === 'running';
+    const talk = quietChat || turns.some(t => t.tools.some(tool => SAY_TOOLS.has(tool.name)));
+    if (talk && (turns.length > 0 || running)) {
+      const prevMsg = index > 0 ? messages[index - 1] : undefined;
+      const swarmBgWake = swarmBossChat && !!prevMsg && isSwarmWake(prevMsg);
+      return !hasTalkItems(m, turns, running, swarmBgWake, quietChat, index === messages.length - 1, queue);
+    }
+    return !turns.length && running && !m.text?.trim();
+  }, [conductorChat, swarmBossChat, describe, queue]);
+}
 /** A run's execution steps (thinking, tools, replies) and its totals; rendered outside the chat. */
 export const ProcessLog = memo(function ProcessLog({ message: m }: { message: Message }) {
   const turns = (m.turns ?? []).filter(Boolean), running = m.status === 'running';

@@ -14,7 +14,7 @@ import { GeneralSettings } from './components/GeneralSettings';
 import { UpdateSettings } from './components/UpdateSettings';
 import { LogSettings } from './components/LogSettings';
 import { GaRootSettings } from './components/GaRootSettings';
-import { ChatMessage, isHiddenMessage } from './components/ChatMessage';
+import { ChatMessage, isHiddenMessage, useChatMessageHidden } from './components/ChatMessage';
 import { failureRuns } from './failures';
 import { MessageNav } from './components/MessageNav';
 import { ScrollBottom } from './components/ScrollBottom';
@@ -115,8 +115,9 @@ export function App() {
   const busy = state.running || changing || sending || switching;
   // Every assistant message contributes a run, even when it is only a page stub or in history_stats.
   const hasStats = state.messages.some(m => m?.role === 'assistant') || (state.history_stats?.runs ?? 0) > 0;
-  // Render only the newest messages; switching to a long session otherwise mounts every turn at once.
-  const { first, end, earlier, before, after, jump } = useMessageWindow(state.session_id, state.messages, scroll, stick);
+  // Render only the newest visible messages; switching to a long session otherwise mounts every turn at once.
+  const chatHidden = useChatMessageHidden();
+  const { first, indices, earlier, before, after, jump } = useMessageWindow(state.session_id, state.messages, scroll, stick, undefined, chatHidden);
   // Repeated failures in a row collapse into the last one; a run is keyed by where it starts.
   const runs = useMemo(() => failureRuns(state.messages ?? [], isHiddenMessage), [state.messages]);
   const [openRuns, setOpenRuns] = useState<string[]>([]);
@@ -376,8 +377,10 @@ export function App() {
         {earlier}
         <div id="thread">
           {before}
-          {state.messages.length ? state.messages.slice(first, end).map((message, i) => {
-            const index = first + i, run = runs.get(index);
+          {state.messages.length ? indices.map((index) => {
+            const message = state.messages[index];
+            if (!message) return null;
+            const run = runs.get(index);
             const foldKey = run ? `${state.session_id ?? ''}:${run.first}` : undefined;
             const foldOpen = !!foldKey && openRuns.includes(foldKey);
             return <div className="gah-history-row" data-message-index={index} key={`${state.session_id ?? ''}:${index}`}>

@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { T } from './i18n';
 import { host } from './store';
 import type { Message } from './types';
 
 const PAGE = 12, WINDOW = PAGE * 3, ESTIMATE = 160;
+const SCAN_MAX_PAGE = 160;
 const ROW = '.gah-history-row[data-message-index]';
 
 function scrollBox(root: HTMLElement | null) {
@@ -18,11 +19,22 @@ type Anchor = { index: number; top: number };
 export type MessageWindowPosition = {
   win: Window; anchor: Anchor | null; heights: Map<number, number>; stick: boolean;
 };
+export type MessageHiddenFn = (messages: Message[], index: number) => boolean;
+
+function visibleIndices(messages: Message[], low: number, hidden?: MessageHiddenFn): number[] {
+  const out: number[] = [];
+  for (let i = low; i < messages.length; i++) {
+    const m = messages[i];
+    if (hidden && m && !m.partial && hidden(messages, i)) continue;
+    out.push(i);
+  }
+  return out;
+}
 
 /** Shared message cache, independent measured windows for chat and process history. */
 export function useMessageWindow(
   sid: string | undefined, messages: Message[], root: RefObject<HTMLElement | null>, stick: RefObject<boolean>,
-  position?: RefObject<MessageWindowPosition | null>,
+  position?: RefObject<MessageWindowPosition | null>, hidden?: MessageHiddenFn,
 ) {
   const tail = Math.max(0, messages.length - PAGE);
   const saved = position?.current?.win.sid === sid ? position?.current : null;
@@ -30,22 +42,36 @@ export function useMessageWindow(
   const [loading, setLoading] = useState(false);
   const current = win?.sid === sid ? win : undefined;
   const low = current ? Math.min(current.low, tail) : tail;
-  const small = messages.length - low <= WINDOW;
-  const first = small ? low : Math.max(low, Math.min(current?.first ?? tail, messages.length - WINDOW));
-  const end = small ? messages.length : Math.min(messages.length, first + WINDOW);
+  const visible = useMemo(() => visibleIndices(messages, low, hidden), [messages, low, hidden]);
+  const small = visible.length <= WINDOW;
+  let vStart = 0;
+  if (!small) {
+    const targetFirst = current?.first ?? tail;
+    let pos = visible.findIndex(idx => idx >= targetFirst);
+    if (pos < 0) pos = visible.length - WINDOW;
+    vStart = Math.max(0, Math.min(pos, visible.length - WINDOW));
+  }
+  const vEnd = small ? visible.length : Math.min(visible.length, vStart + WINDOW);
+  const indices = useMemo(() => (small ? visible : visible.slice(vStart, vEnd)), [small, visible, vStart, vEnd]);
+  const first = indices[0] ?? low;
+  const end = indices.length ? indices[indices.length - 1] + 1 : messages.length;
   const heights = useRef(saved?.heights ?? new Map<number, number>());
   const pending = useRef<AbortController | null>(null);
   const anchor = useRef<Anchor | null>(saved?.anchor ?? null);
+  const hiddenRef = useRef(hidden);
+  hiddenRef.current = hidden;
+  const autoFailedLow = useRef<number | null>(null);
   const previousSid = useRef(sid);
   if (previousSid.current !== sid) {
     previousSid.current = sid;
     heights.current.clear();
     anchor.current = null;
+    autoFailedLow.current = null;
   }
   const size = (index: number) => heights.current.get(index) ?? ESTIMATE;
   let beforeHeight = 0, afterHeight = 0;
-  for (let i = low; i < first; i++) beforeHeight += size(i);
-  for (let i = end; i < messages.length; i++) afterHeight += size(i);
+  for (let k = 0; k < vStart; k++) beforeHeight += size(visible[k]);
+  for (let k = vEnd; k < visible.length; k++) afterHeight += size(visible[k]);
 
   const saveAnchor = useCallback(() => {
     const box = scrollBox(root.current);
@@ -98,22 +124,90 @@ export function useMessageWindow(
     return () => { pending.current?.abort(); pending.current = null; };
   }, [sid]);
 
-  const loadEarlier = useCallback(async () => {
+  const fetchEarlier = useCallback(async (keepStick: boolean) => {
     if (!low || pending.current || host.getSnapshot().switchingSession) return;
     const task = pending.current = new AbortController();
     setLoading(true);
-    const start = Math.max(0, low - PAGE);
-    const ok = await host.loadMessages(start, low);
-    if (task.signal.aborted) return;
-    pending.current = null;
-    setLoading(false);
+    let cursor = low;
+    let step = keepStick ? WINDOW : PAGE;
+    let fetched = false;
+    let ok = false;
+    const hiddenFn = hiddenRef.current;
+    try {
+      while (cursor > 0) {
+        let start = Math.max(0, cursor - step);
+        ok = await host.loadMessages(start, cursor);
+        if (task.signal.aborted) return;
+        let snap = host.getSnapshot();
+        if (!ok || snap.switchingSession || snap.state.session_id !== sid || snap.state.messages.length < cursor) {
+          if (keepStick && !fetched) autoFailedLow.current = low;
+          return;
+        }
+        // If a page boundary splits a Swarm wake user message from its assistant reply,
+        // fetch that leading user message too so background-wake hiding stays accurate.
+        if (hiddenFn && start > 0 && snap.state.messages[start]?.role === 'assistant' && !snap.state.messages[start - 1]) {
+          const prevOk = await host.loadMessages(start - 1, start);
+          if (task.signal.aborted) return;
+          snap = host.getSnapshot();
+          if (prevOk && !snap.switchingSession && snap.state.session_id === sid) start -= 1;
+        }
+        fetched = true;
+        let foundVisible = !hiddenFn;
+        if (hiddenFn) {
+          for (let i = start; i < cursor; i++) {
+            const m = snap.state.messages[i];
+            if (m && !m.partial && !hiddenFn(snap.state.messages, i)) {
+              foundVisible = true;
+              break;
+            }
+          }
+        }
+        cursor = start;
+        if (foundVisible) break;
+        // All messages in this page were hidden (e.g. Swarm/Conductor background wake-ups):
+        // widen the step so long background runs do not cause a waterfall of tiny requests.
+        step = Math.min(SCAN_MAX_PAGE, step * 2);
+      }
+    } finally {
+      if (pending.current === task) {
+        pending.current = null;
+        setLoading(false);
+      }
+    }
+    if (!fetched || task.signal.aborted) return;
     const { state, switchingSession } = host.getSnapshot();
-    if (!ok || switchingSession || state.session_id !== sid || state.messages.length < low) return;
-    // The reader may have scrolled while the page request was in flight.
-    saveAnchor();
-    stick.current = false;
-    setWin({ sid, low: start, first: start, end: Math.min(state.messages.length, start + WINDOW) });
+    if (switchingSession || state.session_id !== sid || state.messages.length < low) return;
+    autoFailedLow.current = null;
+    const nextVisible = visibleIndices(state.messages, cursor, hiddenFn);
+    let nextFirst = cursor;
+    let nextEnd = Math.min(state.messages.length, cursor + WINDOW);
+    if (keepStick) {
+      if (nextVisible.length > WINDOW) {
+        const s = nextVisible.length - WINDOW;
+        nextFirst = nextVisible[s];
+        nextEnd = nextVisible[nextVisible.length - 1] + 1;
+      } else if (nextVisible.length) {
+        nextFirst = nextVisible[0];
+        nextEnd = nextVisible[nextVisible.length - 1] + 1;
+      }
+    } else {
+      // The reader may have scrolled while the page request was in flight.
+      saveAnchor();
+      stick.current = false;
+      if (nextVisible.length > WINDOW) {
+        const oldPos = nextVisible.findIndex(idx => idx >= low);
+        const s = oldPos >= 0 ? Math.max(0, oldPos - PAGE) : Math.max(0, nextVisible.length - WINDOW);
+        nextFirst = nextVisible[s];
+        nextEnd = nextVisible[Math.min(nextVisible.length, s + WINDOW) - 1] + 1;
+      } else if (nextVisible.length) {
+        nextFirst = nextVisible[0];
+        nextEnd = nextVisible[nextVisible.length - 1] + 1;
+      }
+    }
+    setWin({ sid, low: cursor, first: nextFirst, end: nextEnd });
   }, [low, sid, stick, saveAnchor]);
+
+  const loadEarlier = useCallback(() => void fetchEarlier(false), [fetchEarlier]);
 
   const jump = useCallback(async (index: number) => {
     if (host.getSnapshot().switchingSession) return;
@@ -141,7 +235,7 @@ export function useMessageWindow(
 
   // Restore jumps and window changes before paint. Streamed text needs no layout
   // read unless a row actually resizes; the observer handles that case below.
-  useLayoutEffect(() => measure(), [measure, sid, messages.length, first, end, low, win]);
+  useLayoutEffect(() => measure(), [measure, sid, messages.length, first, end, low, win, indices]);
 
   // Retire the old window's scroll handler before a jump restores scrollTop.
   // Otherwise it can prepend from the previous low and undo the jump.
@@ -154,27 +248,29 @@ export function useMessageWindow(
     let frame = 0, previous = box.scrollTop;
     const update = () => {
       frame = 0;
-      if (!box.clientHeight || host.getSnapshot().switchingSession) return;
+      if (!box.clientHeight || host.getSnapshot().switchingSession || visible.length <= WINDOW) return;
       const spacer = root.current?.querySelector<HTMLElement>('[data-history-before]');
       if (!spacer) return;
       const origin = spacer.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop;
       const y = Math.max(0, box.scrollTop - origin);
-      let index = low, height = 0;
-      while (index < messages.length && height + (heights.current.get(index) ?? ESTIMATE) <= y) {
-        height += heights.current.get(index) ?? ESTIMATE;
-        index++;
+      let pos = 0, height = 0;
+      while (pos < visible.length && height + (heights.current.get(visible[pos]) ?? ESTIMATE) <= y) {
+        height += heights.current.get(visible[pos]) ?? ESTIMATE;
+        pos++;
       }
-      const start = Math.max(low, Math.min(index - PAGE, messages.length - WINDOW));
-      if (start !== first) {
+      const nextStart = Math.max(0, Math.min(pos - PAGE, visible.length - WINDOW));
+      const nextFirst = visible[nextStart];
+      const nextEnd = visible[Math.min(visible.length, nextStart + WINDOW) - 1] + 1;
+      if (nextFirst !== first) {
         saveAnchor();
-        setWin({ sid, low, first: start, end: Math.min(messages.length, start + WINDOW) });
+        setWin({ sid, low, first: nextFirst, end: nextEnd });
       }
     };
     const schedule = () => { if (!frame) frame = requestAnimationFrame(update); };
     const onScroll = () => {
       if (!box.clientHeight) return;
       saveAnchor();
-      if (box.scrollTop < previous && box.scrollTop <= 96) void loadEarlier();
+      if (box.scrollTop < previous && box.scrollTop <= 96) loadEarlier();
       previous = box.scrollTop;
       schedule();
     };
@@ -188,18 +284,39 @@ export function useMessageWindow(
       cancelAnimationFrame(frame);
       box.style.overflowAnchor = oldAnchor;
     };
-  }, [sid, low, first, end, messages.length, root, measure, saveAnchor, loadEarlier]);
+  }, [sid, low, first, end, visible, root, measure, saveAnchor, loadEarlier]);
 
   // Only mounted rows need their full bodies, including recent replies over the inline budget.
   useEffect(() => {
-    for (let stop = end; stop > first;) {
-      if (messages[stop - 1] && !messages[stop - 1].partial) { stop--; continue; }
-      let start = stop - 1;
-      while (start > first && stop - start < PAGE && (!messages[start - 1] || messages[start - 1].partial)) start--;
-      void host.loadMessages(start, stop);
-      stop = start;
+    for (let k = indices.length; k > 0;) {
+      const stopIdx = indices[k - 1];
+      if (messages[stopIdx] && !messages[stopIdx].partial) { k--; continue; }
+      let startIdx = stopIdx;
+      k--;
+      while (k > 0 && stopIdx + 1 - startIdx < PAGE) {
+        const prevIdx = indices[k - 1];
+        if (prevIdx !== startIdx - 1 || (messages[prevIdx] && !messages[prevIdx].partial)) break;
+        startIdx = prevIdx;
+        k--;
+      }
+      void host.loadMessages(startIdx, stopIdx + 1);
     }
-  }, [first, end, messages]);
+  }, [indices, messages]);
+
+  // When the entire loaded tail consists of hidden turns (e.g. Swarm/Conductor background
+  // wake-ups), automatically step back until visible conversation appears instead of
+  // leaving the chat blank with only a "Show earlier" button.
+  const allLoaded = useMemo(() => {
+    for (let i = low; i < messages.length; i++) {
+      if (!messages[i] || messages[i].partial) return false;
+    }
+    return true;
+  }, [low, messages]);
+  useEffect(() => {
+    if (hidden && low > 0 && visible.length === 0 && allLoaded && !loading && autoFailedLow.current !== low) {
+      void fetchEarlier(true);
+    }
+  }, [hidden, low, visible.length, allLoaded, loading, fetchEarlier]);
 
   const count = Math.min(low, PAGE);
   const earlier = low > 0 && <button type="button" className="gah-load-earlier" disabled={loading} onClick={loadEarlier}>
@@ -207,5 +324,5 @@ export function useMessageWindow(
   </button>;
   const before = <div className="gah-history-spacer" data-history-before="" aria-hidden="true" style={{ height: beforeHeight }} />;
   const after = <div className="gah-history-spacer" aria-hidden="true" style={{ height: afterHeight }} />;
-  return { first, end, earlier, before, after, jump };
+  return { first, end, indices, earlier, before, after, jump };
 }
