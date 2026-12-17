@@ -64,6 +64,9 @@ function SessionMenu({ api, sid, running }: { api: PluginAPI; sid: string; runni
     : !live.enabled ? T('开启 GA Live…', 'Turn on GA Live…')
     : live.error ? T('GA Live：录制失败（点击关闭）', 'GA Live: failed (click to turn off)')
     : live.live && live.audio_mode === 'unsupported' ? T('录制中 · 模型不接收音频', 'Recording · model cannot receive audio')
+    : live.live && live.continuous ? (live.audio_mode === 'off'
+      ? T('GA Live：持续观察 · 仅画面', 'GA Live: continuous · video only')
+      : T('GA Live：持续观察 · 语音引导', 'GA Live: continuous · voice guidance'))
     : live.live && live.audio_mode === 'off' ? T('GA Live：仅画面（未录音）', 'GA Live: video only (mic off)')
     : live.live && live.audio_mode === 'transcribe' ? T('GA Live：录制中 · 独立转写', 'GA Live: recording · separate transcription')
     : live.live && live.audio_mode === 'on' ? T('GA Live：音画录制中', 'GA Live: recording audio and video')

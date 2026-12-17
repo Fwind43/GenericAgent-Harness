@@ -82,6 +82,9 @@ def apply(ctx, config):
         state["items"] = []
         if not items:
             return None
+        notify = getattr(state["handler"], "_gah_live_steer", None)
+        if notify:
+            notify(False)
         state["pending_history"].extend(items)
         ids = [item["id"] for item in items]
         # ``turn`` is the GA turn whose end delivered the text; the note belongs after it.
@@ -118,6 +121,12 @@ def apply(ctx, config):
             applied = _take_applied() if _detach(state["handler"]) else None
             state["items"].append({"id": data.get("id"), "text": text, "raw": bool(data.get("raw"))})
             extra = _sync()
+            # Signal only after enqueueing. Live never owns the text or its
+            # delivery receipt. Notify under the queue lock so consumption
+            # cannot overtake invalidation of the old plan.
+            notify = getattr(state["handler"], "_gah_live_steer", None)
+            if notify:
+                notify(True)
         for payload in (applied, extra):
             if payload:
                 emit("steer.applied", payload)

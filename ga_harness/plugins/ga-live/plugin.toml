@@ -1,10 +1,10 @@
 name = "ga-live"
-version = "0.6.0"
+version = "0.7.0"
 category = "extension"
 entry = "main:apply"
 inject = ["ga.hooks?", "run.host?", "run.context?"]
-description = "GA Live: type or speak to guide a running task. With your consent, new microphone audio and changed screen or camera frames are sent at turn boundaries. Choose sources and optional separate vision and speech models per session from the composer + menu. Requires FFmpeg, not the GenericAgent Live plugin."
-description_zh = "GA Live：可同时说话和在对话框发送文字，引导当前任务。经你同意，每轮将新录音和有变化的屏幕或摄像头画面送入任务。通过输入框「＋」按会话开关，选择设备、视觉模型和语音转写模型。需 FFmpeg，无需 GA 目录中的 Live 插件。"
+description = "GA Live: type or speak to guide a running task. Choose sources and models from the composer + menu. Optional continuous observation processes media in the background; new text or transcripts skip pending tools, not running ones. Requires FFmpeg, not the GenericAgent Live plugin."
+description_zh = "GA Live：在输入框「＋」按会话选择设备和模型，用文字或语音引导当前任务。可选「持续观察」在后台处理画面和语音，新文字或转写会跳过尚未执行的工具，不打断运行中的工具。需 FFmpeg，无需 GA 目录中的 Live 插件。"
 
 [settings.video]
 type = "string"

@@ -55,7 +55,9 @@
     const missingModel = missing("vision_model", vision) || !noMic && missing("speech_model", speech);
     const missingMic = !["default", "none", ...inputs.audio].includes(audio);
     const missingVideo = !["screen", "camera", ...inputs.video].includes(video);
-    const blocked = busy || loading || modelsLoading || missingMic || missingVideo || missingModel;
+    const [continuous, setContinuous] = react.useState(false);
+    const needsSpeech = continuous && !noMic && !speech;
+    const blocked = busy || loading || modelsLoading || missingMic || missingVideo || missingModel || needsSpeech;
     const title = sdk.T("GA Live · 选择来源", "GA Live · Choose sources");
     const unavailable = sdk.T("不可用", "Unavailable");
     const modelField = (kind, label, value, change) => /* @__PURE__ */ jsxRuntime.jsxs("label", { className: "model-field", style: { marginTop: 12 }, children: [
@@ -90,7 +92,7 @@
       ] }),
       /* @__PURE__ */ jsxRuntime.jsxs("form", { className: "dialog-content", onSubmit: (event) => {
         event.preventDefault();
-        if (!blocked) void onStart({ audio, video, vision_model: vision, speech_model: noMic ? "" : speech }).catch((reason) => setError(reason instanceof Error ? reason.message : String(reason)));
+        if (!blocked) void onStart({ audio, video, vision_model: vision, speech_model: noMic ? "" : speech, continuous }).catch((reason) => setError(reason instanceof Error ? reason.message : String(reason)));
       }, children: [
         /* @__PURE__ */ jsxRuntime.jsxs("label", { className: "model-field", children: [
           sdk.T("麦克风", "Microphone"),
@@ -129,8 +131,22 @@
         modelField("speech_model", sdk.T("语音转写模型", "Speech transcription model"), noMic ? "" : speech, setSpeech),
         modelsFailed && /* @__PURE__ */ jsxRuntime.jsx("p", { role: "alert", className: "model-help", children: sdk.T("模型列表读取失败，请刷新或选择直送主模型。", "Cannot list models. Refresh or choose direct delivery.") }),
         missingModel && !modelsLoading && /* @__PURE__ */ jsxRuntime.jsx("p", { role: "alert", className: "model-help", children: sdk.T("所选模型已不可用，请重新选择。", "A selected model is unavailable. Please choose again.") }),
+        /* @__PURE__ */ jsxRuntime.jsxs("label", { style: { display: "flex", alignItems: "center", gap: 8, marginTop: 12 }, children: [
+          /* @__PURE__ */ jsxRuntime.jsx(
+            "input",
+            {
+              type: "checkbox",
+              name: "continuous",
+              checked: continuous,
+              disabled: busy,
+              onChange: (event) => setContinuous(event.target.checked)
+            }
+          ),
+          sdk.T("持续观察（异步）", "Continuous observation (async)")
+        ] }),
+        needsSpeech && /* @__PURE__ */ jsxRuntime.jsx("p", { role: "alert", className: "model-help", children: sdk.T("请选择语音转写模型，或关闭麦克风。", "Choose a transcription model or turn off the microphone.") }),
         /* @__PURE__ */ jsxRuntime.jsxs("p", { className: "model-help", children: [
-          sdk.T("每轮将变化的画面发送给视觉模型。", "Changed frames go to the selected vision model each turn."),
+          continuous ? sdk.T("后台持续处理变化的画面和开启的音频，可能增加费用。新文字或转写会跳过尚未执行的工具，不中断正在运行的工具。", "Changed frames and enabled audio are processed in the background and may cost more. New text or transcripts skip pending tools, not running tools.") : sdk.T("每轮将变化的画面发送给视觉模型。", "Changed frames go to the selected vision model each turn."),
           " ",
           noMic ? sdk.T("麦克风已关闭。", "Microphone off.") : speech ? sdk.T("新录音发送给转写模型，需支持 input_audio (WAV)。", "New audio goes to the transcription model, which must accept input_audio (WAV).") : sdk.T("主模型支持音频时才会收到新录音。", "New audio goes to the chat model only if it accepts audio."),
           (vision || !noMic && speech) && sdk.T("独立处理的内容仅以文字交给主模型，失败不改为直送。", " Only text from separate models goes to chat. Failures never switch to direct delivery."),
@@ -200,7 +216,7 @@
         setBusy(false);
       }
     };
-    const label = unavailable ? sdk.T("GA Live：状态暂不可用", "GA Live: status unavailable") : !known ? sdk.T("GA Live：读取状态中…", "GA Live: checking…") : !live.enabled && live.live ? sdk.T("GA Live：停止中…", "GA Live: stopping…") : !live.enabled ? sdk.T("开启 GA Live…", "Turn on GA Live…") : live.error ? sdk.T("GA Live：录制失败（点击关闭）", "GA Live: failed (click to turn off)") : live.live && live.audio_mode === "unsupported" ? sdk.T("录制中 · 模型不接收音频", "Recording · model cannot receive audio") : live.live && live.audio_mode === "off" ? sdk.T("GA Live：仅画面（未录音）", "GA Live: video only (mic off)") : live.live && live.audio_mode === "transcribe" ? sdk.T("GA Live：录制中 · 独立转写", "GA Live: recording · separate transcription") : live.live && live.audio_mode === "on" ? sdk.T("GA Live：音画录制中", "GA Live: recording audio and video") : live.live ? sdk.T("GA Live：录制中（点击关闭）", "GA Live: recording (click to stop)") : running ? sdk.T("GA Live：等待录制（点击关闭）", "GA Live: pending (click to turn off)") : sdk.T("GA Live：等待发送消息（点击关闭）", "GA Live: waiting for a message (click to turn off)");
+    const label = unavailable ? sdk.T("GA Live：状态暂不可用", "GA Live: status unavailable") : !known ? sdk.T("GA Live：读取状态中…", "GA Live: checking…") : !live.enabled && live.live ? sdk.T("GA Live：停止中…", "GA Live: stopping…") : !live.enabled ? sdk.T("开启 GA Live…", "Turn on GA Live…") : live.error ? sdk.T("GA Live：录制失败（点击关闭）", "GA Live: failed (click to turn off)") : live.live && live.audio_mode === "unsupported" ? sdk.T("录制中 · 模型不接收音频", "Recording · model cannot receive audio") : live.live && live.continuous ? live.audio_mode === "off" ? sdk.T("GA Live：持续观察 · 仅画面", "GA Live: continuous · video only") : sdk.T("GA Live：持续观察 · 语音引导", "GA Live: continuous · voice guidance") : live.live && live.audio_mode === "off" ? sdk.T("GA Live：仅画面（未录音）", "GA Live: video only (mic off)") : live.live && live.audio_mode === "transcribe" ? sdk.T("GA Live：录制中 · 独立转写", "GA Live: recording · separate transcription") : live.live && live.audio_mode === "on" ? sdk.T("GA Live：音画录制中", "GA Live: recording audio and video") : live.live ? sdk.T("GA Live：录制中（点击关闭）", "GA Live: recording (click to stop)") : running ? sdk.T("GA Live：等待录制（点击关闭）", "GA Live: pending (click to turn off)") : sdk.T("GA Live：等待发送消息（点击关闭）", "GA Live: waiting for a message (click to turn off)");
     return /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
       /* @__PURE__ */ jsxRuntime.jsxs(
         "button",

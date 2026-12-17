@@ -524,10 +524,12 @@ def test_live_model_consent_scoped_and_revalidated(monkeypatch):
     toggle = host.routes['POST', 'toggle']
     config = runs.rpc['ga-live']
     enable = {'session_id': 'a', 'enabled': True}
-    both = dict(enable, vision_model='claude_v', speech_model='oai_a')
-    for invalid in ({'vision_model': 'unknown'}, {'speech_model': 'claude_v'}, {'vision_model': []}):
+    both = dict(enable, vision_model='claude_v', speech_model='oai_a', continuous=True)
+    for invalid in ({'vision_model': 'unknown'}, {'speech_model': 'claude_v'}, {'vision_model': []},
+                    {'continuous': 'false'}, {'continuous': True}):
         assert toggle({'body': {**enable, **invalid}})[0] == 400
     assert toggle({'body': both})[0] == 200
+    assert config({'op': 'config', 'session_id': 'a'})['continuous'] is True
     assert config({'op': 'config', 'session_id': 'a'})['speech_model'] == 'oai_a'
     assert 'vision_model' not in config({'op': 'config', 'session_id': 'b'})
     assert toggle({'body': {**enable, 'vision_model': 'oai_a'}})[0] == 409
@@ -621,3 +623,132 @@ def test_live_transcriber_wav_header_and_cursor(monkeypatch, tmp_path):
     with wave.open(io.BytesIO(base64.b64decode(block['input_audio']['data']))) as wav:
         assert (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) == (1, 2, media.AUDIO_HZ)
         assert wav.getnframes() == 320 and wav.readframes(320) == pcm
+
+
+def dispatch_result(h, name="code_run", **kwargs):
+    with pytest.raises(StopIteration) as stop:
+        next(h.dispatch(name, {}, None, **kwargs))
+    return stop.value.value
+
+
+def test_continuous_queue_and_dispatch_boundaries(tmp_path):
+    control = importlib.import_module("ga_harness.plugins.ga-live.continuous").Controller()
+    h = handler(tmp_path)
+    def original(name, args, response, **kw):
+        if name == "running":
+            yield "progress"
+        return name
+    h.dispatch = original
+    restore = control.guard(h)
+    try:
+        running = h.dispatch("running", {}, None)
+        assert next(running) == "progress"
+        control.publish("video", ["old"])
+        control.publish("video", ["latest"])
+        assert dispatch_result(h) == "code_run"  # frames alone never cancel
+        for n in range(10):
+            control.publish("audio", [n])
+        with pytest.raises(StopIteration) as stop:
+            next(running)
+        assert stop.value.value == "running"
+        for i in range(2):
+            result = dispatch_result(h, index=i, tool_num=2)
+            assert not result.should_exit and "Not executed" in result.data
+        assert dispatch_result(h, "no_tool") == "no_tool"
+        warning, *blocks = control.take()
+        assert "omitted" in warning["text"] and blocks == [*range(2, 10), "latest"]
+        assert not control.ready.is_set() and not control.take()
+        assert dispatch_result(h) == "code_run"
+        control.publish("audio", ["error"], failed=True)
+        assert control.take() == ["error"]
+        control.publish("audio", ["error"], failed=True)
+        assert not control.ready.is_set()  # no repeated idle wakes
+    finally:
+        restore()
+    assert h.dispatch is original and not hasattr(h, "_gah_live_steer")
+    control.publish("audio", ["late"])
+    assert not control.take()
+
+
+def test_continuous_steer_owns_delivery_across_request_boundary(fake_live, tmp_path):
+    mod, h, wh = load(), handler(tmp_path), WorkerHost(True)
+    ctx = Ctx(**{"run.host": wh})
+    importlib.import_module("ga_harness.plugins.ga-steer.main").apply(ctx, {})
+    h.history_info = []
+    h.turn_end_callback = lambda response, calls, results, turn, prompt, reason: prompt
+    def original(*args):
+        yield from ()
+        return "ran"
+    h.dispatch = original
+    ctx.handlers["ga.agent_before"]({"handler": h}, lambda g: None)
+    live = mod.start_live(h, continuous=True, audio="none")
+    try:
+        wh.push["steer"]({"id": "s1", "text": "第二个"})
+        messages = [{"role": "user", "content": "old prompt"}]
+        live.attach(messages)
+        assert messages[0]["content"] == "old prompt" and not wh.emitted
+        assert "Not executed" in dispatch_result(h).data
+        prompt = h.turn_end_callback(None, [{}], [], 1, "tool output", {})
+        assert prompt.count("第二个") == 1
+        assert [(e, d["ids"]) for e, d in wh.emitted] == [("steer.applied", ["s1"])]
+        assert dispatch_result(h) == "ran"
+    finally:
+        live.stop()
+        ctx.handlers["ga.agent_after"]({"handler": h}, lambda g: None)
+    assert h.dispatch is original and not h._done_hooks
+
+
+def test_continuous_slow_vision_does_not_block_speech_or_close(fake_live, monkeypatch, tmp_path):
+    mod, h = load(), handler(tmp_path)
+    routing = importlib.import_module("ga_harness.plugins.ga-live.routing")
+    entered, release = threading.Event(), threading.Event()
+    h.dispatch = lambda *a: iter(())
+    audio = iter([[{"type": "input_audio"}], [{"type": "input_audio"}]])
+    def observe(model, block):
+        if model == "eyes":
+            entered.set()
+            release.wait(5)
+            return "late frame"
+        return "改选蓝色"
+    monkeypatch.setattr(routing, "_observe", observe)
+    monkeypatch.setattr(mod.media.Reader, "_video", lambda self: [{"type": "image"}], raising=False)
+    monkeypatch.setattr(mod.media.Reader, "speech", lambda self, final: next(audio, []), raising=False)
+    live = mod.start_live(h, continuous=True, vision_model="eyes", speech_model="ears")
+    control = h._gah_live_steer.__self__
+    try:
+        Path(live.path).write_bytes(b"fake")
+        assert entered.wait(3) and control.ready.wait(3)
+        msgs = [{"role": "user", "content": "typed"}]
+        live.attach(msgs, accepts_audio=False)
+        blocks = msgs[-1]["content"]
+        assert blocks[0]["text"] == "typed" and "改选蓝色" in blocks[1]["text"]
+        assert all(b["type"] == "text" for b in blocks)
+        live.stop()
+        assert live.closed.wait(2) and not control.finished.is_set()
+    finally:
+        live.stop()
+        release.set()
+    assert control.finished.wait(2) and not control.take()
+
+
+def test_continuous_ffmpeg_splits_speech_and_flushes_tail(tmp_path):
+    import shutil, subprocess
+    if not (exe := shutil.which("ffmpeg")):
+        pytest.skip("system FFmpeg unavailable")
+    media = load().media
+    path = tmp_path / "synthetic.ts"
+    # No devices, network, speech recognition or wall-clock playback.
+    subprocess.run([exe, "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+        f"sine=frequency=550:sample_rate={media.AUDIO_HZ}:duration=4",
+        "-af", "volume=0:enable='lt(t,0.5)+between(t,1.1,3.5)'", "-c:a", "aac",
+        "-muxdelay", "0", "-f", "mpegts", str(path)], check=True, timeout=15)
+    reader = media.Reader(exe, path)
+    reader.wav = True
+    first = reader.speech()
+    assert first[1]["input_audio"]["format"] == "wav"
+    assert 1.2 < reader.cursor / media.AUDIO_HZ < 1.8
+    assert not reader.speech()  # trailing tone still active
+    assert 3 < reader.cursor / media.AUDIO_HZ < 3.6
+    assert reader.speech(final=True)[1]["type"] == "input_audio"
+    assert reader.cursor / media.AUDIO_HZ >= 4
+    assert not reader.speech(final=True)

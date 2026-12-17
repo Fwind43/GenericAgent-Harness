@@ -24,12 +24,18 @@ def _opts(config):
 # ---------------------------------------------------------------- worker side
 
 def start_live(handler, *, video="screen", audio="default", demo=False, on_end=None,
-               vision_model="", speech_model=""):
+               vision_model="", speech_model="", continuous=False):
     """Attach the plugin's recorder to this task until stopped or the task ends."""
     hooks = vars(handler.parent).setdefault("_turn_end_hooks", {})
     key = ("ga_live", id(handler))
     if key in hooks:
         raise RuntimeError("GA Live is already attached to this task")
+    control = restore = None
+    if continuous:
+        from .continuous import Controller
+        if audio != "none" and not speech_model:
+            raise ValueError("Continuous voice guidance requires a transcription model")
+        control = Controller()
     exe = capture.ffmpeg()
     audio = capture.resolve_audio(exe, audio, demo)
     path = Path(tempfile.mkdtemp(prefix="live_", dir=handler.cwd)).resolve() / "live.ts"
@@ -55,6 +61,8 @@ def start_live(handler, *, video="screen", audio="default", demo=False, on_end=N
             if done.is_set():
                 return
             done.set()
+            if restore:
+                restore()
             if hooks.get(key) is turn_end:
                 hooks.pop(key, None)
             try:
@@ -102,7 +110,11 @@ def start_live(handler, *, video="screen", audio="default", demo=False, on_end=N
         steer = getattr(handler, "_gah_steer", None)
         if waiting and not (ctx.get("injprompt") or ctx.get("injkeyinfo") or getattr(steer, "delivered", False)):
             try:
-                reader.wait_for_change(proc, listen, interrupted)
+                if control:
+                    while not interrupted() and not control.ready.wait(0.2):
+                        pass
+                else:
+                    reader.wait_for_change(proc, listen, interrupted)
             except (OSError, media.subprocess.SubprocessError):
                 pass  # fall back to the regular read, as in GA Live
             # GA's hook context is read-only. Ask the outer callback to merge
@@ -111,13 +123,13 @@ def start_live(handler, *, video="screen", audio="default", demo=False, on_end=N
                 steer.collect_after_wait = True
         if done.is_set() or handler.code_stop_signal:
             return close()
-        if proc.poll() is None:
+        if not (control.finished.is_set() if control else proc.poll() is not None):
             arm()
 
     def attach(messages, *, accepts_audio=True):
         # GA hands this list to client.chat immediately after llm_before, including
         # on the first turn. Never queue a second copy in handler._media.
-        nonlocal has_frame, listen
+        nonlocal listen
         listen = audio != "none" and (bool(speech_model) or accepts_audio)
         if not messages or messages[-1].get("role") != "user":
             return
@@ -126,7 +138,24 @@ def start_live(handler, *, video="screen", audio="default", demo=False, on_end=N
             content = [{"type": "text", "text": content}] if content else []
         if not isinstance(content, list) or done.is_set() or handler.code_stop_signal:
             return
-        ended = proc.poll() is not None
+        if control:
+            # Check EOF before consuming: a producer may still be transcribing
+            # the last utterance after FFmpeg exits. Never block chat on it.
+            ended = control.finished.is_set()
+            blocks = control.take()
+        else:
+            ended = proc.poll() is not None
+            blocks = read_now(ended)
+        if ended:
+            blocks.append(media._text("ended" if path.exists() and path.stat().st_size else f"failed; check {path.parent}"))
+        with lifecycle:
+            if blocks and not done.is_set() and not handler.code_stop_signal:
+                messages[-1] = {**messages[-1], "content": [*content, *blocks]}
+        if ended:
+            close()
+
+    def read_now(ended):
+        nonlocal has_frame
         try:
             blocks = reader.read(listen)
             # A growing TS can contain headers/audio before its first decodable
@@ -135,7 +164,7 @@ def start_live(handler, *, video="screen", audio="default", demo=False, on_end=N
                 if ended or has_frame or any(b["type"] == "image" for b in blocks):
                     break
                 if done.wait(0.15) or handler.code_stop_signal:
-                    return
+                    return []
                 blocks.extend(reader.read(False))
             if not has_frame:
                 has_frame = any(b["type"] == "image" for b in blocks)
@@ -147,18 +176,15 @@ def start_live(handler, *, video="screen", audio="default", demo=False, on_end=N
             # Keep the default capture path independent of model and host APIs.
             from .routing import route
             blocks = route(blocks, vision_model, speech_model, lambda: done.is_set() or handler.code_stop_signal)
-        if ended:
-            blocks.append(media._text("ended" if path.exists() and path.stat().st_size else f"failed; check {path.parent}"))
-        with lifecycle:
-            if blocks and not done.is_set() and not handler.code_stop_signal:
-                messages[-1] = {**messages[-1], "content": [*content, *blocks]}
-        if ended:
-            close()
+        return blocks
 
     turn_end.source = (video, audio, demo)
     turn_end.path = str(path)
     hooks[key] = turn_end
     try:
+        if control:
+            restore = control.guard(handler)
+            control.start(handler, reader, proc, done, vision_model, speech_model if listen else "")
         arm()
         threading.Thread(target=supervise, name="ga_live", daemon=True).start()
     except BaseException:
@@ -210,7 +236,8 @@ def _worker(ctx, host, run):
             try:
                 handle = start_live(handler, video=opts["video"], audio=opts["audio"], demo=opts["demo"],
                                     vision_model=opts.get("vision_model", ""),
-                                    speech_model=opts.get("speech_model", ""), on_end=_ended)
+                                    speech_model=opts.get("speech_model", ""),
+                                    continuous=opts.get("continuous", False), on_end=_ended)
             except Exception as exc:
                 error = f"{type(exc).__name__}: {exc}"
             else:
@@ -347,6 +374,8 @@ def mount_web(ctx, config):
                 if not e:
                     return {"enabled": False, **defaults}
                 models = {k: e[k] for k in ("vision_model", "speech_model") if e.get(k)}
+                if e.get("continuous"):
+                    models["continuous"] = True
                 return {"enabled": e["enabled"], **_opts(e), **models}
         if body.get("op") == "status" and sid:
             with lock:
@@ -382,6 +411,12 @@ def mount_web(ctx, config):
                 return 400, {"error": "Invalid model selection"}
             if choice["audio"] == "none":
                 models["speech_model"] = ""
+            continuous = body.get("continuous", False)
+            if not isinstance(continuous, bool):
+                return 400, {"error": "continuous must be boolean"}
+            if continuous and choice["audio"] != "none" and not models["speech_model"]:
+                return 400, {"error": "Continuous voice guidance requires a transcription model"}
+            choice["continuous"] = continuous
             if any(models.values()):
                 code, options = get_models({})
                 if code != 200:

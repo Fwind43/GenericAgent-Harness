@@ -43,6 +43,10 @@ def test_live_source_picker(output_app, browser, monkeypatch):
         video.select_option("USB Camera B")
         pw.expect(vision).to_have_value("")
         pw.expect(speech).to_have_value("")
+        continuous = dialog.locator('input[name="continuous"]')
+        pw.expect(continuous).not_to_be_checked()
+        continuous.check()
+        pw.expect(submit).to_be_disabled()
         vision.select_option("claude_vision")
         pw.expect(speech.locator('option[value="claude_vision"]')).to_have_count(0)
         speech.select_option("oai_audio")
@@ -51,10 +55,11 @@ def test_live_source_picker(output_app, browser, monkeypatch):
         submit.click()
         pw.expect(dialog).not_to_be_visible()
         assert config() == {"enabled": True, "audio": "USB Mic B", "video": "USB Camera B", "demo": False,
-                            "vision_model": "claude_vision", "speech_model": "oai_audio"}
+                            "vision_model": "claude_vision", "speech_model": "oai_audio", "continuous": True}
 
         toggle(True)
         toggle(False)
+        pw.expect(continuous).not_to_be_checked()
         pw.expect(audio).to_be_enabled()
         pw.expect(audio).to_have_value("USB Mic B")
         pw.expect(video).to_have_value("USB Camera B")

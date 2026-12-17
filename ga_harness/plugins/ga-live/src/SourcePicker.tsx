@@ -3,7 +3,7 @@ import { Modal, T, type PluginAPI } from '@gah/sdk';
 
 type ModelKey = 'vision_model' | 'speech_model';
 type Choices = Record<ModelKey, [string, string][]>;
-export type Sources = { audio: string; video: string } & Partial<Record<ModelKey, string>>;
+export type Sources = { audio: string; video: string; continuous?: boolean } & Partial<Record<ModelKey, string>>;
 type Inputs = { audio: string[]; video: string[] };
 type Props = {
   api: PluginAPI; initial: Sources & { demo?: boolean }; busy: boolean;
@@ -59,7 +59,9 @@ export function SourcePicker({ api, initial, busy, onClose, onStart }: Props) {
   const missingModel = missing('vision_model', vision) || (!noMic && missing('speech_model', speech));
   const missingMic = !['default', 'none', ...inputs.audio].includes(audio);
   const missingVideo = !['screen', 'camera', ...inputs.video].includes(video);
-  const blocked = busy || loading || modelsLoading || missingMic || missingVideo || missingModel;
+  const [continuous, setContinuous] = useState(false);
+  const needsSpeech = continuous && !noMic && !speech;
+  const blocked = busy || loading || modelsLoading || missingMic || missingVideo || missingModel || needsSpeech;
   const title = T('GA Live · 选择来源', 'GA Live · Choose sources');
   const unavailable = T('不可用', 'Unavailable');
   const modelField = (kind: ModelKey, label: string, value: string, change: (key: string) => void) => (
@@ -82,7 +84,7 @@ export function SourcePicker({ api, initial, busy, onClose, onStart }: Props) {
     </div>
     <form className="dialog-content" onSubmit={event => {
       event.preventDefault();
-      if (!blocked) void onStart({ audio, video, vision_model: vision, speech_model: noMic ? '' : speech }).catch(reason => setError(reason instanceof Error ? reason.message : String(reason)));
+      if (!blocked) void onStart({ audio, video, vision_model: vision, speech_model: noMic ? '' : speech, continuous }).catch(reason => setError(reason instanceof Error ? reason.message : String(reason)));
     }}>
       <label className="model-field">{T('麦克风', 'Microphone')}
         <select name="audio" value={audio} disabled={busy || loading} onChange={event => { setAudio(event.target.value); setError(''); }}>
@@ -107,8 +109,15 @@ export function SourcePicker({ api, initial, busy, onClose, onStart }: Props) {
       {modelField('speech_model', T('语音转写模型', 'Speech transcription model'), noMic ? '' : speech, setSpeech)}
       {modelsFailed && <p role="alert" className="model-help">{T('模型列表读取失败，请刷新或选择直送主模型。', 'Cannot list models. Refresh or choose direct delivery.')}</p>}
       {missingModel && !modelsLoading && <p role="alert" className="model-help">{T('所选模型已不可用，请重新选择。', 'A selected model is unavailable. Please choose again.')}</p>}
+      <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 12 }}>
+        <input type="checkbox" name="continuous" checked={continuous} disabled={busy}
+          onChange={event => setContinuous(event.target.checked)} />
+        {T('持续观察（异步）', 'Continuous observation (async)')}
+      </label>
+      {needsSpeech && <p role="alert" className="model-help">{T('请选择语音转写模型，或关闭麦克风。', 'Choose a transcription model or turn off the microphone.')}</p>}
       <p className="model-help">
-        {T('每轮将变化的画面发送给视觉模型。', 'Changed frames go to the selected vision model each turn.')}
+        {continuous ? T('后台持续处理变化的画面和开启的音频，可能增加费用。新文字或转写会跳过尚未执行的工具，不中断正在运行的工具。', 'Changed frames and enabled audio are processed in the background and may cost more. New text or transcripts skip pending tools, not running tools.')
+          : T('每轮将变化的画面发送给视觉模型。', 'Changed frames go to the selected vision model each turn.')}
         {' '}{noMic ? T('麦克风已关闭。', 'Microphone off.') : speech
           ? T('新录音发送给转写模型，需支持 input_audio (WAV)。', 'New audio goes to the transcription model, which must accept input_audio (WAV).')
           : T('主模型支持音频时才会收到新录音。', 'New audio goes to the chat model only if it accepts audio.')}

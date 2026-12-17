@@ -50,11 +50,34 @@ class Reader:
         for pts, level in re.findall(rb'pts:\s*(\d+)[^\n]*\nlavfi.astats.Overall.RMS_level=(\S+)', result.stdout):
             yield int(pts), float(level) > -42
 
-    def _audio(self):
+    def speech(self, *, final=False):
+        """Return one utterance with 200 ms of pre-roll and 300 ms of quiet.
+
+        Revisit the unfinished utterance next poll. Keep the scan bounded even
+        when an independent transcriber lags behind the growing recording.
+        """
+        tick = AUDIO_HZ // 10
+        first = last = None
+        for pts, loud in self._levels(self.cursor):
+            if loud:
+                if first is None:
+                    first = pts
+                    self.cursor = max(self.cursor, first - 2 * tick)
+                last = pts
+            if first is None:
+                self.cursor = max(self.cursor, pts - 2 * tick)
+            elif pts - last >= 4 * tick or pts - first >= 50 * tick:
+                return self._audio(end_pts=pts)
+        if final and first is not None:
+            return self._audio()
+        return []
+
+    def _audio(self, end_pts=None):
         hz = AUDIO_HZ
         codec = (['-c:a', 'pcm_s16le', '-f', 's16le'] if self.wav else
                  ['-c:a', 'libopus', '-b:a', '32k', '-f', 'ogg'])
-        result = self._audio_from(self.cursor, 'ashowinfo', '-ac', '1', *codec, 'pipe:1')
+        filters = 'ashowinfo' if end_pts is None else f'atrim=end_pts={end_pts},ashowinfo'
+        result = self._audio_from(self.cursor, filters, '-ac', '1', *codec, 'pipe:1')
         times = re.findall(rb'pts:(\d+) .*?nb_samples:(\d+)', result.stderr)
         if not times: return []
         first = int(times[0][0]); end = sum(map(int, times[-1]))
