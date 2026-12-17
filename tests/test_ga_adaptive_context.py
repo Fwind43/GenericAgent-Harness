@@ -313,6 +313,20 @@ def test_manual_rules_validation_and_matching():
 
 
 @pytest.mark.parametrize('adapter', [{'manual_rules': MANUAL}], indirect=True)
+def test_manual_rule_prefers_request_model_over_config_key(adapter):
+    _, core, arm, seen = adapter
+    for key, model, expected in [('channel_a', 'gpt-exact', 5000),
+                                 ('channel_b', 'gpt-exact', 5000),
+                                 ('gpt-exact', 'gpt-4o', 3000),
+                                 ('gpt-exact', 'unmatched', 5000)]:
+        sess = core.BaseSession()
+        sess.model = model
+        arm(sess, key)
+        core.trim_messages_history(['x' * 9000], sess)
+        assert seen[-1] == expected
+
+
+@pytest.mark.parametrize('adapter', [{'manual_rules': MANUAL}], indirect=True)
 def test_manual_rule_pins_window_and_keep_rate(adapter):
     rt, core, arm, seen = adapter
     events = rt.ctx.get('run.host').events
@@ -385,6 +399,9 @@ def test_rules_routes_validate_save_and_apply_live(monkeypatch):
     assert status == 200 and body['rules'] == parse_rules(MANUAL)
     assert body['window'] == [1000, 2_000_000] and body['keep'] == [10, 100] and body['max'] == 40
     assert body['models'] == []
+    row = {'model': 'claude-test', 'key': 'channel_a', 'name': 'Claude'}
+    services['models'] = SimpleNamespace(catalog=lambda: {'items': [row]})
+    assert get({})[1]['models'] == [row]
 
     rules = [{'pattern': 'claude-*', 'window': 200000, 'keep': 70}]
     for request in ({'body': {'rules': rules}}, {'body': json.dumps({'rules': rules})}):

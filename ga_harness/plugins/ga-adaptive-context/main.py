@@ -43,8 +43,11 @@ def mount_indicator(ctx, config, owner=None):
             catalog = owner.get("models")
             for item in (catalog.catalog().get("items") or []) if catalog else []:
                 key = item.get("key")
-                if isinstance(key, str) and key:
-                    models.append({"key": key, "name": str(item.get("name") or key)})
+                model = item.get("model")
+                model = model.strip() if isinstance(model, str) else ""
+                key = key if isinstance(key, str) else ""
+                if model or key:
+                    models.append({"model": model, "key": key, "name": str(item.get("name") or model)})
         except Exception:
             models = []  # The panel still works; it only loses suggestions.
         return 200, {"rules": parse_rules(config.get("manual_rules", "[]")), "models": models,
@@ -141,7 +144,11 @@ def apply(ctx, config):
         cost = sum(core._message_cost(message) for message in history)
         if track["sent"] is not None and cost > track["sent"]:
             track["growth"].append(cost - track["sent"])
-        rule = match_rule(rules, key)
+        # Match the request model first. Old panels saved configuration keys.
+        model = getattr(sess, "model", None)
+        rule = match_rule(rules, model.strip() if isinstance(model, str) else None)
+        if rule is None:
+            rule = match_rule(rules, key)
         if rule is not None:
             # Manual: the user's fixed window and keep rate. Nothing adapts or is learned.
             changed = track.get("manual") is not True

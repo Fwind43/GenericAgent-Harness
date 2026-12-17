@@ -84,7 +84,7 @@
         const dup = pattern && seen.has(key);
         if (pattern) seen.set(key, true);
         return {
-          pattern: !pattern ? t('请填写模型名', 'Enter a model name')
+          pattern: !pattern ? t('请填写模型 ID', 'Enter a model ID')
             : pattern.length > 120 ? t('最多 120 个字符', 'At most 120 characters')
             : dup ? t('与上面的规则重复', 'Duplicates a rule above') : '',
           window: !/^\d+$/.test(rule.window.trim()) || size < lo || size > hi
@@ -96,12 +96,13 @@
     const invalid = problems.some(item => item.pattern || item.window);
     // Which models each rule actually governs, after precedence.
     const hits = useMemo(() => {
-      const lists = rules.map(() => []);
-      for (const model of meta.models) {
-        const index = winner(rules, model.key);
-        if (index >= 0) lists[index].push(model.key);
+      const lists = rules.map(() => new Set());
+      for (const { model, key } of meta.models) {
+        let index = model ? winner(rules, model) : -1;
+        if (index < 0 && key) index = winner(rules, key);
+        if (index >= 0) lists[index].add(model || key);
       }
-      return lists;
+      return lists.map(list => [...list]);
     }, [rules, meta.models]);
 
     const save = () => {
@@ -122,6 +123,10 @@
 
     const busy = phase === 'loading' || phase === 'saving';
     const listId = 'gac-models';
+    const suggestions = new Map();
+    for (const { model, name } of meta.models) {
+      if (model && !suggestions.has(model)) suggestions.set(model, name);
+    }
     const card = (rule, index) => {
       const problem = problems[index];
       const mine = hits[index];
@@ -147,8 +152,8 @@
           r('input', {
             className: 'gac-input gac-pattern' + (problem.pattern ? ' gac-invalid' : ''), type: 'text', list: listId,
             value: rule.pattern, maxLength: 120, spellCheck: false, autoComplete: 'off', disabled: busy,
-            placeholder: t('模型名，可用 * 和 ?，例如 claude-*', 'Model name; * and ? allowed, e.g. claude-*'),
-            'aria-label': t('模型名', 'Model name'), 'aria-invalid': !!problem.pattern,
+            placeholder: t('模型 ID，可用 * 和 ?，例如 claude-*', 'Model ID; * and ? allowed, e.g. claude-*'),
+            'aria-label': t('模型 ID', 'Model ID'), 'aria-invalid': !!problem.pattern,
             onChange: event => patch(rule.id, { pattern: event.target.value }),
           }),
           r('div', { className: 'gac-tools' },
@@ -199,11 +204,11 @@
         r('div', null,
           r('h2', { className: 'gac-title' }, t('上下文手动规则', 'Manual context rules')),
           r('p', { className: 'gac-sub' }, t(
-            '命中规则的模型使用固定的窗口和保留比例，不再自动伸缩；其余模型仍由插件自适应。',
-            'Models matching a rule use a fixed window and keep rate with no auto-scaling; the rest stay adaptive.')))),
+            '按模型 ID 匹配，未命中时兼容旧配置键。命中规则的模型使用固定的窗口和保留比例，不再自动伸缩；其余模型仍由插件自适应。',
+            'Match model IDs first, then legacy configuration keys. Matching models use a fixed window and keep rate with no auto-scaling; the rest stay adaptive.')))),
       r('div', { className: 'dialog-content gac-body' },
-        r('datalist', { id: listId }, meta.models.map(model =>
-          r('option', { key: model.key, value: model.key }, model.name !== model.key ? model.name : undefined))),
+        r('datalist', { id: listId }, [...suggestions].map(([model, name]) =>
+          r('option', { key: model, value: model }, name !== model ? name : undefined))),
         phase === 'failed' ? r('div', { className: 'gac-empty' },
           r('p', { className: 'gac-bad' }, note?.text),
           r('button', { type: 'button', className: 'gac-btn', onClick: load }, t('重试', 'Retry')))
@@ -217,8 +222,8 @@
           r('button', { type: 'button', className: 'gac-btn gac-add', disabled: busy || rules.length >= meta.max, onClick: add },
             t('＋ 添加规则', '+ Add rule')),
           r('p', { className: 'gac-foot' }, t(
-            '匹配顺序：模型名完全相同的规则优先，其次按列表顺序取第一条命中的通配规则。* 匹配任意多个字符，? 匹配一个字符，不区分大小写。',
-            'Precedence: an exact model name wins, then the first matching wildcard rule in list order. * matches any run of characters, ? matches one; case-insensitive.')))),
+            '匹配顺序：模型 ID 完全相同的规则优先，其次按列表顺序取第一条命中的通配规则。* 匹配任意多个字符，? 匹配一个字符，不区分大小写。',
+            'Precedence: an exact model ID wins, then the first matching wildcard rule in list order. * matches any run of characters, ? matches one; case-insensitive.')))),
       r('div', { className: 'gac-bar' },
         r('span', { className: 'gac-note' + (note ? ` gac-${note.kind}` : ''), role: 'status' },
           phase !== 'failed' && note ? note.text : dirty ? t('有未保存的修改', 'Unsaved changes') : ''),

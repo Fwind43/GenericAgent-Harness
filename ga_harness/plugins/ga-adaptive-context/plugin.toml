@@ -39,8 +39,8 @@ type = "string"
 default = "[]"
 label = "Manual rules (edit in Settings > Context rules)"
 label_zh = "手动规则（请在 设置 > 上下文手动规则 面板中编辑）"
-description = "Written by the Context rules panel: per-model fixed window and keep rate, wildcards allowed. Malformed content disables all manual rules."
-description_zh = "由“上下文手动规则”面板写入：按模型固定窗口与裁剪保留比例，模型名支持通配。内容无法解析时所有手动规则失效，回到自适应。"
+description = "Written by the Context rules panel: per-model ID fixed window and keep rate, wildcards allowed. Malformed content disables all manual rules."
+description_zh = "由“上下文手动规则”面板写入：按模型固定窗口与裁剪保留比例，模型 ID 支持通配。内容无法解析时所有手动规则失效，回到自适应。"
 
 [settings.debug]
 type = "boolean"
