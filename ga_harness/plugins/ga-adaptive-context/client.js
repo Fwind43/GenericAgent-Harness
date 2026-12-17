@@ -88,10 +88,11 @@
         const dup = pattern && seen.has(key);
         if (pattern) seen.set(key, true);
         return {
-          range: rule.adaptive && (!/^\d+$/.test(rule.high) || Number(rule.high) <= size || Number(rule.high) > hi)
-            ? t(`上限须为大于下限且不超过 ${hi} 的整数`, `Maximum must be an integer above minimum and at most ${hi}`)
-            : rule.adaptive && rule.economy && (!/^\d+$/.test(rule.price) || +rule.price > 100)
-              ? t('价格比例须为 0–100 的整数', 'Enter a whole percentage from 0 to 100') : '',
+          high: rule.adaptive && (!/^\d+$/.test(rule.high) || Number(rule.high) <= size || Number(rule.high) > hi)
+            ? t(`上限须为大于下限且不超过 ${number.format(hi)} 的整数`,
+                `Enter a whole number above the minimum, up to ${number.format(hi)}`) : '',
+          price: rule.adaptive && rule.economy && (!/^\d+$/.test(rule.price) || +rule.price > 100)
+            ? t('价格比例须为 0–100 的整数', 'Enter a whole percentage from 0 to 100') : '',
           pattern: !pattern ? t('请填写模型 ID', 'Enter a model ID')
             : pattern.length > 120 ? t('最多 120 个字符', 'At most 120 characters')
             : dup ? t('与上面的规则重复', 'Duplicates a rule above') : '',
@@ -101,7 +102,7 @@
         };
       });
     }, [rules, lo, hi]);
-    const invalid = problems.some(item => item.pattern || item.window || item.range);
+    const invalid = problems.some(item => item.pattern || item.window || item.high || item.price);
     // Which models each rule actually governs, after precedence.
     const hits = useMemo(() => {
       const lists = rules.map(() => new Set());
@@ -155,15 +156,39 @@
         ...mine.slice(0, 6).map(key => r('code', { key, className: 'gac-chip' }, key)),
         mine.length > 6 ? ` +${mine.length - 6}` : null,
       ];
+      const toggle = (key, label) => r('label', { className: 'gac-toggle' },
+        r('input', { className: `gac-${key}`, type: 'checkbox', checked: rule[key], disabled: busy,
+          onChange: e => patch(rule.id, { [key]: e.target.checked }) }), label);
+      const windowField = (key, label) => {
+        const upper = key === 'high';
+        const id = `gac-${upper ? 'high' : 'w'}-${rule.id}`;
+        const value = Number(rule[key]);
+        const error = problem[key];
+        return r('div', { className: 'gac-field' },
+          r('label', { className: 'gac-label', htmlFor: id }, label,
+            !error && r('span', { className: 'gac-value' }, compact(value))),
+          r('input', {
+            id, className: 'gac-input ' + (upper ? 'gac-high' : 'gac-number'),
+            type: 'text', inputMode: 'numeric', value: rule[key], disabled: busy,
+            'aria-invalid': !!error, 'aria-describedby': error ? `${id}-error` : undefined,
+            onChange: e => patch(rule.id, { [key]: e.target.value.replace(/\D/g, '').slice(0, 8) }),
+          }),
+          error && r('p', { id: `${id}-error`, className: 'gac-hint gac-bad' }, error),
+          r('div', { className: 'gac-presets', role: 'group', 'aria-label': label },
+            presets.filter(n => n >= lo && n <= hi).map(n =>
+              r('button', { key: n, type: 'button', className: 'gac-preset', 'aria-pressed': value === n,
+                disabled: busy || (upper && sizeOk && n <= size),
+                onClick: () => patch(rule.id, { [key]: String(n) }) }, compact(n)))));
+      };
       return r('li', { key: rule.id, className: 'gac-rule' },
         r('div', { className: 'gac-rule-top' },
           r('span', { className: 'gac-badge' + (isGlob(pattern) ? ' gac-glob' : '') },
             isGlob(pattern) ? t('通配', 'Wildcard') : t('精确', 'Exact')),
           r('input', {
-            className: 'gac-input gac-pattern' + (problem.pattern ? ' gac-invalid' : ''), type: 'text', list: listId,
+            className: 'gac-input gac-pattern', type: 'text', list: listId,
             value: rule.pattern, maxLength: 120, spellCheck: false, autoComplete: 'off', disabled: busy,
             placeholder: t('模型 ID，可用 * 和 ?，例如 claude-*', 'Model ID; * and ? allowed, e.g. claude-*'),
-            'aria-label': t('模型 ID', 'Model ID'), 'aria-invalid': !!problem.pattern,
+            'aria-label': t('模型 ID', 'Model ID'), 'aria-invalid': !!problem.pattern, 'aria-describedby': `gac-match-${rule.id}`,
             onChange: event => patch(rule.id, { pattern: event.target.value }),
           }),
           r('div', { className: 'gac-tools' },
@@ -175,40 +200,15 @@
             r('button', { type: 'button', className: 'gac-icon gac-remove', disabled: busy,
               title: t('删除', 'Remove'), 'aria-label': t('删除规则', 'Remove rule'),
               onClick: () => change(list => list.filter(item => item.id !== rule.id)) }, '✕'))),
-        r('p', { className: 'gac-hint' }, hint),
-        r('label', { className: 'gac-label' }, t('范围自适应', 'Adaptive range'),
-          r('input', { type: 'checkbox', className: 'gac-adaptive', checked: rule.adaptive, disabled: busy,
-            onChange: e => patch(rule.id, { adaptive: e.target.checked }) })),
+        r('p', { className: 'gac-hint gac-match', id: `gac-match-${rule.id}` }, hint),
+        r('div', { className: 'gac-options' },
+          toggle('adaptive', t('范围自适应', 'Adaptive range')),
+          rule.adaptive && r('span', { className: 'gac-hint' },
+            t('自动调整裁剪保留比例。容量不足时，窗口可能低于下限。',
+              'Retention adjusts automatically. Capacity limits can override the minimum.'))),
         r('div', { className: 'gac-fields' },
-          r('div', { className: 'gac-field' },
-            r('label', { className: 'gac-label', htmlFor: `gac-w-${rule.id}` },
-              rule.adaptive ? t('最小窗口', 'Minimum window') : t('上下文窗口', 'Context window'),
-              sizeOk ? r('span', { className: 'gac-value' }, compact(size)) : null),
-            r('input', {
-              id: `gac-w-${rule.id}`, className: 'gac-input gac-number' + (problem.window ? ' gac-invalid' : ''),
-              type: 'text', inputMode: 'numeric', value: rule.window, disabled: busy, 'aria-invalid': !!problem.window,
-              onChange: event => patch(rule.id, { window: event.target.value.replace(/[^\d]/g, '').slice(0, 8) }),
-            }),
-            r('div', { className: 'gac-presets' }, presets.filter(n => n >= lo && n <= hi).map(n =>
-              r('button', { key: n, type: 'button', disabled: busy,
-                className: 'gac-preset' + (size === n ? ' gac-on' : ''), 'aria-pressed': size === n,
-                onClick: () => patch(rule.id, { window: String(n) }) }, compact(n)))),
-            problem.window ? r('p', { className: 'gac-hint gac-bad' }, problem.window) : null),
-          rule.adaptive ? r('div', { className: 'gac-field' },
-            r('label', { className: 'gac-label', htmlFor: `gac-high-${rule.id}` }, t('最大窗口', 'Maximum window')),
-            r('input', { className: 'gac-input gac-high', id: `gac-high-${rule.id}`, inputMode: 'numeric',
-              value: rule.high, disabled: busy, onChange: e => patch(rule.id, { high: e.target.value }) }),
-            r('p', { className: 'gac-hint' }, t('自动调整裁剪保留比例。容量保护可低于下限。',
-              'Automatic retention. Capacity safety can override the minimum.')),
-            r('label', { className: 'gac-label' }, t('成本优化', 'Cost optimization'),
-              r('input', { type: 'checkbox', className: 'gac-economy', checked: rule.economy, disabled: busy,
-                onChange: e => patch(rule.id, { economy: e.target.checked }) })),
-            rule.economy && r('label', { className: 'gac-hint' },
-              t('缓存读取价 ÷ 普通输入价（%）', 'Cache read / regular input price (%)'),
-              r('input', { className: 'gac-input gac-price', inputMode: 'numeric', value: rule.price, disabled: busy,
-                onChange: e => patch(rule.id, { price: e.target.value }) }),
-              t('请按实际价格填写。仅估算未来三轮输入，不含写入费。', 'Check pricing. Estimates three calls, excluding cache writes.')),
-            problem.range && r('p', { className: 'gac-hint gac-bad' }, problem.range)) :
+          windowField('window', rule.adaptive ? t('最小窗口', 'Minimum window') : t('上下文窗口', 'Context window')),
+          rule.adaptive ? windowField('high', t('最大窗口', 'Maximum window')) :
           r('div', { className: 'gac-field' },
             r('label', { className: 'gac-label', htmlFor: `gac-k-${rule.id}` },
               t('裁剪后保留', 'Keep after trim'),
@@ -222,7 +222,20 @@
             r('p', { className: 'gac-hint' }, sizeOk
               ? t(`历史超过窗口时，裁剪到约 ${compact(Math.round(size * rule.keep / 100))}`,
                   `When history exceeds the window, trim to about ${compact(Math.round(size * rule.keep / 100))}`)
-              : ' '))));
+              : ' '))),
+        rule.adaptive && r('div', { className: 'gac-options gac-cost' },
+          toggle('economy', t('成本优化', 'Cost optimization')),
+          rule.economy && r('label', { className: 'gac-ratio' },
+            t('缓存读取价 ÷ 普通输入价', 'Cache read / regular input price'),
+            r('span', { className: 'gac-percent' },
+              r('input', { className: 'gac-input gac-price', inputMode: 'numeric', value: rule.price, disabled: busy,
+                'aria-invalid': !!problem.price, 'aria-describedby': `gac-cost-${rule.id}`,
+                onChange: e => patch(rule.id, { price: e.target.value }) }), '%')),
+          r('span', { id: `gac-cost-${rule.id}`, className: 'gac-hint' + (problem.price ? ' gac-bad' : '') },
+            problem.price || (rule.economy
+              ? t('按实际价格填写。仅估算未来三轮输入，不含缓存写入费。',
+                  'Use actual rates. Estimates the next three inputs, excluding cache writes.')
+              : t('根据缓存读取价和命中率判断是否扩窗。', 'Use cache rates and hit ratio to decide when to expand.')))));
     };
 
     return r(SettingsPanel, {
@@ -232,8 +245,8 @@
         r('div', null,
           r('h2', { className: 'gac-title' }, t('上下文手动规则', 'Manual context rules')),
           r('p', { className: 'gac-sub' }, t(
-            '按模型 ID 匹配，未命中时兼容旧配置键。可固定窗口与保留比例，或设定动态范围；其余模型仍由插件自适应。',
-            'Match model IDs first, then legacy configuration keys. Choose a fixed window and keep rate or an adaptive range; the rest stay adaptive.')))),
+            '按模型 ID 设置固定窗口或自适应范围。未匹配的模型沿用默认自适应策略。',
+            'Set a fixed window or an adaptive range per model ID. Other models stay adaptive.')))),
       r('div', { className: 'dialog-content gac-body' },
         r('datalist', { id: listId }, [...suggestions].map(([model, name]) =>
           r('option', { key: model, value: model }, name !== model ? name : undefined))),
@@ -250,8 +263,8 @@
           r('button', { type: 'button', className: 'gac-btn gac-add', disabled: busy || rules.length >= meta.max, onClick: add },
             t('＋ 添加规则', '+ Add rule')),
           r('p', { className: 'gac-foot' }, t(
-            '匹配顺序：模型 ID 完全相同的规则优先，其次按列表顺序取第一条命中的通配规则。* 匹配任意多个字符，? 匹配一个字符，不区分大小写。',
-            'Precedence: an exact model ID wins, then the first matching wildcard rule in list order. * matches any run of characters, ? matches one; case-insensitive.')))),
+            '匹配顺序：模型 ID 完全相同的规则优先，其次按列表顺序取第一条命中的通配规则。模型 ID 未命中时再匹配旧配置键。* 匹配任意多个字符，? 匹配一个字符，不区分大小写。',
+            'Precedence: an exact model ID wins, then the first matching wildcard rule in list order. Legacy configuration keys are checked only if no model ID matches. * matches any run of characters, ? matches one; case-insensitive.')))),
       r('div', { className: 'gac-bar' },
         r('span', { className: 'gac-note' + (note ? ` gac-${note.kind}` : ''), role: 'status' },
           phase !== 'failed' && note ? note.text : dirty ? t('有未保存的修改', 'Unsaved changes') : ''),
