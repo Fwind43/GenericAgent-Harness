@@ -1,5 +1,5 @@
 name = "ga-live"
-version = "0.8.2"
+version = "0.9.0"
 category = "extension"
 entry = "main:apply"
 inject = ["ga.hooks?", "run.host?", "run.context?"]
@@ -24,3 +24,9 @@ type = "boolean"
 default = false
 label = "Demo mode (synthetic test pattern, no devices)"
 label_zh = "演示模式（合成测试画面，不使用设备）"
+
+[settings.overlay]
+type = "boolean"
+default = true
+label = "Show the newest reply in an always-on-top window while Live is running (Windows)"
+label_zh = "Live 运行时用置顶小浮窗显示最新回复（Windows）"

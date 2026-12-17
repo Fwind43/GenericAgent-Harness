@@ -44,7 +44,7 @@ def _live_rules(*, computer_control, video, audio, demo, listen, transcribe, des
                 "按 Computer Use SOP（GA 记忆中的 computer_use.md，本次任务未读过就先读）操作："
                 "先枚举窗口并激活目标，优先用 UIA 控件树免坐标操作，不行再用 ui_detect（定位需要时可自行截图）。"
                 "Live 画面只用于理解界面和核对结果，不从缩放画面或文字观察估算点击坐标。"
-                "操作后用下一帧核对，简短反馈。需要标注且已有 toast 时可用 toast.at(x, y, text, seconds=3)。"
+                "操作后用下一帧核对，简短反馈。"
             )
         else:
             mode += "当前画面不是桌面，不据此定位点击。需要屏幕时请用户切换来源。"
@@ -299,10 +299,14 @@ def _local_stop(client):
     client.chat = chat
 
 
-def _worker(ctx, host, run):
+def _worker(ctx, host, run, overlay=None):
     lock = threading.Lock()
     state = {"handler": None, "live": None, "restore": None, "requested": False}
     session_id = (run or {}).get("session_id")
+    feed = None
+    if overlay is not None:
+        from .overlay import Feed
+        feed = Feed(overlay.show)
 
     def native_before(request):
         # Source can require a guard, never grant control. Only the host can
@@ -349,11 +353,15 @@ def _worker(ctx, host, run):
         if error:
             report(False, error=error)
         else:
+            if overlay is not None:
+                overlay.open()
             report(True, path=handle.path, audio_mode=handle.audio_mode)
 
     def _ended():
         with lock:
             handle, state["live"] = state["live"], None
+        if overlay is not None:
+            overlay.close()
         report(False, path=handle.path if handle else None)
 
     def stop(_data=None):
@@ -385,6 +393,8 @@ def _worker(ctx, host, run):
             own = gactx.get("handler") is state["handler"]
             handle = state["live"] if own else None
             guarded = own and state["restore"] is not None
+        if own and feed is not None:
+            feed.begin()
         if handle is not None and (not guarded or handle.recording()):
             backend = getattr(gactx.get("client"), "backend", None)
             accepts = getattr(backend, "accepts_audio", None)
@@ -403,10 +413,20 @@ def _worker(ctx, host, run):
             _local_stop(gactx["client"])
         return nxt(gactx)
 
+    def llm_after(gactx, nxt):
+        # The streamed text also carries tool output; the response is the reply itself.
+        if gactx.get("handler") is state["handler"]:
+            feed.final(str(getattr(gactx.get("response"), "content", "") or ""))
+        return nxt(gactx)
+
     ctx.on("agent.native_before", native_before)
     ctx.on("ga.agent_before", before)
     ctx.on("ga.llm_before", llm_before)
     ctx.on("ga.agent_after", after)
+    if feed is not None:
+        ctx.on("ga.llm_after", llm_after)
+        ctx.on("agent.chunk", feed.chunk)
+        ctx.scope.add(overlay.close)
     ctx.scope.add(host.on_push("live_start", lambda _d=None: start()))
     ctx.scope.add(host.on_push("live_stop", stop))
     ctx.scope.add(stop)
@@ -675,4 +695,6 @@ def apply(ctx, config):
     host = ctx.get("run.host") if ctx.has("run.host") else None
     if host is not None and ctx.has("ga.hooks"):
         run = ctx.get("run.context") if ctx.has("run.context") else {}
-        _worker(ctx, host, run)
+        from . import overlay
+        window = overlay.Overlay() if config.get("overlay", True) and overlay.supported() else None
+        _worker(ctx, host, run, window)

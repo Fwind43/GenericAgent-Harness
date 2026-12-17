@@ -462,7 +462,7 @@ def test_live_rules_follow_host_grant_even_without_media(fake_live, monkeypatch,
             assert ("computer_use.md" in text) is authorized
             assert "无需另读" not in text and "物理坐标" not in text
             assert ("下一帧核对" in text) is authorized
-            assert ("toast.at(" in text) is authorized
+            assert "toast.at(" not in text
             assert ("引导当前任务" in text) is not authorized
     finally:
         ctx.handlers["ga.agent_after"](g, lambda c: None)
@@ -1088,3 +1088,104 @@ def test_continuous_ffmpeg_splits_speech_and_flushes_tail(tmp_path):
     assert reader.speech(final=True)[1]["type"] == "input_audio"
     assert reader.cursor / media.AUDIO_HZ >= 4
     assert not reader.speech(final=True)
+
+
+def test_overlay_feed_shows_reply_not_tool_output():
+    ov = importlib.import_module("ga_harness.plugins.ga-live.overlay")
+    assert ov.clean("<thinking>plan</thinking><summary>点开设置</summary>\n\n\n已打开。") == "点开设置\n已打开。"
+    assert ov.clean("好的<thinking>unfinished") == "好的"
+    assert ov.clean("字" * 2000).startswith("…") and len(ov.clean("字" * 2000)) == ov.TAIL + 1
+    shown, now = [], [0.0]
+    feed = ov.Feed(shown.append, interval=1, clock=lambda: now[0])
+    feed.final("上一条")
+    feed.begin()
+    assert shown == ["上一条"]  # the previous reply stays until new text arrives
+    now[0] = 2
+    feed.chunk("好的，")
+    feed.chunk("马上")  # throttled, delivered by the next update
+    assert shown[-1] == "好的，"
+    feed.final("好的，马上打开。")
+    feed.chunk("tool output")
+    assert shown[-1] == "好的，马上打开。" and feed.text == "好的，马上打开。"
+    feed.begin()
+    feed.final("")  # a tool-only reply keeps the last text
+    assert shown[-1] == "好的，马上打开。"
+
+
+def test_overlay_process_is_optional_and_latest_wins():
+    ov = importlib.import_module("ga_harness.plugins.ga-live.overlay")
+    def missing(*a, **kw):
+        raise OSError("no python")
+    off = ov.Overlay(popen=missing)
+    assert off.open() is False
+    off.show("ignored"); off.close()
+
+    class Pipe:
+        def __init__(self):
+            self.lines, self.closed, self.gate = [], False, threading.Event()
+        def write(self, data):
+            self.gate.wait(3)
+            self.lines.append(data.decode("utf-8"))
+        def flush(self):
+            pass
+        def close(self):
+            self.closed = True
+    class Child(Proc):
+        def __init__(self):
+            super().__init__(); self.stdin = Pipe()
+        def wait(self, timeout=None):
+            self.code = 0; return 0
+    made = []
+    def popen(cmd, **kw):
+        made.append((cmd, kw)); return Child()
+    window = ov.Overlay(popen=popen, executable=sys.executable)
+    assert window.open()
+    cmd, kw = made[0]
+    assert cmd[1] == "-I" and cmd[2].endswith("overlay.py") and kw["stdin"] == ov.subprocess.PIPE
+    pipe = window.proc.stdin
+    window.show("一")
+    assert wait(lambda: window.latest is None)  # the writer holds "一" and is stalled
+    window.show("二"); window.show("三")  # never blocks; only the newest survives
+    pipe.gate.set()
+    assert wait(lambda: len(pipe.lines) == 2)
+    assert [__import__("json").loads(line)["text"] for line in pipe.lines] == ["一", "三"]
+    window.close()
+    assert wait(lambda: pipe.closed) and window.proc is None
+    window.show("after close")
+    assert len(pipe.lines) == 2
+
+
+def test_worker_overlay_follows_live_and_reply(fake_live, tmp_path):
+    mod = load()
+    class Window:
+        def __init__(self):
+            self.events = []
+        def open(self):
+            self.events.append("open"); return True
+        def show(self, text):
+            self.events.append(text)
+        def close(self):
+            self.events.append("close")
+    window, ctx, wh = Window(), Ctx(), WorkerHost(True)
+    mod._worker(ctx, wh, {"session_id": "s"}, window)
+    h = handler(tmp_path)
+    g = {"handler": h, "client": types.SimpleNamespace(backend=None), "messages": [{"role": "user", "content": "hi"}]}
+    ctx.handlers["ga.agent_before"](g, lambda g: None)
+    try:
+        assert window.events == ["open"]
+        ctx.handlers["ga.llm_before"](g, lambda g: None)
+        ctx.handlers["agent.chunk"]("好的")
+        assert window.events[-1] == "好的"
+        other = {"handler": handler(tmp_path), "response": types.SimpleNamespace(content="别的任务")}
+        assert ctx.handlers["ga.llm_after"](other, lambda g: "next") == "next"
+        assert window.events[-1] == "好的"
+        ctx.handlers["ga.llm_after"]({**g, "response": types.SimpleNamespace(content="好的，已打开。")}, lambda g: None)
+        ctx.handlers["agent.chunk"]("tool output")
+        assert window.events[-1] == "好的，已打开。"
+    finally:
+        ctx.handlers["ga.agent_after"](g, lambda g: None)
+    assert wait(lambda: "close" in window.events)
+
+    plain = Ctx()
+    mod._worker(plain, WorkerHost(True), {"session_id": "s"})
+    assert "agent.chunk" not in plain.handlers and "ga.llm_after" not in plain.handlers
