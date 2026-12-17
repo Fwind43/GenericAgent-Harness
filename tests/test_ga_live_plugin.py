@@ -143,6 +143,65 @@ def test_host_toggle_rpc_and_push():
     assert routes[("GET", "state")]({"query": {}})[0] == 400
 
 
+def test_live_input_listing_windows(monkeypatch):
+    capture = load().capture
+    monkeypatch.setattr(capture.sys, 'platform', 'win32')
+    monkeypatch.setattr(capture, 'ffmpeg', lambda: 'ffmpeg')
+    monkeypatch.setattr(capture, 'devices', lambda exe: '''
+        [dshow] "麦克风 (USB)" (audio)
+        [dshow] Alternative name "@device_pnp_123"
+        [dshow] "Webcam" (video)
+        [dshow] "Duplicate" (audio)
+        [dshow] "Duplicate" (audio)
+        [dshow] "Bad:audio=Mic" (video)
+    ''')
+    assert capture.available_inputs() == {'audio': ['麦克风 (USB)'], 'video': ['Webcam']}
+    args = capture.inputs('ffmpeg', '5', '麦克风 (USB)', False, 'Webcam')
+    assert [args[i+1] for i, arg in enumerate(args) if arg == '-i'] == ['video=Webcam', 'audio=麦克风 (USB)']
+
+
+def test_live_session_choices(monkeypatch):
+    mod, runs, host = load(), Runs(), Host()
+    devices = {'audio': ['USB Mic'], 'video': ['USB Camera']}
+    monkeypatch.setattr(mod.capture, 'available_inputs', lambda: devices)
+    mod.mount_web(Ctx(**{'web.host': host, 'runs': runs}), {})
+    toggle, state = host.routes['POST', 'toggle'], host.routes['GET', 'state']
+    assert host.routes['GET', 'inputs']({}) == (200, devices)
+    assert not runs.pushed
+    runs.active = 'r1'
+    choice = {'audio': 'USB Mic', 'video': 'USB Camera'}
+    enable = {'session_id': 'a', 'enabled': True, **choice}
+    assert toggle({'body': enable})[0] == 200
+    config = runs.rpc['ga-live']
+    assert config({'op': 'config', 'session_id': 'a'}) == {**choice, 'enabled': True, 'demo': False}
+    assert config({'op': 'config', 'session_id': 'b'}) == {
+        'video': 'screen', 'audio': 'default', 'enabled': False, 'demo': False}
+    assert toggle({'body': {**enable, 'video': 'screen'}})[0] == 409
+    devices['audio'].clear()
+    assert toggle({'body': {'session_id': 'a', 'enabled': False}})[0] == 200
+    assert state({'query': {'session_id': 'a'}})[1]['audio'] == 'USB Mic'
+    for invalid in (enable, {**enable, 'video': []}, {**enable, 'audio': 'Bad:audio=Mic'}):
+        assert toggle({'body': invalid})[0] == 400
+    assert not config({'op': 'config', 'session_id': 'a'})['enabled']
+    assert runs.pushed == [('r1', 'live_start'), ('r1', 'live_stop')]
+    assert toggle({'body': {**enable, 'audio': 'none', 'video': 'screen'}})[0] == 200
+    assert config({'op': 'config', 'session_id': 'a'})['audio'] == 'none'
+
+
+def test_live_device_errors_and_demo(monkeypatch):
+    mod = load()
+    def fail():
+        raise mod.subprocess.TimeoutExpired('ffmpeg', 8)
+    monkeypatch.setattr(mod.capture, 'available_inputs', fail)
+    for demo in (True, False):
+        runs, host = Runs(), Host()
+        mod.mount_web(Ctx(**{'web.host': host, 'runs': runs}), {'demo': demo})
+        assert host.routes['GET', 'inputs']({})[0] == (200 if demo else 503)
+        body = {'session_id': 's', 'enabled': True, 'audio': 'Mic', 'video': 'camera'}
+        assert host.routes['POST', 'toggle']({'body': body})[0] == (400 if demo else 503)
+        assert not runs.pushed
+
+
 def test_demo_forces_screen():
     mod = load()
     assert mod._opts({"video": "camera", "demo": True})["video"] == "screen"

@@ -22,10 +22,46 @@ def ffmpeg():
 
 
 def devices(exe):
-    # DirectShow lists devices on stderr and then exits non-zero (dummy input).
-    result = subprocess.run([exe, '-hide_banner', '-list_devices', 'true', '-f', 'dshow', '-i', 'dummy'],
+    # List only: FFmpeg prints inputs to stderr and exits non-zero without recording.
+    source = ['avfoundation', '-i', ''] if sys.platform == 'darwin' else ['dshow', '-i', 'dummy']
+    result = subprocess.run([exe, '-hide_banner', '-list_devices', 'true', '-f', *source],
                             stdin=subprocess.DEVNULL, capture_output=True, timeout=8, creationflags=NO_WINDOW)
     return result.stderr.decode('utf-8', errors='replace')
+
+
+def available_inputs():
+    """Return only device selectors the capture backend can use, never raw FFmpeg logs."""
+    audio, video = [], []
+    if sys.platform == 'win32':
+        for name, kind in re.findall(r'"([^"\r\n]+)"\s+\((audio|video)\)', devices(ffmpeg())):
+            if ':' not in name:
+                (audio if kind == 'audio' else video).append(name)
+    elif sys.platform == 'darwin':
+        target = None
+        for line in devices(ffmpeg()).splitlines():
+            if 'AVFoundation video devices:' in line:
+                target = video
+            elif 'AVFoundation audio devices:' in line:
+                target = audio
+            elif target is not None and (match := re.search(r'\[\d+\]\s+(.+)$', line)):
+                name = match[1].strip()
+                if ':' not in name and not re.match(r'([+-]?\d|Capture screen |none|default)', name):
+                    target.append(name)
+    elif sys.platform.startswith('linux'):
+        video = sorted(str(p) for p in Path('/dev').glob('video[0-9]*') if re.fullmatch('video[0-9]+', p.name))
+        if pactl := shutil.which('pactl'):
+            result = subprocess.run([pactl, 'list', 'short', 'sources'], stdin=subprocess.DEVNULL,
+                                    capture_output=True, timeout=5, check=True)
+            for line in result.stdout.decode('utf-8', 'replace').splitlines():
+                fields = line.split('\t')
+                if len(fields) > 1 and not fields[1].endswith('.monitor'):
+                    audio.append(fields[1])
+    else:
+        raise RuntimeError(f'Unsupported platform: {sys.platform}')
+    # A repeated friendly name cannot identify one specific device.
+    return {'audio': [n for n in audio if audio.count(n) == 1 and n not in ('default', 'none')],
+            'video': [n for n in video if video.count(n) == 1 and n not in ('screen', 'camera')]}
+
 
 
 def resolve_audio(exe, audio, demo):
@@ -123,7 +159,7 @@ def stop(proc):
             proc.stdin.close()
 
 
-def launch(exe, path, audio, demo, video, *, timeout=8):
+def launch(exe, path, audio, demo, video, *, timeout=20):
     cmd = command(exe, path, audio, demo, video)
     with path.with_suffix('.log').open('wb') as log:
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,

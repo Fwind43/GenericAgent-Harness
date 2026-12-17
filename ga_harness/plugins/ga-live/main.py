@@ -1,6 +1,7 @@
 """GA Live: per-session opt-in on the host, local capture in the run worker."""
 from __future__ import annotations
 
+import subprocess
 import tempfile
 import threading
 from pathlib import Path
@@ -10,6 +11,7 @@ from . import capture, reader as media
 HERE = Path(__file__).resolve().parent
 SERVICE = "ga-live"
 IDLE = "[Live] Continue observing."
+AUTO = {"audio": ("default", "none"), "video": ("screen", "camera")}
 
 
 def _opts(config):
@@ -254,15 +256,39 @@ def _worker(ctx, host, run):
 def mount_web(ctx, config):
     host, runs = ctx.get("web.host"), ctx.get("runs")
     lock = threading.Lock()
-    sessions = {}  # session_id -> {"enabled", "live", "path", "error"}
+    defaults = _opts(config)
+    sessions = {}  # Per-session consent and selection, scoped to this plugin instance.
 
     def entry(sid):
-        return sessions.setdefault(sid, {"enabled": False, "live": False, "path": None, "error": None})
+        return sessions.setdefault(sid, {**defaults, "enabled": False, "live": False, "path": None, "error": None})
 
     def public(sid):
         with lock:
-            return dict(entry(sid)) if sid in sessions else {"enabled": False, "live": False,
-                                                              "path": None, "error": None}
+            return dict(entry(sid))
+
+    def get_inputs(request):
+        if defaults["demo"]:
+            return 200, {"audio": [], "video": []}
+        try:
+            return 200, capture.available_inputs()
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            return 503, {"error": str(exc)}
+
+    def validate_sources(choice):
+        if defaults["demo"]:
+            if choice["video"] != "screen" or choice["audio"] not in ("default", "none"):
+                return 400, {"error": "Demo mode only supports synthetic inputs"}
+            return None
+        specific = {k: v for k, v in choice.items() if v not in AUTO[k]}
+        if specific:
+            # Re-check on enable, outside the session lock. Never substitute a missing device.
+            code, devices = get_inputs({})
+            if code != 200:
+                return code, devices
+            for kind, name in specific.items():
+                if name not in devices[kind]:
+                    return 400, {"error": f"Unavailable {kind} device: {name}"}
+        return None
 
     def active_run(sid):
         try:
@@ -278,8 +304,10 @@ def mount_web(ctx, config):
         sid = body.get("session_id")
         if body.get("op") == "config":
             with lock:
-                enabled = bool(sid) and entry(sid)["enabled"]
-            return {"enabled": enabled, **_opts(config)}
+                e = sessions.get(sid)
+                if not e:
+                    return {"enabled": False, **defaults}
+                return {"enabled": e["enabled"], **_opts(e)}
         if body.get("op") == "status" and sid:
             with lock:
                 e = entry(sid)
@@ -293,14 +321,27 @@ def mount_web(ctx, config):
     def toggle(request):
         body = request.get("body") or {}
         sid = body.get("session_id")
-        if not sid:
+        if not isinstance(sid, str) or not sid:
             return 400, {"error": "session_id required"}
-        enabled = bool(body.get("enabled"))
+        enabled = body.get("enabled")
+        if not isinstance(enabled, bool):
+            return 400, {"error": "enabled must be boolean"}
+        choice = {}
+        if enabled and any(k in body for k in AUTO):
+            current = public(sid)
+            choice = {k: body.get(k, current[k]) for k in AUTO}
+            if not all(isinstance(v, str) and v.strip() for v in choice.values()):
+                return 400, {"error": "Invalid input source"}
+            failure = validate_sources(choice)
+            if failure:
+                return failure
         with lock:
             e = entry(sid)
-            e["enabled"] = enabled
             if enabled:
-                e["error"] = None
+                if e["live"] or e["enabled"]:
+                    return 409, {"error": "Turn off GA Live before switching sources"}
+                e.update(choice, error=None)
+            e["enabled"] = enabled
         run_id = active_run(sid)
         if run_id:
             try:
@@ -322,7 +363,8 @@ def mount_web(ctx, config):
     style = HERE / "client.css"
     ctx.scope.add(host.register("ga-live", script=script if script.is_file() else None,
                                 style=style if style.is_file() else None, order=40,
-                                routes={("POST", "toggle"): toggle, ("GET", "state"): get_state}))
+                                routes={("POST", "toggle"): toggle, ("GET", "state"): get_state,
+                                        ("GET", "inputs"): get_inputs}))
 
 
 def apply(ctx, config):
