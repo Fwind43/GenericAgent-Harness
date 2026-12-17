@@ -135,6 +135,8 @@
           noMic ? sdk.T("麦克风已关闭。", "Microphone off.") : speech ? sdk.T("新录音发送给转写模型，需支持 input_audio (WAV)。", "New audio goes to the transcription model, which must accept input_audio (WAV).") : sdk.T("主模型支持音频时才会收到新录音。", "New audio goes to the chat model only if it accepts audio."),
           (vision || !noMic && speech) && sdk.T("独立处理的内容仅以文字交给主模型，失败不改为直送。", " Only text from separate models goes to chat. Failures never switch to direct delivery."),
           " ",
+          sdk.T("任务运行或待命时，发送纯文字即可引导当前任务；带附件的消息仍会排队。", "While the task is running or waiting, send plain text to guide it. Messages with attachments stay in the queue."),
+          " ",
           sdk.T("当前或下次任务开始录制，文件保存在本机。续听和独立模型可能额外计费。", "Recording starts with the current or next task and is saved locally. Extra turns and separate models may incur charges.")
         ] }),
         error && /* @__PURE__ */ jsxRuntime.jsx("p", { role: "alert", className: "model-help", children: error }),

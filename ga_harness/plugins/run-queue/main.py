@@ -179,9 +179,8 @@ def apply(ctx, config):
             _items(sid).append(item)
         # Steering injects text only, so a message with files waits for its own run.
         if not files and _auto_steer(sid):
-            # Conductor runs last until their tasks settle, so waiting for the run
-            # to end would hold the message for a long time: hand it to the
-            # running conductor at its next turn boundary instead.
+            # Long-lived chats (including Live) may not finish for a long time.
+            # Deliver at the next turn boundary without interrupting a running tool.
             try:
                 steer({"session_id": sid, "id": item["id"]})
                 return {"item": {"id": item["id"]}, "steered": True}
@@ -196,7 +195,7 @@ def apply(ctx, config):
     def _auto_steer(sid):
         if _manager_chat(sid):
             return True
-        for key in ("conductor.mode", "swarm.mode"):
+        for key in ("conductor.mode", "swarm.mode", "ga-live.mode"):
             mode = ctx.get(key)
             try:
                 if mode is not None and mode.enabled(sid):

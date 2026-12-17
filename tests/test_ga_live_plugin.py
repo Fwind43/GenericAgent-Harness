@@ -117,6 +117,8 @@ class Scope:
 class Ctx:
     def __init__(self, **svc):
         self.svc, self.scope, self.handlers = svc, Scope(), {}
+    def provide(self, k, value):
+        self.svc[k] = value
     def get(self, k):
         return self.svc[k]
     def has(self, k):
@@ -128,17 +130,22 @@ class Ctx:
 def test_host_toggle_rpc_and_push():
     mod = load()
     runs, host = Runs(), Host()
-    mod.mount_web(Ctx(**{"web.host": host, "runs": runs}), {"video": "camera", "audio": "none"})
+    ctx = Ctx(**{"web.host": host, "runs": runs})
+    mod.mount_web(ctx, {"video": "camera", "audio": "none"})
+    mode = ctx.get("ga-live.mode")
+    assert not mode.enabled("s")
     rpc, routes = runs.rpc["ga-live"], host.routes
     assert rpc({"op": "config", "session_id": "s"}) == {"enabled": False, "video": "camera", "audio": "none", "demo": False}
     runs.active = "r1"
     code, body = routes[("POST", "toggle")]({"body": {"session_id": "s", "enabled": True}})
     assert code == 200 and body["enabled"] is True and runs.pushed == [("r1", "live_start")]
     assert rpc({"op": "config", "session_id": "s"})["enabled"] is True
+    assert mode.enabled("s") and not mode.enabled("other")  # even during recorder startup
     rpc({"op": "status", "session_id": "s", "live": True, "path": "/x/live.ts"})
     code, body = routes[("GET", "state")]({"query": {"session_id": "s"}})
     assert body["live"] is True and body["path"] == "/x/live.ts"
     routes[("POST", "toggle")]({"body": {"session_id": "s", "enabled": False}})
+    assert not mode.enabled("s")
     assert runs.pushed[-1] == ("r1", "live_stop")
     assert routes[("GET", "state")]({"query": {}})[0] == 400
 
@@ -354,6 +361,62 @@ finally:
 assert not h.parent._turn_end_hooks and not h._done_hooks
 """
     subprocess.run([sys.executable, "-I", "-S", "-c", script], cwd=tmp_path, check=True, timeout=90)
+
+
+@pytest.mark.parametrize("timing", ["before_pass", "during_pass", "during_idle"])
+def test_live_steer_and_audio_reach_same_request(fake_live, monkeypatch, tmp_path, timing):
+    mod, h, wh = load(), handler(tmp_path), WorkerHost(True)
+    steer = importlib.import_module("ga_harness.plugins.ga-steer.main")
+    ctx = Ctx(**{"run.host": wh})
+    steer.apply(ctx, {})
+    h.history_info = []
+    upload = {"type": "image_ref", "id": "upload"}
+    audio = {"type": "input_audio", "input_audio": {"data": "speech"}}
+    sent = {"id": "s1", "text": "打开第二个文件"}
+    waits = []
+
+    def original(response, tool_calls, tool_results, turn, next_prompt, exit_reason):
+        h.history_info.append("[Agent] ready")
+        h.parent._turn_end_hooks["ga_live", id(h)](dict(self=h, turn=turn, tool_calls=tool_calls,
+            next_prompt=next_prompt, exit_reason=exit_reason))
+        if timing == "during_pass":
+            return [{"type": "text", "text": next_prompt}, upload]
+        return next_prompt
+
+    def probe(reader, proc, listen, interrupted):
+        waits.append(listen)
+        assert not interrupted()
+        wh.push["steer"](sent)
+        assert interrupted()
+
+    monkeypatch.setattr(mod.media.Reader, "wait_for_change", probe)
+    monkeypatch.setattr(mod.media.Reader, "read", lambda reader, listen: [audio] if listen else [])
+    h.turn_end_callback = original
+    ctx.handlers["ga.agent_before"]({"handler": h}, lambda g: None)
+    live = mod.start_live(h)
+    try:
+        if timing == "before_pass":
+            wh.push["steer"](sent)
+        if timing == "during_idle":
+            # GA pops the idle continuation *before* running turn_end_callback.
+            prompt = h.turn_end_callback(None, [], [], 1, h._done_hooks.pop(0), {"result": "CURRENT_TASK_DONE"})
+        else:
+            calls = [{"tool_name": "code_run", "args": {"script": "pass"}}]
+            prompt = h.turn_end_callback(None, calls, [], 1, "tool output", {})
+        assert waits == ([] if timing == "before_pass" else [True])
+        messages = [{"role": "user", "content": prompt}]
+        live.attach(messages)
+        content = messages[-1]["content"]
+        assert "".join(b.get("text", "") for b in content).count(sent["text"]) == 1
+        assert content.count(audio) == 1
+        if timing == "during_pass":
+            assert upload in content
+        assert h._done_hooks == [mod.IDLE]
+        assert h.history_info == ["[Agent] ready", "[USER]: " + sent["text"]]
+        assert [(event, data["ids"]) for event, data in wh.emitted] == [("steer.applied", ["s1"])]
+    finally:
+        live.stop()
+        ctx.handlers["ga.agent_after"]({"handler": h}, lambda g: None)
 
 
 def test_live_plain_first_reply_rearms_and_steer_interrupts(fake_live, monkeypatch, tmp_path):

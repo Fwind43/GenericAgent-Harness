@@ -17,6 +17,7 @@ delivered; ids still pending when the agent loop ends are reported as unused so
 the host can requeue them.
 """
 import threading
+from types import SimpleNamespace
 
 PREFIX = "[User message sent while you were working \u2014 take it into account and continue]\n"
 HISTORY_MAX_LEN = 200
@@ -129,26 +130,42 @@ def apply(ctx, config):
         if handler is not None and not getattr(handler, "_gah_steer", False):
             original = handler.turn_end_callback
 
-            def turn_end(response, tool_calls, tool_results, turn, next_prompt, exit_reason):
+            def deliver(prompt, turn, *, can_append):
                 with lock:
                     if _detach(handler):
-                        applied = _take_applied(turn)  # popped from _done_hooks: already in next_prompt
-                    elif state["items"] and not exit_reason:
-                        next_prompt = (next_prompt + "\n\n" if next_prompt else "") + _compose(state["items"])
+                        applied = _take_applied(turn)  # popped from _done_hooks: already in prompt
+                    elif state["items"] and can_append:
+                        text = _compose(state["items"])
+                        if isinstance(prompt, list):
+                            prompt = [*prompt, {"type": "text", "text": text}]
+                        else:
+                            prompt = (prompt + "\n\n" if prompt else "") + text
                         applied = _take_applied(turn)
                     else:
                         applied = _sync()
                 if applied:
                     emit("steer.applied", applied)
+                return prompt, bool(applied)
+
+            # Only the agent thread touches these flags. Pushes keep using the
+            # locked queue, including while a turn-end hook waits for input.
+            boundary = SimpleNamespace(delivered=False, collect_after_wait=False)
+
+            def turn_end(response, tool_calls, tool_results, turn, next_prompt, exit_reason):
+                boundary.collect_after_wait = False
+                next_prompt, boundary.delivered = deliver(next_prompt, turn, can_append=not exit_reason)
                 try:
-                    return original(response, tool_calls, tool_results, turn, next_prompt, exit_reason)
+                    prompt = original(response, tool_calls, tool_results, turn, next_prompt, exit_reason)
+                    if boundary.collect_after_wait and prompt:
+                        prompt, _ = deliver(prompt, turn, can_append=True)
+                    return prompt
                 finally:
                     # Append after GA's turn_end_callback writes [Agent] summary
                     # for ``turn`` so history_info stays in chronological order.
                     _flush_history(handler)
 
             handler.turn_end_callback = turn_end
-            handler._gah_steer = True
+            handler._gah_steer = boundary
         with lock:
             state["handler"] = handler
             applied = _sync()

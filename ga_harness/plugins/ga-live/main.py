@@ -97,11 +97,18 @@ def start_live(handler, *, video="screen", audio="default", demo=False, on_end=N
             if (args.get("type") or "python") == "python" and \
                     (args.get("code") or args.get("script") or "").strip() == "pass":
                 waiting = True
-        if waiting and not (ctx.get("injprompt") or ctx.get("injkeyinfo")):
+        # Steering may already have removed the message from _done_hooks and
+        # appended it to this pass's prompt. Don't wait for a second input.
+        steer = getattr(handler, "_gah_steer", None)
+        if waiting and not (ctx.get("injprompt") or ctx.get("injkeyinfo") or getattr(steer, "delivered", False)):
             try:
                 reader.wait_for_change(proc, listen, interrupted)
             except (OSError, media.subprocess.SubprocessError):
                 pass  # fall back to the regular read, as in GA Live
+            # GA's hook context is read-only. Ask the outer callback to merge
+            # any text that woke us with the prompt it is about to return.
+            if hasattr(steer, "collect_after_wait") and not done.is_set() and not handler.code_stop_signal:
+                steer.collect_after_wait = True
         if done.is_set() or handler.code_stop_signal:
             return close()
         if proc.poll() is None:
@@ -275,6 +282,15 @@ def mount_web(ctx, config):
 
     def entry(sid):
         return sessions.setdefault(sid, {**defaults, "enabled": False, "live": False, "path": None, "error": None})
+
+    class LiveMode:
+        @staticmethod
+        def enabled(sid):
+            # Include recorder startup, but don't create entries for unrelated chats.
+            with lock:
+                return bool(sessions.get(sid, {}).get("enabled"))
+
+    ctx.provide("ga-live.mode", LiveMode())
 
     def public(sid):
         with lock:

@@ -166,3 +166,51 @@ def test_running_task_queues_message_with_image(queue_app):
         finally:
             context.close()
             browser.close()
+
+
+def test_live_composer_steers_current_run(queue_app, monkeypatch):
+    """Use the real Live menu and queue, but no recorder, model or worker."""
+    from tests.test_ga_live_plugin import load
+
+    fe, agent, base, qctx, _ = queue_app
+    live = load()
+    runs = qctx.get("runs")
+    pushed = []
+
+    def push(run_id, topic, data):
+        pushed.append((run_id, topic, data))
+        return True
+
+    monkeypatch.setattr(runs, "push", push)
+    monkeypatch.setattr(runs, "register_rpc", lambda name, fn: lambda: None, raising=False)
+    monkeypatch.setattr(live, "_model_choices", lambda: [])
+    live.mount_web(qctx, {"demo": True})
+    qctx.extra["ga-live.mode"] = qctx.provided["ga-live.mode"]
+    with pw.sync_playwright() as p:
+        browser = _launch_browser(p)
+        try:
+            page = browser.new_page(locale="zh-CN")
+            page.add_init_script("localStorage.setItem('gah-lang', 'zh');")
+            page.set_default_timeout(8000)
+            page.goto(base)
+            page.locator(".gah-attach-btn").click()
+            page.get_by_role("menuitemcheckbox").filter(has_text="GA Live").click()
+            dialog = page.locator(".ga-live-picker")
+            pw.expect(dialog).to_contain_text("发送纯文字即可引导当前任务")
+            dialog.locator('button[type="submit"]').click()
+            pw.expect(dialog).not_to_be_visible()
+
+            composer, send = page.locator("#input"), page.locator("#send")
+            composer.fill("hold")
+            send.click()
+            assert agent.busy.wait(5)
+            page.wait_for_function("() => document.body.innerText.includes('hold')")
+            composer.fill("打开第二个文件")
+            send.click()
+            pw.expect(composer).to_have_value("")
+            pw.expect(page.locator(".gah-queue-item")).to_contain_text("引导中")
+            item, = fe.snapshot()["queue"]
+            assert pushed == [("run-1", "steer", {"id": item["id"], "text": "打开第二个文件"})]
+            assert agent.calls == ["hold"]
+        finally:
+            browser.close()
