@@ -1721,13 +1721,10 @@ def apply(ctx, config):
                          'and model IDs. Agents: ' + names + '.\n')
             if 'conductor_dispatch' not in tools:
                 return text
-            rows = []
-            for key, spec in found.items():
-                models = cached_models(key)
-                shown = ', '.join(models[:PROMPT_MODELS]) + (
-                    f', ... +{len(models) - PROMPT_MODELS} more in conductor_models' if len(models) > PROMPT_MODELS else '')
-                rows.append(f'{key} ({spec["name"]}' + (f'; models: {shown}' if models else '') + ')')
-            names = '; '.join(rows)
+            # Keep mutable picker cache (gah-acp-options.json) out of system_prompt so
+            # refreshing ACP models in the UI never busts Conductor prefix caches;
+            # conductor_models still exposes cached_models on demand.
+            names = ', '.join(f'{key} ({spec["name"]})' for key, spec in found.items())
             text += ('\nExternal coding agents (ACP): to hand a task to Claude Code, Codex, Antigravity, OpenCode '
                      '... call conductor_dispatch with model "acp:<agent>" or "acp:<agent>:<model>" - the agent id '
                      'always comes first, then one of that agent\'s own models (e.g. "acp:agy:gemini-4-neon" runs '

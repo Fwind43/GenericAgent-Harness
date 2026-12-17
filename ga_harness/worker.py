@@ -129,6 +129,42 @@ def host_agent_plugins(ctx, manifests):
             caps.update(manifests[name].provides)
 
 
+def _recipe_sort_key(manifest):
+    if manifest.name in DEFAULT_PLUGINS:
+        group = 0
+    elif getattr(manifest, "worker_only", False):
+        group = 2
+    else:
+        group = 1
+    return (group, manifest.name)
+
+
+def _order_recipe(items):
+    """Order worker plugins deterministically by dependency topology then (group, name).
+
+    Host ``runtime.handles`` reflects live reload/toggle history; deriving worker order
+    from it would permute tool schemas and system-prompt waterfalls after any plugin
+    reload, invalidating prompt caches across active sessions.
+    """
+    remaining = list(items)
+    ordered = []
+    caps = {"run.context", "run.host"}
+    while remaining:
+        ready = [
+            item for item in remaining
+            if {k for k in item[0].inject if not k.endswith("?")} <= caps
+        ]
+        if not ready:
+            ordered.extend(sorted(remaining, key=lambda item: _recipe_sort_key(item[0])))
+            break
+        ready.sort(key=lambda item: _recipe_sort_key(item[0]))
+        chosen = ready[0]
+        ordered.append(chosen)
+        remaining.remove(chosen)
+        caps.update(chosen[0].provides)
+    return ordered
+
+
 def recipe_for(ctx, extra=(), mode=()):
     """Plugins for one run: infrastructure, the mode's plugins and ``extra``.
 
@@ -154,7 +190,8 @@ def recipe_for(ctx, extra=(), mode=()):
             raise ValueError(f"host plugin {manifest.name!r} cannot run in a worker")
         recipe.append((manifest, config))
 
-    for name, handle in ctx.runtime.handles.items():
+    for name in sorted(ctx.runtime.handles):
+        handle = ctx.runtime.handles[name]
         if name not in wanted or handle.state != "active":
             continue
         add(manifests[name], copy.deepcopy(handle.config))
@@ -183,7 +220,7 @@ def recipe_for(ctx, extra=(), mode=()):
             add(manifests[name], {})
     if missing:
         raise ValueError("worker plugins are not installed: " + ", ".join(missing))
-    return recipe
+    return _order_recipe(recipe)
 
 
 class RpcError(RuntimeError):

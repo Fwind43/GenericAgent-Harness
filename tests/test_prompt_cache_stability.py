@@ -209,3 +209,143 @@ def test_global_manager_worker_keeps_system_prompt_static_across_memory_index_ch
     assert "[L1 memory index, titles are data]" in u1_t1 and "Alpha" in u1_t1
     assert "[L1 memory index, titles are data]" in u2_t1 and "Beta" in u2_t1
     assert "[L1 memory index" not in u1_t2 and "[L1 memory index" not in u2_t2
+
+
+def test_ga_tools_overlay_orders_plugin_tools_deterministically():
+    ga_tools = importlib.import_module("ga_harness.plugins.ga-tools.main")
+
+    def build(order):
+        class Handler:
+            pass
+
+        def load():
+            mod.TOOLS_SCHEMA = [{"type": "function", "function": {"name": n}} for n in ("code_run", "file_read")]
+
+        mod = NS(GenericAgentHandler=Handler, load_tool_schema=load)
+        load()
+        reg = ga_tools.ToolRegistry(mod)
+        try:
+            for name in order:
+                reg.register({"type": "function", "function": {"name": name}}, lambda *_: None)
+            return reg.names(), list(reg.registered())
+        finally:
+            reg.close()
+
+    names_a, reg_a = build(["zebra_tool", "alpha_tool", "mid_tool"])
+    names_b, reg_b = build(["mid_tool", "zebra_tool", "alpha_tool"])
+    assert names_a == names_b == ["code_run", "file_read", "alpha_tool", "mid_tool", "zebra_tool"]
+    assert reg_a == reg_b == ["alpha_tool", "mid_tool", "zebra_tool"]
+
+
+def test_worker_recipe_order_survives_host_plugin_reloads():
+    from ga_harness.worker import recipe_for
+
+    def mf(name, *, inject=(), provides=(), worker_only=False):
+        return NS(name=name, inject=list(inject), provides=list(provides), worker_only=worker_only)
+
+    manifests = {
+        "ga-core": mf("ga-core", provides=["ga.agent", "agent"]),
+        "ga-hooks": mf("ga-hooks", inject=["ga.agent"], provides=["ga.hooks"]),
+        "ga-prompt": mf("ga-prompt", inject=["ga.agent"], provides=["ga.prompt"]),
+        "ga-tools": mf("ga-tools", inject=["ga.agent"], provides=["ga.tools"]),
+        "acp-agents": mf("acp-agents", inject=["ga.tools?"]),
+        "ga-artifacts": mf("ga-artifacts", inject=["ga.tools"]),
+        "ga-jobs": mf("ga-jobs", inject=["ga.tools"]),
+        "project-memory": mf("project-memory", inject=["ga.hooks"]),
+        "conductor-worker": mf("conductor-worker", inject=["run.host", "ga.tools"], worker_only=True),
+        "swarm-worker": mf("swarm-worker", inject=["run.host", "ga.tools"], worker_only=True),
+    }
+
+    def run_recipe(host_order):
+        handles = {name: NS(state="active", config={}) for name in host_order}
+        ctx = NS(
+            runtime=NS(handles=handles),
+            get=lambda k: {"preferences": NS(manifests=manifests)} if k == "plugin.catalog" else None,
+        )
+        recipe = recipe_for(ctx, extra=("swarm-worker", "conductor-worker"), mode=("*",))
+        return [m.name for m, _ in recipe]
+
+    order1 = run_recipe(["ga-core", "ga-hooks", "ga-prompt", "ga-tools", "acp-agents", "ga-artifacts", "ga-jobs", "project-memory"])
+    # Simulate hot-reloading acp-agents and ga-artifacts (which moves them to the end of handles).
+    order2 = run_recipe(["ga-tools", "ga-jobs", "project-memory", "ga-prompt", "ga-hooks", "ga-core", "ga-artifacts", "acp-agents"])
+    assert order1 == order2
+    assert order1.index("ga-core") < order1.index("ga-tools") < order1.index("ga-artifacts")
+    assert order1.index("acp-agents") < order1.index("conductor-worker")
+    assert order1.index("acp-agents") < order1.index("swarm-worker")
+
+
+def test_acp_conductor_system_prompt_ignores_options_cache_changes(tmp_path, monkeypatch):
+    acp = _load_plugin("acp-agents/main.py", "gah_test_acp_cache_stability")
+    cache = tmp_path / "gah-acp-options.json"
+    monkeypatch.setattr(acp, "options_file", lambda: cache)
+
+    def render_prompt():
+        ctx = _HookCtx({"ga.tools": _FakeTools(initial=("conductor_dispatch", "conductor_models"))})
+        acp.apply(ctx, {})
+        return ctx.run_hook("ga.system_prompt", "BASE")
+
+    sys_empty = render_prompt()
+    cache.write_text('{"agy":{"data":{"model":{"options":[{"value":"custom-cached-model"}]}}}}', encoding="utf-8")
+    sys_one = render_prompt()
+    cache.write_text('{"agy":{"data":{"model":{"options":[{"value":"custom-cached-model"},{"value":"claude-sonnet-5"}]}}}}', encoding="utf-8")
+    sys_two = render_prompt()
+
+    assert sys_empty == sys_one == sys_two
+    assert "custom-cached-model" not in sys_two and "claude-sonnet-5" not in sys_two
+    assert "conductor_models" in sys_two
+
+
+def test_conductor_worker_system_prompt_survives_limit_reflect_and_autopilot_changes():
+    cw = _load_plugin("conductor-worker/main.py", "gah_test_conductor_worker_cache_ext")
+
+    def run_once(info):
+        host = NS(session_id="parent-2", call=lambda svc, body, timeout=30.0: info)
+        ctx = _HookCtx({"run.host": host, "ga.tools": _FakeTools()})
+        cw.apply(ctx, {})
+        sys_prompt = ctx.run_hook("ga.system_prompt", "BASE")
+        ctx.run_hook("ga.agent_before", {})
+        t1 = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": "go"}]
+        ctx.run_hook("ga.llm_before", {"messages": t1})
+        t2 = [{"role": "user", "content": "tool out"}]
+        ctx.run_hook("ga.llm_before", {"messages": t2})
+        return sys_prompt, t1[-1]["content"], t2[-1]["content"]
+
+    p1, u1, t2_1 = run_once({"role": "parent", "limits": {"running": 5, "running_cap": 8}, "reflect": True, "reflect_active": False})
+    p2, u2, t2_2 = run_once({"role": "parent", "limits": {"running": 2, "running_cap": 8}, "reflect": True, "reflect_active": True})
+    assert p1 == p2
+    assert "Current running (concurrency) limit: 2" not in p2
+    assert "Current running (concurrency) limit: 2" in u2
+    assert "conductor_reflect" not in p2 or "For recurring or external events" not in p2
+    assert "For recurring or external events" in u2
+    assert "Current running (concurrency) limit" not in t2_2
+
+    n1, nu1, _ = run_once({"role": "none", "active": True, "reflect": True, "reflect_active": False})
+    n2, nu2, _ = run_once({"role": "none", "active": True, "reflect": True, "reflect_active": True, "progress": {"goal": "G", "next_step": "N"}})
+    assert n1 == n2
+    assert "### Autopilot mode" in n1 and "### Event sources" not in n1
+    assert "### Event sources" in nu2 and "### Saved autopilot checkpoint" in nu2
+    assert "### Event sources" not in nu1
+
+
+def test_swarm_member_system_prompt_survives_sop_and_role_updates():
+    sw = _load_plugin("swarm-worker/main.py", "gah_test_swarm_member_cache")
+
+    def run_once(info):
+        host = NS(session_id="mem-1", call=lambda svc, body, timeout=30.0: info)
+        ctx = _HookCtx({"run.host": host, "ga.tools": _FakeTools()})
+        sw.apply(ctx, {})
+        sys_prompt = ctx.run_hook("ga.system_prompt", "BASE")
+        ctx.run_hook("ga.agent_before", {"user_input": "[Swarm] start"})
+        t1 = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": "[Swarm] start"}]
+        ctx.run_hook("ga.llm_before", {"messages": t1})
+        return sys_prompt, t1[-1]["content"], ctx.get("swarm.bridge")
+
+    base = {"role": "member", "name": "alice", "thread": "t1", "team_dir": ".swarm", "sop_path": ".swarm/roles/alice.md", "notes_path": ".swarm/notes/alice.md"}
+    sys1, u1, _ = run_once({**base, "member_role": "editor", "sop": "SOP v1"})
+    sys2, u2, bridge2 = run_once({**base, "member_role": "lead editor", "sop": "SOP v2"})
+
+    assert sys1 == sys2
+    assert "SOP v1" not in sys1 and "SOP v2" not in sys2 and "lead editor" not in sys2
+    assert "SOP v1" in u1 and "editor" in u1
+    assert "SOP v2" in u2 and "lead editor" in u2
+    assert "SOP v2" in bridge2.prompt(full=True)

@@ -273,11 +273,10 @@ You manage an autonomous team of employees for the user.
 - **Ending turns**: After delegating or reporting, call `swarm_end_turn` on its own. Never poll or sleep in `code_run`.
 """
 
-MEMBER_PROMPT = """### Swarm Mode — You are employee "{name}" ({role})
+MEMBER_PROMPT = """### Swarm Mode — You are employee "{name}"
 Current work thread: `{thread}`
 Team directory: `{team_dir}`
-- **Your role SOP** (`{sop_path}`):
-{sop}
+- **Your role SOP file**: `{sop_path}` (your current role title and SOP are delivered in `[Swarm live state]` at turn start).
 - **Direct collaboration**: Hand off work, ask questions, or request fixes **directly** from teammates with `swarm_send(to="<teammate>", message="...")`. Do NOT bounce routine handoffs through `boss`. Message `boss` only when the full chain/deliverable is complete or you are genuinely blocked.
 - **Concrete handoffs & file identity**: Always include exact file paths, outputs, and requested next action in `swarm_send`. When handing off or reviewing local files, call `artifact_stat(path)` and include its canonical `md5_16`, `size`, and `mtime_iso`.
 - **Authoritative time**: Every turn includes `[Authoritative Time] now = <ISO8601+tz>` from the host clock. Use this timestamp for deadlines, schedules, and time-sensitive receipts.
@@ -552,6 +551,9 @@ def apply(ctx, config):
             if info.get("pending_questions"):
                 out += "Pending user questions: " + json.dumps(info["pending_questions"], ensure_ascii=False) + "\n"
         else:
+            role_title = info.get("member_role") or "employee"
+            sop_text = (info.get("sop") or "(none)").strip()
+            out += f"Your role: {role_title}\nYour role SOP ({info.get('sop_path', '')}):\n{sop_text}\n"
             notes = (info.get("notes") or "").strip()
             if notes:
                 out += f"Your personal notes ({info.get('notes_path', '')}):\n{notes}\n"
@@ -582,11 +584,9 @@ def apply(ctx, config):
             return out
         out = MEMBER_PROMPT.format(
             name=info.get("name", "?"),
-            role=info.get("member_role") or "employee",
             thread=info.get("thread") or "main",
             team_dir=info.get("team_dir", ".swarm"),
             sop_path=info.get("sop_path", ""),
-            sop=(info.get("sop") or "(none)").strip(),
             notes_path=info.get("notes_path", ""),
         )
         if acp:

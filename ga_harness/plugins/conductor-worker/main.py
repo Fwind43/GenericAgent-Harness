@@ -36,7 +36,8 @@ pages (`file_read`, `web_scan`) to spot-check a result, but never edit or run th
 - Split the request into independent, verifiable tasks; dispatch each with
   `conductor_dispatch` (a complete, self-contained objective: context, scope,
   deliverable, how to verify). Children cannot see this conversation.
-- Limits: at most @RUNNING@ tasks run at once, @OPEN@ may be unresolved, @TOTAL@ new
+- Limits: concurrency limit defaults to @DEFAULT_RUNNING@ (adjustable 1..@RUNNING_CAP@
+  via `conductor_set_limit`), at most @OPEN@ may be unresolved, @TOTAL@ new
   tasks per stage. If the running limit is reached, end your turn and dispatch the
   rest after you are woken; do not retry in a loop. Save the goal and next_step with
   `conductor_checkpoint`. At the stage quota, review and resolve all tasks, then
@@ -211,8 +212,17 @@ IDLE_NOTE = ("[Conductor] Nothing has finished yet; you will be woken automatica
 
 def _parent_prompt(limits, reflect=False, instructions=PARENT_PROMPT):
     text = instructions + (REFLECT_PROMPT if reflect else "")
-    for key, value in {**DEFAULT_LIMITS, **(limits or {})}.items():
-        text = text.replace("@" + key.upper() + "@", str(value))
+    merged = {**DEFAULT_LIMITS, **(limits or {})}
+    # Keep mutable per-session ``running`` out of the static system prompt; only static
+    # host bounds and the default concurrency appear here.
+    replacements = {
+        "DEFAULT_RUNNING": DEFAULT_LIMITS["running"],
+        "OPEN": merged["open"],
+        "TOTAL": merged["total"],
+        "RUNNING_CAP": merged["running_cap"],
+    }
+    for key, value in replacements.items():
+        text = text.replace("@" + key + "@", str(value))
     return text
 
 
@@ -579,13 +589,22 @@ def apply(ctx, config):
 
     def _parent_static():
         rules = _instructions(questions.AFTER_DISPATCH, questions.CLARIFY, "") if questions else PARENT_PROMPT
-        out = _parent_prompt(state["limits"], state["reflect_prompt"], rules)
+        # Keep volatile reflect_prompt and mutable running limit out of system_prompt.
+        out = _parent_prompt(state["limits"], False, rules)
         if questions:
             out += questions.QUESTION_PROMPT
         return out
 
     def _parent_dynamic(*, include_question_rules=False):
         out = ""
+        limits = state.get("limits")
+        if isinstance(limits, dict) and limits.get("running") is not None:
+            running = limits.get("running")
+            if running != DEFAULT_LIMITS["running"]:
+                cap = limits.get("running_cap", DEFAULT_LIMITS["running_cap"])
+                out += f"\nCurrent running (concurrency) limit: {running} (cap {cap}).\n"
+        if state.get("reflect_prompt"):
+            out += REFLECT_PROMPT
         progress = state.get("progress")
         if isinstance(progress, dict):
             out += ("\n### Saved conductor checkpoint\n"
@@ -615,8 +634,11 @@ def apply(ctx, config):
     def _turn_dynamic():
         if state["role"] == "parent":
             return _parent_dynamic(include_question_rules=False)
-        if state["role"] == "none" and state.get("active"):
-            return _autopilot_checkpoint()
+        if state["role"] == "none":
+            out = _autopilot_checkpoint() if state.get("active") else ""
+            if state.get("reflect_prompt"):
+                out += DIRECT_REFLECT_PROMPT
+            return out
         return ""
 
     def llm_before(gactx, nxt):
@@ -643,26 +665,21 @@ def apply(ctx, config):
         if not state["checked"]:
             setup()
         text = nxt(text)
-        # Keep dynamic checkpoints/policies/active-state/question-counts out of
+        # Keep dynamic checkpoints/policies/limits/active-state/reflect/question-counts out of
         # system_prompt (delivered on Turn 1's user message) so prefix caching holds across wakes.
         if state["role"] == "parent":
             return text + "\n" + _parent_static()
         if state["role"] == "worker":
             return text + "\n" + WORKER_PROMPT
         if state["role"] == "none" and state.get("active"):
-            out = text + AUTOPILOT_PROMPT
-            if state.get("reflect_prompt"):
-                out += DIRECT_REFLECT_PROMPT
-            return out
-        if state["role"] == "none" and state.get("reflect_prompt"):
-            return text + "\n" + DIRECT_REFLECT_PROMPT
+            return text + AUTOPILOT_PROMPT
         return text
 
     def parent_text(full=True):
         out = ""
         if full:
             rules = _instructions(questions.AFTER_DISPATCH, questions.CLARIFY, "") if questions else PARENT_PROMPT
-            out = _parent_prompt(state["limits"], state["reflect_prompt"], rules)
+            out = _parent_prompt(state["limits"], False, rules)
         return out + _parent_dynamic(include_question_rules=True)
 
     class Bridge:

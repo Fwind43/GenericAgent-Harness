@@ -41,7 +41,8 @@ class ToolRegistry:
     def _overlay(self):
         schema = [t for t in self.mod.TOOLS_SCHEMA
                   if _name(t) not in self.added and _name(t) not in self.disabled]
-        schema += [s for n, (s, _) in self.added.items() if n not in self.disabled]
+        # Deterministic ordering across plugin reloads keeps the tool prefix cacheable.
+        schema += [self.added[n][0] for n in sorted(self.added) if n not in self.disabled]
         self.mod.TOOLS_SCHEMA = schema
 
     def refresh(self):
@@ -53,7 +54,7 @@ class ToolRegistry:
 
     def registered(self) -> dict[str, tuple[dict, object]]:
         """Enabled plugin-registered tools as ``{name: (schema, fn)}``."""
-        return {name: pair for name, pair in self.added.items() if name not in self.disabled}
+        return {name: self.added[name] for name in sorted(self.added) if name not in self.disabled}
 
     def disabled_names(self) -> set[str]:
         """Tool names currently disabled in this registry."""
