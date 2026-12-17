@@ -127,6 +127,7 @@ def adapter(tmp_path, monkeypatch, request):
         pass
 
     def trim(history, sess):
+        core.intervals.append(getattr(sess, 'cut_msg_interval', 7))
         seen.append(sess.context_win)
         kept.append(getattr(sess, 'trim_keep_rate', None))
         if history == ['error']:
@@ -135,7 +136,7 @@ def adapter(tmp_path, monkeypatch, request):
 
     core = SimpleNamespace(BaseSession=Session, MixinSession=Mixin,
                            trim_messages_history=trim, _message_cost=lambda msg: len(msg),
-                           STATS={}, kept=kept)
+                           STATS={}, kept=kept, intervals=[])
     monkeypatch.setitem(sys.modules, 'llmcore', core)
     rt.ctx.provide('ga.hooks', object())
     rt.ctx.provide('run.context', {})
@@ -154,6 +155,24 @@ def adapter(tmp_path, monkeypatch, request):
     finally:
         rt.dispose()
         assert core.trim_messages_history is trim
+
+
+@pytest.mark.parametrize('adapter', [{}, {'cache_first': False}], indirect=True)
+def test_defer_only_below_pressure(adapter):
+    rt, core, arm, _ = adapter
+    sess = core.BaseSession()
+    sess.cut_msg_interval = 8
+    for cost in (100, 2549, 2550, 3100):
+        arm(sess)
+        core.trim_messages_history(['x' * cost], sess)
+        assert sess.cut_msg_interval == 8
+    enabled = rt.handles[NAME].config.get('cache_first', True)
+    assert core.intervals == ([sys.maxsize] * 2 if enabled else [8, 8]) + [8, 8]
+    del sess.cut_msg_interval
+    arm(sess)
+    with pytest.raises(RuntimeError, match='native'):
+        core.trim_messages_history(['error'], sess)
+    assert 'cut_msg_interval' not in vars(sess)
 
 
 def test_one_shot_scope_and_no_body_logging(adapter, capsys):

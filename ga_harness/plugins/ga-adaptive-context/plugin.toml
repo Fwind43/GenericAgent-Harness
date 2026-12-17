@@ -15,6 +15,14 @@ label_zh = "在聊天框显示上下文窗口"
 description = "Show budget and estimated usage. Off stops new indicator events without changing the policy."
 description_zh = "显示窗口、估算占用与调节原因。关闭后新任务不再发送读数，不影响动态调节或调试日志。"
 
+[settings.cache_first]
+type = "boolean"
+default = true
+label = "Prefer prompt cache"
+label_zh = "缓存优先"
+description = "Defer periodic history compression below 85% of the effective budget. Native overflow trimming remains active."
+description_zh = "估算历史占用低于当前窗口的 85% 时，暂缓周期压缩，减少缓存前缀改写。手动和自适应窗口均适用，超限仍强制裁剪。"
+
 [settings.base_percent]
 type = "integer"
 default = 60

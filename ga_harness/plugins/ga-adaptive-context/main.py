@@ -183,7 +183,9 @@ def apply(ctx, config):
                 })
             except Exception:
                 pass  # An unavailable UI channel must not change the native trim.
-        return window, keep, track
+        # Native history cost uses three units per window unit, not raw tokens.
+        defer = config.get("cache_first", True) is True and cost * 100 < window * 3 * 85
+        return window, keep, track, defer
 
     def install(core):
         nonlocal installed
@@ -206,18 +208,29 @@ def apply(ctx, config):
                 plan = None
             if plan is None:
                 return trim(history, sess)
-            window, keep, track = plan
+            window, keep, track, defer = plan
             # GA holds the session lock throughout this call. Restore before I/O.
             original = sess.context_win
             own = vars(sess)
             had = "trim_keep_rate" in own
             kept = own.get("trim_keep_rate")
+            had_interval = "cut_msg_interval" in own
+            interval = own.get("cut_msg_interval")
             try:
                 sess.context_win = window
                 if keep is not None:
                     sess.trim_keep_rate = keep
+                if defer:
+                    # GA checks call_count % interval. Leave forced compression
+                    # and the shared counter alone; change only this session.
+                    own["cut_msg_interval"] = sys.maxsize
                 result = trim(history, sess)
             finally:
+                if defer:
+                    if had_interval:
+                        own["cut_msg_interval"] = interval
+                    else:
+                        own.pop("cut_msg_interval", None)
                 sess.context_win = original
                 if keep is not None:
                     if had:
