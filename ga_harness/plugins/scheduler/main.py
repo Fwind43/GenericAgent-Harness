@@ -41,7 +41,7 @@ from ga_harness import paths
 from ga_harness.sessions import EFFORTS
 
 log = logging.getLogger("ga_harness.scheduler")
-OPTIONAL = ("session", "autopilot", "model", "model_key", "effort")   # empty -> dropped on save
+OPTIONAL = ("session", "autopilot", "model", "model_key", "effort", "weekdays")   # empty -> dropped on save
 SOURCE = "scheduler"
 DEFAULT_MAX_DELAY = 6
 STAMP = "%Y-%m-%d_%H%M"
@@ -82,6 +82,21 @@ def parse_schedule(text):
     return h, m
 
 
+def parse_weekdays(raw):
+    """Validate optional ``weekdays`` (list of 0..6, 0=Monday matching datetime.weekday())."""
+    if raw is None or raw == []:
+        return None
+    if not isinstance(raw, list):
+        raise ValueError("weekdays must be a list of integers 0-6 (0=Monday, 6=Sunday)")
+    days = []
+    for item in raw:
+        if isinstance(item, bool) or not isinstance(item, int) or not (0 <= item <= 6):
+            raise ValueError("weekdays must contain integers 0-6 (0=Monday, 6=Sunday)")
+        if item not in days:
+            days.append(item)
+    return sorted(days)
+
+
 def last_report(tid, done_files):
     """Newest ``<YYYY-mm-dd_HHMM>_<tid>.md`` timestamp among ``done_files``."""
     latest = None
@@ -102,7 +117,11 @@ def due(task, now, last):
     repeat = task.get("repeat", "daily")
     h, m = parse_schedule(task.get("schedule", "00:00"))
     gap = cooldown(repeat)
-    if repeat == "weekday" and now.weekday() >= 5:
+    weekdays = parse_weekdays(task.get("weekdays"))
+    if weekdays is not None:
+        if now.weekday() not in weekdays:
+            return False, "wrong weekday"
+    elif repeat == "weekday" and now.weekday() >= 5:
         return False, "weekend"
     late = (now.hour * 60 + now.minute) - (h * 60 + m)
     if late < 0:
@@ -113,8 +132,18 @@ def due(task, now, last):
         max_delay = DEFAULT_MAX_DELAY
     if late > max_delay * 60:
         return False, "past max_delay_hours"
-    if last and now - last < gap:
-        return False, "cooldown"
+    if last:
+        if weekdays is not None and repeat in ("daily", "weekday", "weekly", "monthly"):
+            if last.date() == now.date() or now - last < timedelta(hours=20):
+                return False, "cooldown"
+        elif repeat == "weekly":
+            if (now.date() - last.date()).days < 7 or now - last < gap:
+                return False, "cooldown"
+        elif repeat == "monthly":
+            if (now.year, now.month) == (last.year, last.month) or now - last < gap:
+                return False, "cooldown"
+        elif now - last < gap:
+            return False, "cooldown"
     return True, "due"
 
 
@@ -399,6 +428,7 @@ def apply(ctx, config):
             raise ValueError("prompt is required")
         parse_schedule(task.get("schedule", "00:00"))
         cooldown(task.get("repeat", "daily"))
+        weekdays = parse_weekdays(task.get("weekdays"))
         if not isinstance(task.get("enabled", False), bool):
             raise ValueError("enabled must be true or false")
         if task.get("session") not in (None, "", "new", "reuse"):
@@ -413,7 +443,10 @@ def apply(ctx, config):
         delay = task.get("max_delay_hours")
         if delay is not None and (isinstance(delay, bool) or not isinstance(delay, (int, float)) or delay < 0):
             raise ValueError("max_delay_hours must be a non-negative number")
-        return {k: v for k, v in task.items() if not (k in OPTIONAL and v in (None, ""))}
+        cleaned = {k: v for k, v in task.items() if not (k in OPTIONAL and v in (None, "", []))}
+        if weekdays is not None:
+            cleaned["weekdays"] = weekdays
+        return cleaned
 
     def listing(request):
         if not _ready():

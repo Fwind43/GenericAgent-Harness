@@ -6,7 +6,7 @@ import { type PluginAPI, type HostState, type Message, PagePanel, ProcessLog, pa
 // Data comes from the scheduler plugin routes under /api/p/scheduler/.
 type Stamp = number | string | null | undefined;
 type Run = { id?: string; status?: string; error?: string | null; created?: Stamp; updated?: Stamp; finished?: Stamp } | null;
-type TaskBody = { schedule?: string; repeat?: string; enabled?: boolean; prompt?: string; max_delay_hours?: number;
+type TaskBody = { schedule?: string; repeat?: string; weekdays?: number[]; enabled?: boolean; prompt?: string; max_delay_hours?: number;
   session?: string; autopilot?: boolean; title?: string; model?: string; model_key?: string; effort?: string;
   [key: string]: unknown };
 type Row = { id: string; enabled: boolean; schedule?: string; repeat?: string; error?: string | null; last_run?: string | null;
@@ -38,14 +38,26 @@ const POLL_MS = 1500;
 const repeats = (): [string, string][] => [['daily', T('每天', 'Every day')], ['weekday', T('工作日（周一至周五）', 'Weekdays (Mon-Fri)')],
   ['weekly', T('每周', 'Every week')], ['monthly', T('每月', 'Every month')], ['once', T('仅一次', 'Once')]];
 const units = (): [string, string][] => [['m', T('分钟', 'minutes')], ['h', T('小时', 'hours')], ['d', T('天', 'days')]];
+const WEEKDAYS = (): [number, string][] => [
+  [0, T('周一', 'Mon')], [1, T('周二', 'Tue')], [2, T('周三', 'Wed')],
+  [3, T('周四', 'Thu')], [4, T('周五', 'Fri')], [5, T('周六', 'Sat')], [6, T('周日', 'Sun')],
+];
 const EVERY = /^every_(\d+)([mhd])$/;
 // GA accepts "8:00"; <input type="time"> needs a zero-padded "08:00".
 const padTime = (v: string) => { const m = /^(\d{1,2}):(\d{2})$/.exec(v.trim()); return m ? m[1].padStart(2, '0') + ':' + m[2] : v; };
-function repeatLabel(r?: string) {
+function weekdaysLabel(days?: number[]) {
+  if (!Array.isArray(days) || !days.length) return '';
+  const map = new Map(WEEKDAYS());
+  return days.filter(d => map.has(d)).sort((a, b) => a - b).map(d => map.get(d)!).join('、');
+}
+function repeatLabel(r?: string, weekdays?: number[]) {
   const fixed = repeats().find(([v]) => v === r);
-  if (fixed) return fixed[1];
-  const m = EVERY.exec(r || '');
-  return m ? T('每隔 ', 'Every ') + m[1] + ' ' + units().find(([u]) => u === m[2])![1] : r || '-';
+  const base = fixed ? fixed[1] : (() => {
+    const m = EVERY.exec(r || '');
+    return m ? T('每隔 ', 'Every ') + m[1] + ' ' + units().find(([u]) => u === m[2])![1] : r || '-';
+  })();
+  const wd = weekdaysLabel(weekdays);
+  return wd ? `${base} (${wd})` : base;
 }
 const q = (v: string) => encodeURIComponent(v);
 const base = (p?: string) => p ? p.split(/[\\/]/).pop() : '';
@@ -182,12 +194,15 @@ function RepeatField({ value, onChange }: { value: string; onChange: (v: string)
   </label>;
 }
 
-type Draft = { id: string; schedule: string; repeat: string; enabled: boolean; prompt: string; max_delay_hours: string;
+type Draft = { id: string; schedule: string; repeat: string; weekdays: number[]; enabled: boolean; prompt: string; max_delay_hours: string;
   session: string; autopilot: string; title: string; model: string; effort: string };
 
 function toDraft(row?: Row): Draft {
   const t = row?.task || {};
-  return { id: row?.id || '', schedule: padTime(t.schedule || '08:00'), repeat: t.repeat || 'daily', enabled: row ? t.enabled === true : false,
+  const weekdays = Array.isArray(t.weekdays)
+    ? [...new Set(t.weekdays.filter((d): d is number => Number.isInteger(d) && d >= 0 && d <= 6))].sort((a, b) => a - b)
+    : [];
+  return { id: row?.id || '', schedule: padTime(t.schedule || '08:00'), repeat: t.repeat || 'daily', weekdays, enabled: row ? t.enabled === true : false,
     prompt: t.prompt || '', max_delay_hours: t.max_delay_hours == null ? '' : String(t.max_delay_hours),
     session: t.session || '', autopilot: t.autopilot === true ? 'on' : t.autopilot === false ? 'off' : '', title: t.title || '',
     model: t.model_key || t.model || '', effort: t.effort || '' };
@@ -205,7 +220,8 @@ function Editor({ api, row, onDone, onCancel }: { api: PluginAPI; row?: Row; onD
     // Keep keys the form does not know about (GA task files may carry extras).
     const task: TaskBody = { ...(row?.task || {}), schedule: d.schedule.trim(), repeat: d.repeat.trim(), enabled: d.enabled, prompt: d.prompt };
     delete task.max_delay_hours; delete task.session; delete task.autopilot; delete task.title;
-    delete task.model; delete task.model_key; delete task.effort;
+    delete task.model; delete task.model_key; delete task.effort; delete task.weekdays;
+    if (d.repeat === 'weekly' && d.weekdays.length) task.weekdays = [...d.weekdays].sort((a, b) => a - b);
     if (d.max_delay_hours.trim()) task.max_delay_hours = Number(d.max_delay_hours);
     if (d.session) task.session = d.session;
     if (d.autopilot) task.autopilot = d.autopilot === 'on';
@@ -234,6 +250,16 @@ function Editor({ api, row, onDone, onCancel }: { api: PluginAPI; row?: Row; onD
       <label><span>{T('时间', 'Time')}</span>
         <input type="time" value={d.schedule} required onChange={e => set('schedule', e.target.value)} /></label>
       <RepeatField value={d.repeat} onChange={v => set('repeat', v)} />
+      {d.repeat === 'weekly' && <div className="gah-sched-weekdays-field">
+        <span>{T('星期几（可多选，留空则按 7 天周期）', 'Days of week (optional; empty = every 7 days)')}</span>
+        <div className="gah-sched-weekdays">
+          {WEEKDAYS().map(([num, label]) => {
+            const on = d.weekdays.includes(num);
+            return <button key={num} type="button" className={on ? 'active' : ''} aria-pressed={on}
+              onClick={() => set('weekdays', on ? d.weekdays.filter(x => x !== num) : [...d.weekdays, num].sort((a, b) => a - b))}>{label}</button>;
+          })}
+        </div>
+      </div>}
       <label><span>{T('最大延迟（小时，可空）', 'Max delay (hours, optional)')}</span>
         <input type="number" min={0} step="any" value={d.max_delay_hours} onChange={e => set('max_delay_hours', e.target.value)} /></label>
       <label><span>{T('会话', 'Chat')}</span>
@@ -363,7 +389,7 @@ function Manager({ api }: { api: PluginAPI }) {
       <th>{T('状态', 'Status')}</th><th>{T('说明', 'Note')}</th><th />
     </tr></thead><tbody>{data.tasks.map(r => <tr key={r.id} className={r.id === picked ? 'picked' : ''} onClick={() => setPicked(r.id)}>
       <td><b>{r.id}</b>{r.task?.title ? <div className="gah-sched-muted">{r.task.title}</div> : null}</td>
-      <td>{r.task ? <>{r.schedule || '00:00'} · {repeatLabel(r.repeat)}</> : <span className="gah-sched-warn">{r.error}</span>}</td>
+      <td>{r.task ? <>{r.schedule || '00:00'} · {repeatLabel(r.repeat, r.task.weekdays)}</> : <span className="gah-sched-warn">{r.error}</span>}</td>
       <td onClick={e => e.stopPropagation()}><input type="checkbox" checked={r.enabled} disabled={!r.task || !!busy} onChange={() => toggle(r)} /></td>
       <td>{r.state?.last_trigger ? when(r.state.last_trigger) : (r.last_run || '-')}{r.runs ? <span className="gah-sched-muted"> ×{r.runs}</span> : null}</td>
       <td><Badge run={r.run} running={r.running} error={r.state?.error} /></td>

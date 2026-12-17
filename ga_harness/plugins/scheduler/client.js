@@ -18,16 +18,33 @@
     ["once", sdk.T("仅一次", "Once")]
   ];
   const units = () => [["m", sdk.T("分钟", "minutes")], ["h", sdk.T("小时", "hours")], ["d", sdk.T("天", "days")]];
+  const WEEKDAYS = () => [
+    [0, sdk.T("周一", "Mon")],
+    [1, sdk.T("周二", "Tue")],
+    [2, sdk.T("周三", "Wed")],
+    [3, sdk.T("周四", "Thu")],
+    [4, sdk.T("周五", "Fri")],
+    [5, sdk.T("周六", "Sat")],
+    [6, sdk.T("周日", "Sun")]
+  ];
   const EVERY = /^every_(\d+)([mhd])$/;
   const padTime = (v) => {
     const m = /^(\d{1,2}):(\d{2})$/.exec(v.trim());
     return m ? m[1].padStart(2, "0") + ":" + m[2] : v;
   };
-  function repeatLabel(r) {
+  function weekdaysLabel(days) {
+    if (!Array.isArray(days) || !days.length) return "";
+    const map = new Map(WEEKDAYS());
+    return days.filter((d) => map.has(d)).sort((a, b) => a - b).map((d) => map.get(d)).join("、");
+  }
+  function repeatLabel(r, weekdays) {
     const fixed = repeats().find(([v]) => v === r);
-    if (fixed) return fixed[1];
-    const m = EVERY.exec(r || "");
-    return m ? sdk.T("每隔 ", "Every ") + m[1] + " " + units().find(([u]) => u === m[2])[1] : r || "-";
+    const base2 = fixed ? fixed[1] : (() => {
+      const m = EVERY.exec(r || "");
+      return m ? sdk.T("每隔 ", "Every ") + m[1] + " " + units().find(([u]) => u === m[2])[1] : r || "-";
+    })();
+    const wd = weekdaysLabel(weekdays);
+    return wd ? `${base2} (${wd})` : base2;
   }
   const q = (v) => encodeURIComponent(v);
   const base = (p) => p ? p.split(/[\\/]/).pop() : "";
@@ -203,10 +220,12 @@
   }
   function toDraft(row) {
     const t = (row == null ? void 0 : row.task) || {};
+    const weekdays = Array.isArray(t.weekdays) ? [...new Set(t.weekdays.filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))].sort((a, b) => a - b) : [];
     return {
       id: (row == null ? void 0 : row.id) || "",
       schedule: padTime(t.schedule || "08:00"),
       repeat: t.repeat || "daily",
+      weekdays,
       enabled: row ? t.enabled === true : false,
       prompt: t.prompt || "",
       max_delay_hours: t.max_delay_hours == null ? "" : String(t.max_delay_hours),
@@ -237,6 +256,8 @@
       delete task.model;
       delete task.model_key;
       delete task.effort;
+      delete task.weekdays;
+      if (d.repeat === "weekly" && d.weekdays.length) task.weekdays = [...d.weekdays].sort((a, b) => a - b);
       if (d.max_delay_hours.trim()) task.max_delay_hours = Number(d.max_delay_hours);
       if (d.session) task.session = d.session;
       if (d.autopilot) task.autopilot = d.autopilot === "on";
@@ -277,6 +298,23 @@
           /* @__PURE__ */ jsxRuntime.jsx("input", { type: "time", value: d.schedule, required: true, onChange: (e) => set("schedule", e.target.value) })
         ] }),
         /* @__PURE__ */ jsxRuntime.jsx(RepeatField, { value: d.repeat, onChange: (v) => set("repeat", v) }),
+        d.repeat === "weekly" && /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sched-weekdays-field", children: [
+          /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("星期几（可多选，留空则按 7 天周期）", "Days of week (optional; empty = every 7 days)") }),
+          /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sched-weekdays", children: WEEKDAYS().map(([num, label]) => {
+            const on = d.weekdays.includes(num);
+            return /* @__PURE__ */ jsxRuntime.jsx(
+              "button",
+              {
+                type: "button",
+                className: on ? "active" : "",
+                "aria-pressed": on,
+                onClick: () => set("weekdays", on ? d.weekdays.filter((x) => x !== num) : [...d.weekdays, num].sort((a, b) => a - b)),
+                children: label
+              },
+              num
+            );
+          }) })
+        ] }),
         /* @__PURE__ */ jsxRuntime.jsxs("label", { children: [
           /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("最大延迟（小时，可空）", "Max delay (hours, optional)") }),
           /* @__PURE__ */ jsxRuntime.jsx("input", { type: "number", min: 0, step: "any", value: d.max_delay_hours, onChange: (e) => set("max_delay_hours", e.target.value) })
@@ -489,7 +527,7 @@
             /* @__PURE__ */ jsxRuntime.jsx("td", { children: r.task ? /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
               r.schedule || "00:00",
               " · ",
-              repeatLabel(r.repeat)
+              repeatLabel(r.repeat, r.task.weekdays)
             ] }) : /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sched-warn", children: r.error }) }),
             /* @__PURE__ */ jsxRuntime.jsx("td", { onClick: (e) => e.stopPropagation(), children: /* @__PURE__ */ jsxRuntime.jsx("input", { type: "checkbox", checked: r.enabled, disabled: !r.task || !!busy, onChange: () => toggle(r) }) }),
             /* @__PURE__ */ jsxRuntime.jsxs("td", { children: [

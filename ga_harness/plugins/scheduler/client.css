@@ -47,4 +47,8 @@
 .gah-sched-every input{width:5em;flex:none}
 .gah-sched-every select{flex:1}
 .gah-sched-form .gah-sched-check{flex-direction:row;align-items:center;gap:6px}
+.gah-sched-weekdays-field{grid-column:1/-1;display:flex;flex-direction:column;gap:4px}
+.gah-sched-weekdays-field>span{color:var(--muted,#666);font-size:12px}
+.gah-sched-weekdays{display:flex;flex-wrap:wrap;gap:6px}
+.gah-sched-weekdays button.active{background:var(--accent,#2f6feb);border-color:var(--accent,#2f6feb);color:#fff}
 @media (max-width:720px){.gah-sched{padding:12px}.gah-sched-tasks th:nth-child(6),.gah-sched-tasks td:nth-child(6){display:none}}

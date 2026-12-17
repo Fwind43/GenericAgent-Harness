@@ -1575,9 +1575,14 @@ def apply(ctx, config):
         ops = state.pop("ops", 0)
         finished = state.pop("finished", False)  # conductor_finish / autopilot_finish called
         asked_user, tool_progress = _message_tool_flags(message)
-        by_user = record.get("source") not in {SOURCE, REFLECT_SOURCE}
-        if record.get("source") == REFLECT_SOURCE:
+        source = record.get("source")
+        by_user = source not in {SOURCE, REFLECT_SOURCE}
+        if source == REFLECT_SOURCE:
             return None  # reflection cadence, not active-mode continuation, owns this turn
+        if source == "scheduler":
+            state["scheduler_owned"] = True
+        elif source == "user":
+            state.pop("scheduler_owned", None)
         _cancel_continue(parent)
         if by_user:
             state["idle"] = 0
@@ -1597,6 +1602,14 @@ def apply(ctx, config):
                     plan.update(reason="")
         failure = _failure(record, message) if status == "error" else None
         if failure and failure["retryable"] and not finished and active.get(parent):
+            if source == "scheduler" or state.get("scheduler_owned"):
+                # Scheduled runs are governed by scheduler's own cadence/cooldown; do not
+                # re-run a failed scheduled trigger indefinitely via Autopilot backoff (#33).
+                plan = _progress(parent)
+                plan.pop("next_continue_at", None)
+                plan.update(status="blocked", reason="scheduled run failed; waiting for next schedule")
+                log.info("conductor: not retrying failed scheduled run for %s", parent)
+                return None
             # The model was unreachable or the host could not save the output. Prompting
             # again right away only repeats the failure, and stopping for good would
             # strand an unattended session.

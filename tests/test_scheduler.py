@@ -39,6 +39,56 @@ def test_due_window_cooldown_weekday():
     assert sched.due({**task, "repeat": "weekday"}, sat, None) == (False, "weekend")
 
 
+def test_weekly_no_drift_and_weekdays_filter(tmp_path, monkeypatch):
+    # Issue #33: weekly without weekdays must wait 7 calendar days (never drift Mon -> Sun).
+    weekly = {"schedule": "09:00", "repeat": "weekly", "max_delay_hours": 6}
+    mon1 = datetime(2026, 12, 7, 9, 0)    # Monday
+    sun1 = datetime(2026, 12, 13, 9, 0)   # 6 days later (Sunday) -> must NOT fire
+    mon2 = datetime(2026, 12, 14, 9, 0)   # 7 days later (Monday) -> due
+    assert sched.due(weekly, sun1, mon1) == (False, "cooldown")
+    assert sched.due(weekly, mon2, mon1) == (True, "due")
+    # Even if Monday #1 ran late (within max_delay_hours), Monday #2 at 09:00 is still due.
+    mon1_late = datetime(2026, 12, 7, 14, 30)
+    assert sched.due(weekly, sun1, mon1_late) == (False, "cooldown")
+    assert sched.due(weekly, mon2, mon1_late) == (True, "due")
+
+    # Explicit weekdays=[0] (Monday only)
+    mon_only = {"schedule": "09:00", "repeat": "weekly", "weekdays": [0]}
+    tue = datetime(2026, 12, 8, 9, 0)
+    assert sched.due(mon_only, sun1, None) == (False, "wrong weekday")
+    assert sched.due(mon_only, tue, None) == (False, "wrong weekday")
+    assert sched.due(mon_only, mon1, None) == (True, "due")
+    assert sched.due(mon_only, mon1.replace(hour=10), mon1) == (False, "cooldown")
+    assert sched.due(mon_only, mon2, mon1) == (True, "due")
+
+    # Multiple weekdays (including consecutive days [0, 1]) fire on both days
+    mon_tue = {"schedule": "09:00", "repeat": "weekly", "weekdays": [0, 1]}
+    assert sched.due(mon_tue, tue, mon1) == (True, "due")
+    assert sched.due(mon_tue, datetime(2026, 12, 9, 9, 0), tue) == (False, "wrong weekday")
+
+    # Monthly never double-fires in the same calendar month
+    monthly = {"schedule": "09:00", "repeat": "monthly"}
+    mar1 = datetime(2026, 3, 1, 9, 0)
+    mar29 = datetime(2026, 3, 29, 9, 0)
+    apr1 = datetime(2026, 4, 1, 9, 0)
+    assert sched.due(monthly, mar29, mar1) == (False, "cooldown")
+    assert sched.due(monthly, apr1, mar1) == (True, "due")
+
+    # Validation via save route
+    ctx, host, _, tasks = _setup(tmp_path, monkeypatch)
+    save = host.routes[("POST", "save")]
+    code, body = save({"body": {"id": "bad_wd", "task": {
+        "schedule": "09:00", "repeat": "weekly", "weekdays": [7], "enabled": True, "prompt": "hi",
+    }}})
+    assert code == 400 and "weekdays" in body["error"]
+    code, body = save({"body": {"id": "mon_job", "task": {
+        "schedule": "09:00", "repeat": "weekly", "weekdays": [3, 0, 0], "enabled": True, "prompt": "hi",
+    }}})
+    assert code == 200 and body["ok"] is True
+    saved = json.loads((tasks / "mon_job.json").read_text(encoding="utf-8"))
+    assert saved["weekdays"] == [0, 3]
+
+
 class _Scope:
     def __init__(self):
         self.items = []
