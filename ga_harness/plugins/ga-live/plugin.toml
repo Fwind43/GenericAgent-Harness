@@ -1,0 +1,25 @@
+name = "ga-live"
+version = "0.3.0"
+category = "extension"
+entry = "main:apply"
+inject = ["ga.hooks?", "run.host?", "run.context?"]
+description = "GA Live: with your consent, feed new microphone audio and the latest screen or camera frame into a running GA task at each turn boundary. Uses FFmpeg, not the GenericAgent Live plugin. Toggle per session from the composer + menu."
+description_zh = "GA Live：经你同意后，在每个轮次边界把新录到的麦克风音频和最新的屏幕或摄像头画面送入正在运行的 GA 任务。录制与提取由插件内置，需 FFmpeg，无需 GA 目录中的 Live 插件。通过输入框「＋」按会话开关。"
+
+[settings.video]
+type = "string"
+default = "screen"
+label = "Video source (screen, camera, or a camera device name)"
+label_zh = "画面来源（screen 屏幕、camera 摄像头，或摄像头设备名）"
+
+[settings.audio]
+type = "string"
+default = "default"
+label = "Audio input (default, none, or a device name)"
+label_zh = "音频输入（default 默认、none 不录音，或设备名）"
+
+[settings.demo]
+type = "boolean"
+default = false
+label = "Demo mode (synthetic test pattern, no devices)"
+label_zh = "演示模式（合成测试画面，不使用设备）"

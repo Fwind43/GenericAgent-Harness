@@ -1,0 +1,393 @@
+import importlib, sys, threading, time, types
+from pathlib import Path
+
+import pytest
+
+MAIN = Path(__file__).resolve().parents[1] / "ga_harness" / "plugins" / "ga-live" / "main.py"
+
+
+def load():
+    return importlib.import_module("ga_harness.plugins.ga-live.main")
+
+
+class Proc:
+    stdin = None
+    def __init__(self):
+        self.code = None
+    def poll(self):
+        return self.code
+    def communicate(self, data=None, timeout=None):
+        self.code = 0
+    def kill(self):
+        self.code = -9
+    def wait(self):
+        return self.code
+
+
+@pytest.fixture
+def fake_live(monkeypatch, tmp_path):
+    procs = []
+    class Reader:
+        def __init__(self, exe, path, video):
+            self.path = path
+        def read(self, audio):
+            return [{"type": "text", "text": "frame"}, {"type": "image", "source": {"data": "jpeg"}}]
+        def wait_for_change(self, proc, audio, interrupted):
+            return None
+    def launch(exe, path, audio, demo, video):
+        p = Proc()
+        procs.append(p)
+        return p
+    monkeypatch.setitem(sys.modules, "plugins.ga_live", None)
+    monkeypatch.setitem(sys.modules, "ga_media", None)
+    mod = load()
+    monkeypatch.setattr(mod.media, "Reader", Reader)
+    monkeypatch.setattr(mod.capture, "launch", launch)
+    monkeypatch.setattr(mod.capture, "ffmpeg", lambda: "ffmpeg")
+    monkeypatch.setattr(mod.capture, "devices", lambda exe: '"Microphone" (audio)')
+    return procs
+
+
+def handler(tmp_path):
+    parent = types.SimpleNamespace()
+    return types.SimpleNamespace(parent=parent, cwd=str(tmp_path), code_stop_signal=False,
+                                 _done_hooks=[], _media=[], max_turns=50)
+
+
+def wait(pred, t=3):
+    end = time.time() + t
+    while time.time() < end:
+        if pred():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_start_live_feeds_media_and_stops_cleanly(fake_live, tmp_path):
+    mod = load()
+    h = handler(tmp_path)
+    ended = threading.Event()
+    live = mod.start_live(h, on_end=ended.set)
+    hook = h.parent._turn_end_hooks[("ga_live", id(h))]
+    messages = [{"role": "user", "content": "look"}]
+    live.attach(messages)
+    assert [b["type"] for b in messages[0]["content"]] == ["text", "text", "image"]
+    hook({"self": h, "exit_reason": None, "next_prompt": "x", "turn": 1, "tool_calls": []})
+    assert not h._media
+    assert mod.IDLE in h._done_hooks
+    live.stop()
+    assert wait(ended.is_set)
+    assert ("ga_live", id(h)) not in h.parent._turn_end_hooks
+    assert mod.IDLE not in h._done_hooks
+    assert fake_live[0].code is not None
+
+
+def test_start_live_refuses_double_attach(fake_live, tmp_path):
+    mod = load()
+    h = handler(tmp_path)
+    live = mod.start_live(h)
+    with pytest.raises(RuntimeError):
+        mod.start_live(h)
+    live.stop()
+
+
+class Runs:
+    def __init__(self):
+        self.pushed, self.rpc, self.active = [], {}, None
+    def active_for(self, sid):
+        return {"id": self.active} if self.active else None
+    def push(self, run_id, topic, data=None):
+        self.pushed.append((run_id, topic)); return True
+    def register_rpc(self, name, fn):
+        self.rpc[name] = fn; return lambda: None
+    def register_worker_plugin(self, name):
+        return lambda: None
+
+
+class Host:
+    def register(self, name, **kw):
+        self.routes = kw["routes"]; return lambda: None
+
+
+class Scope:
+    def add(self, x):
+        return x
+
+
+class Ctx:
+    def __init__(self, **svc):
+        self.svc, self.scope, self.handlers = svc, Scope(), {}
+    def get(self, k):
+        return self.svc[k]
+    def has(self, k):
+        return k in self.svc
+    def on(self, name, fn):
+        self.handlers[name] = fn
+
+
+def test_host_toggle_rpc_and_push():
+    mod = load()
+    runs, host = Runs(), Host()
+    mod.mount_web(Ctx(**{"web.host": host, "runs": runs}), {"video": "camera", "audio": "none"})
+    rpc, routes = runs.rpc["ga-live"], host.routes
+    assert rpc({"op": "config", "session_id": "s"}) == {"enabled": False, "video": "camera", "audio": "none", "demo": False}
+    runs.active = "r1"
+    code, body = routes[("POST", "toggle")]({"body": {"session_id": "s", "enabled": True}})
+    assert code == 200 and body["enabled"] is True and runs.pushed == [("r1", "live_start")]
+    assert rpc({"op": "config", "session_id": "s"})["enabled"] is True
+    rpc({"op": "status", "session_id": "s", "live": True, "path": "/x/live.ts"})
+    code, body = routes[("GET", "state")]({"query": {"session_id": "s"}})
+    assert body["live"] is True and body["path"] == "/x/live.ts"
+    routes[("POST", "toggle")]({"body": {"session_id": "s", "enabled": False}})
+    assert runs.pushed[-1] == ("r1", "live_stop")
+    assert routes[("GET", "state")]({"query": {}})[0] == 400
+
+
+def test_demo_forces_screen():
+    mod = load()
+    assert mod._opts({"video": "camera", "demo": True})["video"] == "screen"
+
+
+class WorkerHost:
+    def __init__(self, enabled):
+        self.enabled, self.emitted, self.calls, self.push = enabled, [], [], {}
+    def call(self, svc, body, timeout=None):
+        self.calls.append(body)
+        if body["op"] == "config":
+            return {"enabled": self.enabled, "video": "screen", "audio": "default", "demo": True}
+        return {"ok": True}
+    def emit(self, name, data=None):
+        self.emitted.append((name, data))
+    def on_push(self, topic, fn):
+        self.push[topic] = fn; return lambda: None
+
+
+def test_worker_starts_only_when_enabled_and_stops_after(fake_live, tmp_path):
+    mod = load()
+    for enabled in (False, True):
+        ctx, wh = Ctx(), WorkerHost(enabled)
+        mod._worker(ctx, wh, {"session_id": "s"})
+        h = handler(tmp_path)
+        ctx.handlers["ga.agent_before"]({"handler": h}, lambda g: "ran")
+        hooks = getattr(h.parent, "_turn_end_hooks", {})
+        assert bool(hooks) is enabled
+        if enabled:
+            assert wh.emitted[-1][1]["live"] is True
+            ctx.handlers["ga.agent_after"]({"handler": h}, lambda g: None)
+            assert wait(lambda: wh.emitted[-1][1]["live"] is False)
+            assert not h.parent._turn_end_hooks
+
+
+def test_live_first_request_preserves_user_and_isolates_tasks(fake_live, tmp_path):
+    ctx, wh = Ctx(), WorkerHost(True)
+    load()._worker(ctx, wh, {"session_id": "s"})
+    h = handler(tmp_path)
+    ctx.handlers["ga.agent_before"]({"handler": h}, lambda g: None)
+    def request(owner, content):
+        user = {"role": "user", "content": content, "tool_results": [{"tool_use_id": "id"}]}
+        messages = [{"role": "system", "content": "rules"}, user]
+        g = {"handler": owner, "messages": messages}
+        assert ctx.handlers["ga.llm_before"](g, lambda c: c["messages"]) is messages
+        assert messages[0]["content"] == "rules" and messages[1]["tool_results"] == user["tool_results"]
+        assert user["content"] is content
+        return messages[1]["content"]
+    try:
+        assert request(handler(tmp_path), "other") == "other"
+        first = request(h, "what's on screen?")
+        assert first[0] == {"type": "text", "text": "what's on screen?"}
+        assert first[-1]["type"] == "image"
+        original = [{"type": "text", "text": "compare"}, {"type": "image_ref", "id": "upload"}]
+        second = request(h, original)
+        assert len(original) == 2 and second[:2] == original and second[-1]["type"] == "image"
+        assert not h._media
+        wh.push["live_stop"]()
+        assert request(h, "stopped") == "stopped"
+    finally:
+        ctx.handlers["ga.agent_after"]({"handler": h}, lambda g: None)
+
+
+def test_live_first_frame_retry_and_no_audio_backend(fake_live, monkeypatch, tmp_path):
+    mod = load()
+    calls = []
+    def read(self, audio):
+        calls.append(audio)
+        return [] if len(calls) == 1 else [{"type": "image"}]
+    monkeypatch.setattr(mod.media.Reader, "read", read)
+    ctx, wh = Ctx(), WorkerHost(True)
+    mod._worker(ctx, wh, {"session_id": "s"})
+    client = types.SimpleNamespace(backend=types.SimpleNamespace(accepts_audio=False))
+    g = {"handler": handler(tmp_path), "client": client, "messages": [{"role": "user", "content": "hi"}]}
+    ctx.handlers["ga.agent_before"](g, lambda g: None)
+    try:
+        ctx.handlers["ga.llm_before"](g, lambda g: None)
+        assert calls == [False, False]
+        assert wh.emitted[-1][1]['audio_mode'] == 'unsupported'
+        client.backend.accepts_audio = True
+        ctx.handlers['ga.llm_before'](g, lambda g: None)
+        assert calls[-1] is True and wh.emitted[-1][1]['audio_mode'] == 'on'
+        assert g["messages"][0]["content"][-1]["type"] == "image"
+    finally:
+        ctx.handlers["ga.agent_after"](g, lambda g: None)
+
+
+def test_live_windows_audio(monkeypatch):
+    cap = load().capture
+    monkeypatch.setattr(cap, "sys", types.SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(cap, "devices", lambda exe: '"Webcam" (video)\n"Line" (audio)\n"麦克风 (USB)" (audio)')
+    assert cap.resolve_audio("ffmpeg", "default", False) == "麦克风 (USB)"
+    assert cap.inputs("ffmpeg", "5", "none", False, "camera")[-1] == "video=Webcam"
+    monkeypatch.setattr(cap, "devices", lambda exe: "")
+    with pytest.raises(RuntimeError, match="audio=none"):
+        cap.resolve_audio("ffmpeg", "default", False)
+    monkeypatch.setattr(cap, "devices", lambda exe: pytest.fail("unexpected device probe"))
+    assert cap.resolve_audio("ffmpeg", "none", False) == "none"
+    assert cap.resolve_audio("ffmpeg", "USB", False) == "USB"
+    assert cap.resolve_audio("ffmpeg", "default", True) == "default"
+
+
+def test_live_start_failure_reported(fake_live, monkeypatch, tmp_path):
+    mod = load()
+    ctx, wh = Ctx(), WorkerHost(True)
+    def fail(*args):
+        raise RuntimeError("invalid device")
+    monkeypatch.setattr(mod.capture, "launch", fail)
+    mod._worker(ctx, wh, {"session_id": "s"})
+    h = handler(tmp_path)
+    ctx.handlers["ga.agent_before"]({"handler": h}, lambda g: "ran")
+    assert wh.emitted[-1][1]["live"] is False
+    assert "invalid device" in wh.emitted[-1][1]["error"]
+    assert not h.parent._turn_end_hooks
+
+
+def test_live_isolated_plugin_demo(tmp_path):
+    import shutil
+    import subprocess
+
+    if not shutil.which("ffmpeg"):
+        pytest.skip("FFmpeg unavailable")
+    package = tmp_path / "standalone_live"
+    package.mkdir()
+    for name in ("main.py", "reader.py", "capture.py"):
+        shutil.copyfile(MAIN.parent / name, package / name)
+    script = r"""
+import base64, sys, time, types
+from pathlib import Path
+sys.path.insert(0, str(Path.cwd()))
+sys.modules['ga_media'] = sys.modules['plugins.ga_live'] = None
+from standalone_live import main
+h = types.SimpleNamespace(parent=types.SimpleNamespace(), cwd=str(Path.cwd()),
+                          code_stop_signal=False, _done_hooks=[], _media=[], max_turns=5)
+handle = main.start_live(h, demo=True)
+try:
+    key = ('ga_live', id(h))
+    for turn in (1, 2):
+        messages = [{'role': 'user', 'content': 'look'}]
+        handle.attach(messages)
+        blocks = {b['type']: b for b in messages[0]['content']}
+        assert messages[0]['content'][0]['text'] == 'look'
+        h.parent._turn_end_hooks[key](dict(self=h, turn=turn, tool_calls=[], next_prompt='next', exit_reason=None))
+        assert not h._media
+        assert base64.b64decode(blocks['image']['source']['data']).startswith(bytes.fromhex('ffd8'))
+        assert base64.b64decode(blocks['input_audio']['input_audio']['data']).startswith(b'OggS')
+finally:
+    handle.stop()
+    assert handle.closed.wait(7)
+assert not h.parent._turn_end_hooks and not h._done_hooks
+"""
+    subprocess.run([sys.executable, "-I", "-S", "-c", script], cwd=tmp_path, check=True, timeout=90)
+
+
+def test_live_plain_first_reply_rearms_and_steer_interrupts(fake_live, monkeypatch, tmp_path):
+    mod, h = load(), handler(tmp_path)
+    checks = []
+    def probe(reader, proc, audio, interrupted):
+        checks.append(audio)
+        assert not interrupted()
+        h._done_hooks.insert(0, 'new instruction')
+        assert interrupted()
+    monkeypatch.setattr(mod.media.Reader, 'wait_for_change', probe)
+    live = mod.start_live(h)
+    try:
+        hook = h.parent._turn_end_hooks['ga_live', id(h)]
+        # agent_runner_loop breaks if there is no hook before turn_end.
+        assert h._done_hooks == [mod.IDLE]
+        hook(dict(self=h, turn=1, tool_calls=[], next_prompt=h._done_hooks.pop(0),
+                  exit_reason={'result': 'CURRENT_TASK_DONE'}))
+        assert checks == [True]
+        assert h._done_hooks == ['new instruction', mod.IDLE]
+        hook(dict(self=h, turn=2, tool_calls=[], next_prompt=h._done_hooks.pop(0),
+                  exit_reason={'result': 'CURRENT_TASK_DONE'}))
+        assert checks == [True] and h._done_hooks == [mod.IDLE]
+    finally:
+        live.stop()
+    assert live.closed.wait(2) and not h._done_hooks
+
+
+def test_live_idle_pass_but_not_real_tools(fake_live, monkeypatch, tmp_path):
+    mod, h = load(), handler(tmp_path)
+    checks = []
+    monkeypatch.setattr(mod.media.Reader, 'wait_for_change',
+                        lambda reader, proc, audio, interrupted: checks.append(audio))
+    live = mod.start_live(h)
+    try:
+        live.attach([{'role': 'user', 'content': 'start'}], accepts_audio=False)
+        hook = h.parent._turn_end_hooks['ga_live', id(h)]
+        def run(script, **extra):
+            hook(dict(self=h, turn=1, exit_reason=None, next_prompt='result',
+                      tool_calls=[{'tool_name': 'code_run', 'args': {'script': script}}], **extra))
+        run('print(123)')
+        run('pass', injprompt='intervention')
+        run('pass', injkeyinfo='new context')
+        assert checks == []
+        run(' pass\n')
+        assert checks == [False] and h._done_hooks == [mod.IDLE]
+        hook(dict(self=h, turn=h.max_turns, exit_reason=None, next_prompt='limit'))
+        assert not h._done_hooks and live.closed.wait(2)
+    finally:
+        live.stop()
+
+
+def test_live_stop_during_wait_does_not_rearm_or_send_tail(fake_live, monkeypatch, tmp_path):
+    mod, h = load(), handler(tmp_path)
+    waiting, interrupted_ok = threading.Event(), threading.Event()
+    def probe(reader, proc, audio, interrupted):
+        waiting.set()
+        if wait(interrupted):
+            interrupted_ok.set()
+    monkeypatch.setattr(mod.media.Reader, 'wait_for_change', probe)
+    live = mod.start_live(h)
+    hook = h.parent._turn_end_hooks['ga_live', id(h)]
+    thread = threading.Thread(target=hook, args=(dict(self=h, turn=1, exit_reason=True,
+                              next_prompt=h._done_hooks.pop(0)),))
+    thread.start()
+    try:
+        assert waiting.wait(2)
+    finally:
+        live.stop()
+        thread.join(4)
+    assert interrupted_ok.is_set() and live.closed.wait(2)
+    assert not h._done_hooks and not h.parent._turn_end_hooks
+    msgs = [{'role': 'user', 'content': 'stopped'}]
+    live.attach(msgs)
+    assert msgs[-1]['content'] == 'stopped'
+
+
+def test_live_natural_end_delivers_last_frame_once(fake_live, tmp_path):
+    mod, h = load(), handler(tmp_path)
+    live = mod.start_live(h)
+    try:
+        Path(live.path).write_bytes(b'tail')
+        fake_live[-1].code = 0
+        hook = h.parent._turn_end_hooks['ga_live', id(h)]
+        hook(dict(self=h, turn=1, exit_reason=True, next_prompt=h._done_hooks.pop(0)))
+        assert not h._done_hooks
+        msgs = [{'role': 'user', 'content': 'last'}]
+        live.attach(msgs)
+        assert msgs[-1]['content'][-2]['type'] == 'image'
+        assert msgs[-1]['content'][-1]['text'] == '[Live ended]'
+        assert live.closed.wait(2)
+        msgs = [{'role': 'user', 'content': 'after'}]
+        live.attach(msgs)
+        assert msgs[-1]['content'] == 'after'
+    finally:
+        live.stop()

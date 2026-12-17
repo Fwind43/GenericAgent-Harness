@@ -131,6 +131,10 @@ name = "scheduler"
 [[plugins]]
 name = "session-title"
 
+# GA Live: opt-in mic/screen feed into running GA tasks (toggle in the chat menu)
+[[plugins]]
+name = "ga-live"
+
 # conductor event reflections (watcher scripts that wake a conductor session); required by conductor
 [[plugins]]
 name = "conductor-reflect"

@@ -1,0 +1,337 @@
+"""GA Live: per-session opt-in on the host, local capture in the run worker."""
+from __future__ import annotations
+
+import tempfile
+import threading
+from pathlib import Path
+
+from . import capture, reader as media
+
+HERE = Path(__file__).resolve().parent
+SERVICE = "ga-live"
+IDLE = "[Live] Continue observing."
+
+
+def _opts(config):
+    video = str(config.get("video") or "screen").strip() or "screen"
+    audio = str(config.get("audio") or "default").strip() or "default"
+    demo = bool(config.get("demo"))
+    return {"video": "screen" if demo else video, "audio": audio, "demo": demo}
+
+
+# ---------------------------------------------------------------- worker side
+
+def start_live(handler, *, video="screen", audio="default", demo=False, on_end=None):
+    """Attach the plugin's recorder to this task until stopped or the task ends."""
+    hooks = vars(handler.parent).setdefault("_turn_end_hooks", {})
+    key = ("ga_live", id(handler))
+    if key in hooks:
+        raise RuntimeError("GA Live is already attached to this task")
+    exe = capture.ffmpeg()
+    audio = capture.resolve_audio(exe, audio, demo)
+    path = Path(tempfile.mkdtemp(prefix="live_", dir=handler.cwd)).resolve() / "live.ts"
+    reader = media.Reader(exe, path, video)
+    proc = capture.launch(exe, path, audio, demo, video)
+    done = threading.Event()
+    closed = threading.Event()
+    has_frame = False
+    listen = audio != "none"
+    lifecycle = threading.Lock()
+
+    def arm():
+        # GA pops a done hook *before* calling turn_end on a plain reply.
+        # Arm turn one too, without jumping ahead of queued user instructions.
+        with lifecycle:
+            if not done.is_set() and IDLE not in handler._done_hooks:
+                handler._done_hooks.append(IDLE)
+
+    def close():
+        with lifecycle:
+            if done.is_set():
+                return
+            done.set()
+            if hooks.get(key) is turn_end:
+                hooks.pop(key, None)
+            try:
+                handler._done_hooks.remove(IDLE)
+            except ValueError:  # already consumed by the GA loop
+                pass
+
+    def supervise():
+        try:
+            # Natural EOF is different from cancellation: let attach() drain
+            # the final samples once. An explicit stop never sends the tail.
+            while not handler.code_stop_signal and not done.wait(0.2):
+                pass
+        finally:
+            close()
+            try:
+                capture.stop(proc)
+            finally:
+                closed.set()
+                if on_end:
+                    on_end()
+
+    def interrupted():
+        parent = handler.parent
+        if done.is_set() or handler.code_stop_signal or getattr(parent, "intervene", None) \
+                or getattr(parent, "extrakeyinfo", None) or any(item != IDLE for item in handler._done_hooks):
+            return True
+        task_dir = getattr(parent, "task_dir", None)
+        return bool(task_dir) and any((Path(task_dir) / n).exists() for n in ("_intervene", "_keyinfo"))
+
+    def turn_end(ctx):
+        if ctx["self"] is not handler or done.is_set():
+            return
+        if (ctx["exit_reason"] and not ctx["next_prompt"]) or ctx["turn"] >= handler.max_turns:
+            return close()
+        calls = ctx.get("tool_calls") or []
+        waiting = ctx["exit_reason"] and IDLE in (ctx["next_prompt"] or "")
+        if len(calls) == 1 and calls[0]["tool_name"] == "code_run":
+            args = calls[0]["args"]
+            if (args.get("type") or "python") == "python" and \
+                    (args.get("code") or args.get("script") or "").strip() == "pass":
+                waiting = True
+        if waiting and not (ctx.get("injprompt") or ctx.get("injkeyinfo")):
+            try:
+                reader.wait_for_change(proc, listen, interrupted)
+            except (OSError, media.subprocess.SubprocessError):
+                pass  # fall back to the regular read, as in GA Live
+        if done.is_set() or handler.code_stop_signal:
+            return close()
+        if proc.poll() is None:
+            arm()
+
+    def attach(messages, *, accepts_audio=True):
+        # GA hands this list to client.chat immediately after llm_before, including
+        # on the first turn. Never queue a second copy in handler._media.
+        nonlocal has_frame, listen
+        listen = audio != "none" and accepts_audio
+        if not messages or messages[-1].get("role") != "user":
+            return
+        content = messages[-1].get("content", "")
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}] if content else []
+        if not isinstance(content, list) or done.is_set() or handler.code_stop_signal:
+            return
+        ended = proc.poll() is not None
+        try:
+            blocks = reader.read(listen)
+            # A growing TS can contain headers/audio before its first decodable
+            # frame. Retry video only, without duplicating or losing audio.
+            for _ in range(2):
+                if ended or has_frame or any(b["type"] == "image" for b in blocks):
+                    break
+                if done.wait(0.15) or handler.code_stop_signal:
+                    return
+                blocks.extend(reader.read(False))
+            if not has_frame:
+                has_frame = any(b["type"] == "image" for b in blocks)
+                if not has_frame and not ended:
+                    blocks.append(media._text("first frame unavailable"))
+        except Exception as exc:
+            blocks = [media._text(f"error: {type(exc).__name__}")]
+        if ended:
+            blocks.append(media._text("ended" if path.exists() and path.stat().st_size else f"failed; check {path.parent}"))
+        with lifecycle:
+            if blocks and not done.is_set() and not handler.code_stop_signal:
+                messages[-1] = {**messages[-1], "content": [*content, *blocks]}
+        if ended:
+            close()
+
+    turn_end.source = (video, audio, demo)
+    turn_end.path = str(path)
+    hooks[key] = turn_end
+    try:
+        arm()
+        threading.Thread(target=supervise, name="ga_live", daemon=True).start()
+    except BaseException:
+        close()
+        capture.stop(proc)
+        closed.set()
+        raise
+
+    class Handle:
+        pass
+    h = Handle()
+    h.path = str(path)
+    h.audio_mode = "off" if audio == "none" else None
+    h.stop = close
+    h.attach = attach
+    h.closed = closed
+    return h
+
+
+def _worker(ctx, host, run):
+    lock = threading.Lock()
+    state = {"handler": None, "live": None}
+    session_id = (run or {}).get("session_id")
+
+    def report(live, path=None, error=None, audio_mode=None):
+        data = {"session_id": session_id, "live": live, "path": path, "error": error,
+                "audio_mode": audio_mode}
+        try:
+            host.emit("plugin.ga_live.state", data)
+        except Exception:
+            pass
+        try:
+            host.call(SERVICE, {"op": "status", **data}, timeout=10)
+        except Exception:
+            pass
+
+    def start():
+        with lock:
+            handler = state["handler"]
+            if handler is None or state["live"] is not None:
+                return
+            try:
+                opts = host.call(SERVICE, {"op": "config", "session_id": session_id}, timeout=10) or {}
+            except Exception:
+                return
+            if not opts.get("enabled"):
+                return
+            try:
+                handle = start_live(handler, video=opts["video"], audio=opts["audio"], demo=opts["demo"],
+                                    on_end=lambda: _ended())
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+            else:
+                state["live"] = handle
+                error = None
+        if error:
+            report(False, error=error)
+        else:
+            report(True, path=handle.path, audio_mode=handle.audio_mode)
+
+    def _ended():
+        with lock:
+            handle, state["live"] = state["live"], None
+        report(False, path=handle.path if handle else None)
+
+    def stop(_data=None):
+        with lock:
+            handle = state["live"]
+        if handle is not None:
+            handle.stop()
+
+    def before(gactx, nxt):
+        handler = gactx.get("handler")
+        if handler is not None and state["handler"] is None:
+            state["handler"] = handler
+            start()
+        return nxt(gactx)
+
+    def after(gactx, nxt):
+        with lock:
+            state["handler"] = None
+        stop()
+        return nxt(gactx)
+
+    def llm_before(gactx, nxt):
+        with lock:
+            handle = state["live"] if gactx.get("handler") is state["handler"] else None
+        if handle is not None:
+            backend = getattr(gactx.get("client"), "backend", None)
+            accepts = getattr(backend, "accepts_audio", None)
+            if handle.audio_mode != "off":
+                mode = None if accepts is None else ("on" if accepts else "unsupported")
+                if mode != handle.audio_mode:
+                    handle.audio_mode = mode
+                    report(True, path=handle.path, audio_mode=mode)
+            handle.attach(gactx.get("messages"), accepts_audio=accepts is not False)
+        return nxt(gactx)
+
+    ctx.on("ga.agent_before", before)
+    ctx.on("ga.llm_before", llm_before)
+    ctx.on("ga.agent_after", after)
+    ctx.scope.add(host.on_push("live_start", lambda _d=None: start()))
+    ctx.scope.add(host.on_push("live_stop", stop))
+    ctx.scope.add(stop)
+
+
+# ------------------------------------------------------------------ host side
+
+def mount_web(ctx, config):
+    host, runs = ctx.get("web.host"), ctx.get("runs")
+    lock = threading.Lock()
+    sessions = {}  # session_id -> {"enabled", "live", "path", "error"}
+
+    def entry(sid):
+        return sessions.setdefault(sid, {"enabled": False, "live": False, "path": None, "error": None})
+
+    def public(sid):
+        with lock:
+            return dict(entry(sid)) if sid in sessions else {"enabled": False, "live": False,
+                                                              "path": None, "error": None}
+
+    def active_run(sid):
+        try:
+            run = runs.active_for(sid)
+        except Exception:
+            return None
+        if isinstance(run, dict):
+            return run.get("run_id") or run.get("id")
+        return run if isinstance(run, str) else None
+
+    def rpc(body, call=None):
+        body = body or {}
+        sid = body.get("session_id")
+        if body.get("op") == "config":
+            with lock:
+                enabled = bool(sid) and entry(sid)["enabled"]
+            return {"enabled": enabled, **_opts(config)}
+        if body.get("op") == "status" and sid:
+            with lock:
+                e = entry(sid)
+                e.update(live=bool(body.get("live")), error=body.get("error"),
+                         audio_mode=body.get("audio_mode"))
+                if body.get("path"):
+                    e["path"] = body.get("path")
+            return {"ok": True}
+        raise ValueError("unknown op")
+
+    def toggle(request):
+        body = request.get("body") or {}
+        sid = body.get("session_id")
+        if not sid:
+            return 400, {"error": "session_id required"}
+        enabled = bool(body.get("enabled"))
+        with lock:
+            e = entry(sid)
+            e["enabled"] = enabled
+            if enabled:
+                e["error"] = None
+        run_id = active_run(sid)
+        if run_id:
+            try:
+                runs.push(run_id, "live_start" if enabled else "live_stop", {})
+            except Exception:
+                pass
+        return 200, {"ok": True, **public(sid)}
+
+    def get_state(request):
+        query = request.get("query") or {}
+        sid = query.get("session_id") if isinstance(query, dict) else None
+        if not sid:
+            return 400, {"error": "session_id required"}
+        return 200, public(sid)
+
+    ctx.scope.add(runs.register_rpc(SERVICE, rpc))
+    ctx.scope.add(runs.register_worker_plugin("ga-live"))
+    script = HERE / "client.js"
+    style = HERE / "client.css"
+    ctx.scope.add(host.register("ga-live", script=script if script.is_file() else None,
+                                style=style if style.is_file() else None, order=40,
+                                routes={("POST", "toggle"): toggle, ("GET", "state"): get_state}))
+
+
+def apply(ctx, config):
+    if ctx.has("plugin.catalog"):
+        from ga_harness.kernel.plugin import Plugin
+        view = Plugin("ga-live.ui", mount_web, inject=["web.host", "runs"])
+        ctx.scope.add(ctx.runtime.add(view, dict(config)))
+        return
+    host = ctx.get("run.host") if ctx.has("run.host") else None
+    if host is not None and ctx.has("ga.hooks"):
+        run = ctx.get("run.context") if ctx.has("run.context") else {}
+        _worker(ctx, host, run)
