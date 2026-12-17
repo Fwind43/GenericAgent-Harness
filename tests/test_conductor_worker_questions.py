@@ -59,7 +59,7 @@ def start(monkeypatch, request):
         worker.apply(ctx, {})
         assert not calls  # Role RPC must wait until the control thread is available.
         return SimpleNamespace(tools=tools, handler=Handler(), calls=calls, disposers=disposers,
-                               bridge=services["conductor.bridge"], asked=asked,
+                               bridge=services["conductor.bridge"], asked=asked, hooks=hooks,
                                prompt=lambda: hooks["ga.system_prompt"]("Base", lambda t: t))
 
     return run
@@ -77,7 +77,11 @@ def test_parent_without_explicit_opt_in_keeps_synchronous_tools_and_prompts(star
     run = start(active=True, question_counts={"pending": 2, "answered": 1}, **info)
     resumed = run.bridge.prompt(full=False)
     assert resumed == worker.ACTIVE_PROMPT and "call ask_user" in resumed
-    assert run.prompt() == "Base\n" + run.bridge.prompt()
+    # System prompt keeps static instructions only; volatile ACTIVE_PROMPT moves to Turn 1 user message.
+    assert run.prompt() + resumed == "Base\n" + run.bridge.prompt()
+    t1_msgs = [{"role": "system", "content": run.prompt()}, {"role": "user", "content": "resume"}]
+    run.hooks["ga.llm_before"]({"messages": t1_msgs}, lambda g: g)
+    assert resumed.strip() in t1_msgs[-1]["content"]
     assert "FIRST action" in run.prompt() and "conductor_question" not in run.prompt()
     assert "Open questions" not in run.prompt()
     assert "ask_user" in run.tools.names() and "code_run" not in run.tools.names()
@@ -201,8 +205,14 @@ def test_direct_resume_reads_answer_by_id_and_resolves(start):
     assert not bridge.call("ask_user", {"question": "Where?"})[0]
     assert not run.asked
     assert run.tools.registered()["conductor_question"][0] in bridge.tools()
-    for prompt in (run.prompt(), bridge.prompt(), bridge.prompt(full=False)):
-        assert "2 pending, 1 answered" in prompt
+    sys_prompt = run.prompt()
+    t1_msgs = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": "resume"}]
+    run.hooks["ga.llm_before"]({"messages": t1_msgs}, lambda g: g)
+    assert "2 pending, 1 answered" not in sys_prompt
+    assert "2 pending, 1 answered" in t1_msgs[-1]["content"]
+    for prompt in (sys_prompt, bridge.prompt(), bridge.prompt(full=False)):
+        if prompt is not sys_prompt:
+            assert "2 pending, 1 answered" in prompt
         assert 'conductor_question(action="list", question_id=...)' in prompt
         assert 'action="follow_up"' in prompt and "same question_id" in prompt
         assert "current round" in prompt and "history" in prompt

@@ -452,7 +452,7 @@ def apply(ctx, config):
     tools = ctx.get("ga.tools") if ctx.has("ga.tools") else None
     if host is None or tools is None:
         return  # not in a worker run
-    state = {"role": None, "checked": False, "limits": None}
+    state = {"role": None, "checked": False, "limits": None, "context_injected": False}
     # GA and the direct bridge must see the same tools, even across plugin toggles.
     parent_tools = dict(TOOLS)
     say_tool = SAY_TOOL
@@ -563,6 +563,78 @@ def apply(ctx, config):
     def before(gactx, nxt):
         if not state["checked"]:
             setup()
+        state["context_injected"] = False
+        return nxt(gactx)
+
+    def _autopilot_checkpoint():
+        progress = state.get("progress")
+        if isinstance(progress, dict) and (progress.get("goal") or progress.get("next_step")
+                                           or progress.get("reason")
+                                           or progress.get("status") not in (None, "active")):
+            return ("\n### Saved autopilot checkpoint\n"
+                    "Use this handoff alongside the conversation history. "
+                    "The latest user request takes precedence.\n"
+                    + json.dumps(progress, ensure_ascii=False) + "\n")
+        return ""
+
+    def _parent_static():
+        rules = _instructions(questions.AFTER_DISPATCH, questions.CLARIFY, "") if questions else PARENT_PROMPT
+        out = _parent_prompt(state["limits"], state["reflect_prompt"], rules)
+        if questions:
+            out += questions.QUESTION_PROMPT
+        return out
+
+    def _parent_dynamic(*, include_question_rules=False):
+        out = ""
+        progress = state.get("progress")
+        if isinstance(progress, dict):
+            out += ("\n### Saved conductor checkpoint\n"
+                    "Use this handoff instead of reconstructing the whole conversation. "
+                    "The latest user request takes precedence.\n"
+                    + json.dumps(progress, ensure_ascii=False) + "\n")
+        policy = state.get("policy")
+        if isinstance(policy, str) and policy.strip():
+            out += ("\n### Model selection policy\n"
+                    "Set earlier in this session (via conductor_set_policy). Follow it when "
+                    "choosing model/effort for tasks; the user's explicit request overrides it.\n"
+                    + policy.strip() + "\n")
+        if state.get("active"):
+            out += (_ACTIVE_TEMPLATE.format(user_input=". " + questions.ACTIVE_INPUT.rstrip())
+                    if questions else ACTIVE_PROMPT)
+        if questions:
+            if include_question_rules:
+                # Resumed ACP sessions may have older instructions cached.
+                out += questions.prompt(state["question_counts"])
+            else:
+                counts = state.get("question_counts")
+                if isinstance(counts, dict) and (counts.get("pending") or counts.get("answered")):
+                    out += (f"Open questions at turn start: {counts.get('pending', 0)} pending, "
+                            f"{counts.get('answered', 0)} answered. Check conductor_question(action=\"list\").\n")
+        return out
+
+    def _turn_dynamic():
+        if state["role"] == "parent":
+            return _parent_dynamic(include_question_rules=False)
+        if state["role"] == "none" and state.get("active"):
+            return _autopilot_checkpoint()
+        return ""
+
+    def llm_before(gactx, nxt):
+        if not state["checked"]:
+            setup()
+        msgs = gactx.get("messages") if isinstance(gactx, dict) else None
+        if (not state["context_injected"] and isinstance(msgs, list) and msgs
+                and any(isinstance(m, dict) and m.get("role") == "system" for m in msgs)):
+            last = msgs[-1] if isinstance(msgs[-1], dict) else {}
+            if last.get("role") == "user":
+                extra = _turn_dynamic().strip()
+                if extra:
+                    content = last.get("content")
+                    if isinstance(content, str):
+                        last["content"] = (content.rstrip() + "\n\n" + extra) if content.strip() else extra
+                    elif isinstance(content, list):
+                        content.append({"type": "text", "text": "\n" + extra})
+                state["context_injected"] = True
         return nxt(gactx)
 
     def prompt(text, nxt):
@@ -571,21 +643,14 @@ def apply(ctx, config):
         if not state["checked"]:
             setup()
         text = nxt(text)
+        # Keep dynamic checkpoints/policies/active-state/question-counts out of
+        # system_prompt (delivered on Turn 1's user message) so prefix caching holds across wakes.
         if state["role"] == "parent":
-            return text + "\n" + parent_text()
+            return text + "\n" + _parent_static()
         if state["role"] == "worker":
             return text + "\n" + WORKER_PROMPT
         if state["role"] == "none" and state.get("active"):
-            out = text
-            progress = state.get("progress")
-            if isinstance(progress, dict) and (progress.get("goal") or progress.get("next_step")
-                                               or progress.get("reason")
-                                               or progress.get("status") not in (None, "active")):
-                out += ("\n### Saved autopilot checkpoint\n"
-                        "Use this handoff alongside the conversation history. "
-                        "The latest user request takes precedence.\n"
-                        + json.dumps(progress, ensure_ascii=False) + "\n")
-            out += AUTOPILOT_PROMPT
+            out = text + AUTOPILOT_PROMPT
             if state.get("reflect_prompt"):
                 out += DIRECT_REFLECT_PROMPT
             return out
@@ -594,29 +659,11 @@ def apply(ctx, config):
         return text
 
     def parent_text(full=True):
-            out = ""
-            if full:
-                rules = _instructions(questions.AFTER_DISPATCH, questions.CLARIFY, "") if questions else PARENT_PROMPT
-                out = _parent_prompt(state["limits"], state["reflect_prompt"], rules)
-            progress = state.get("progress")
-            if isinstance(progress, dict):
-                out += ("\n### Saved conductor checkpoint\n"
-                        "Use this handoff instead of reconstructing the whole conversation. "
-                        "The latest user request takes precedence.\n"
-                        + json.dumps(progress, ensure_ascii=False) + "\n")
-            policy = state.get("policy")
-            if isinstance(policy, str) and policy.strip():
-                out += ("\n### Model selection policy\n"
-                        "Set earlier in this session (via conductor_set_policy). Follow it when "
-                        "choosing model/effort for tasks; the user's explicit request overrides it.\n"
-                        + policy.strip() + "\n")
-            if state.get("active"):
-                out += (_ACTIVE_TEMPLATE.format(user_input=". " + questions.ACTIVE_INPUT.rstrip())
-                        if questions else ACTIVE_PROMPT)
-            if questions:
-                # Resumed ACP sessions may have older instructions cached.
-                out += questions.prompt(state["question_counts"])
-            return out
+        out = ""
+        if full:
+            rules = _instructions(questions.AFTER_DISPATCH, questions.CLARIFY, "") if questions else PARENT_PROMPT
+            out = _parent_prompt(state["limits"], state["reflect_prompt"], rules)
+        return out + _parent_dynamic(include_question_rules=True)
 
     class Bridge:
         """``conductor.bridge``: the conductor role for runs that bypass GA's agent loop.
@@ -657,4 +704,5 @@ def apply(ctx, config):
 
     ctx.provide("conductor.bridge", Bridge())
     ctx.on("ga.agent_before", before)
+    ctx.on("ga.llm_before", llm_before)
     ctx.on("ga.system_prompt", prompt)

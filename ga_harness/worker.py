@@ -5,11 +5,62 @@ import copy
 import logging
 import multiprocessing
 import os
+import sys
 import threading
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
 from . import model_keys
+
+# Stable namespace for deriving per-conversation LLM cache/session routing keys across
+# isolated worker processes (GA's llmcore generates random uuid4s at import/init time).
+_CACHE_KEY_NS = uuid.UUID("7f3b5c1a-4b2e-4f8d-9c10-6e8a2f4b1d90")
+
+
+def _pin_session_cache_keys(raw, session_id: str) -> None:
+    """Bind GA's per-process cache/session IDs deterministically to ``session_id``.
+
+    Each run spawns a fresh worker process, so GA's module-level ``_RESP_CACHE_KEY``
+    (OpenAI Responses ``prompt_cache_key`` / ``session-id``) and per-session
+    ``NativeClaudeSession._session_id`` would otherwise rotate on every user message,
+    cold-missing prompt caches and sticky upstream routes.
+    """
+    if not isinstance(session_id, str) or not session_id:
+        return
+    session_uuid = str(uuid.uuid5(_CACHE_KEY_NS, f"session:{session_id}"))
+    home = os.path.expanduser("~")
+    install_uuid = str(uuid.uuid5(_CACHE_KEY_NS, f"installation:{home}"))
+    device_id = (
+        uuid.uuid5(_CACHE_KEY_NS, f"device-a:{home}").hex
+        + uuid.uuid5(_CACHE_KEY_NS, f"device-b:{home}").hex
+    )[:64]
+
+    llmcore = sys.modules.get("llmcore")
+    if llmcore is not None:
+        if hasattr(llmcore, "_RESP_CACHE_KEY"):
+            llmcore._RESP_CACHE_KEY = session_uuid
+        if hasattr(llmcore, "_RESP_CODEX_KEY"):
+            llmcore._RESP_CODEX_KEY = install_uuid
+
+    seen = set()
+    clients = list(getattr(raw, "llmclients", None) or ())
+    current = getattr(raw, "llmclient", None)
+    if current is not None:
+        clients.append(current)
+    for client in clients:
+        backend = getattr(client, "backend", None)
+        if backend is None:
+            continue
+        nodes = getattr(backend, "_sessions", None) or (backend,)
+        for node in nodes:
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            if hasattr(node, "_session_id"):
+                node._session_id = session_uuid
+            if hasattr(node, "_device_id"):
+                node._device_id = device_id
 
 EMPTY_REPLY = "The model returned an empty response; the run stopped. Send a message to continue."
 LLM_FAILED = "The model call failed; the run stopped. "
@@ -327,6 +378,8 @@ def run_worker(connection, recipe, payload):
             else:
                 raw.llmclient = hit[1]
         restore(raw, state)
+        session_id = payload.get("session_id") or ""
+        _pin_session_cache_keys(raw, session_id)
         if not missing_model:
             apply_effort(raw)
 
@@ -356,6 +409,7 @@ def run_worker(connection, recipe, payload):
             if backend is not None:
                 backend.history = copy.deepcopy(initial_state.get("raw", []))
             apply_effort(raw)
+            _pin_session_cache_keys(raw, session_id)
             missing_model = False
             _emit_assistant_metadata(send, raw, missing_model=False)
 
@@ -364,7 +418,11 @@ def run_worker(connection, recipe, payload):
         # execution, with an immutable scope and no dependency on host selection.
         binding = SimpleNamespace(sessions=SimpleNamespace(agent=raw), active=payload["scope"])
         Workspaces.ga_project(raw, payload["scope"])
-        runtime.ctx.on("ga.agent_before", lambda g, nxt: Workspaces.bind(binding, g, nxt))
+        def bind_scope(g, nxt):
+            _pin_session_cache_keys(raw, session_id)
+            return Workspaces.bind(binding, g, nxt)
+
+        runtime.ctx.on("ga.agent_before", bind_scope)
         runtime.ctx.on("ga.llm_before", lambda g, nxt: Workspaces.inject(binding, g, nxt))
         runtime.ctx.on("agent.chunk", lambda text: send("event", name="agent.chunk", data=text))
 

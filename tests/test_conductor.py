@@ -1310,9 +1310,13 @@ def test_worker_exposes_autopilot_tools_without_conductor_mode(harness, monkeypa
     assert set(tools) == {"autopilot_checkpoint", "autopilot_finish"}
     assert disabled == []
     assert "### Autopilot mode" in rendered
-    assert "### Saved autopilot checkpoint" in rendered
-    assert "Continuous goal" in rendered
+    assert "### Saved autopilot checkpoint" not in rendered
     assert "### Conductor mode" not in rendered
+    # Saved checkpoint is injected on Turn 1's user message so system_prompt stays cache-stable.
+    t1_msgs = [{"role": "system", "content": rendered}, {"role": "user", "content": "continue"}]
+    hooks["ga.llm_before"]({"messages": t1_msgs}, lambda g: g)
+    assert "### Saved autopilot checkpoint" in t1_msgs[-1]["content"]
+    assert "Continuous goal" in t1_msgs[-1]["content"]
     outcome = tools["autopilot_finish"](None, {"status": "done", "summary": "All done"}, None)
     assert json.loads(outcome.msg)["finished"] == "done"
 

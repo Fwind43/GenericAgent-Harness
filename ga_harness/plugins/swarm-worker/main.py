@@ -332,6 +332,7 @@ def apply(ctx, config):
         "batched": False,
         "clock_offset": 0.0,
         "ended_tool_result": None,
+        "context_injected": False,
     }
 
     def _visible(response):
@@ -453,7 +454,17 @@ def apply(ctx, config):
         state["replied"] = state["reported"] = state["sent"] = state["batched"] = False
         state["nudged"] = state["member_nudged"] = 0
         state["ended_tool_result"] = None
+        state["context_injected"] = False
         return nxt(gactx)
+
+    def _append_user_text(msg, extra):
+        if not extra:
+            return
+        content = msg.get("content")
+        if isinstance(content, str):
+            msg["content"] = (content.rstrip() + "\n" + extra) if content.strip() else extra
+        elif isinstance(content, list):
+            content.append({"type": "text", "text": extra})
 
     def llm_before(gactx, nxt):
         msgs = gactx.get("messages") if isinstance(gactx, dict) else None
@@ -467,13 +478,14 @@ def apply(ctx, config):
             state["user_turn"] = True
             state["replied"] = state["reported"] = False
             state["nudged"] = 0
-        if state["role"] in ("boss", "member") and last.get("role") == "user" and TIME_TAG not in flat_text:
-            stamp = _now_line(state["clock_offset"])
-            content = last.get("content")
-            if isinstance(content, str):
-                last["content"] = (content.rstrip() + "\n" + stamp) if content.strip() else stamp
-            elif isinstance(content, list):
-                content.append({"type": "text", "text": stamp})
+        if state["role"] in ("boss", "member") and last.get("role") == "user":
+            if not state["context_injected"] and any(isinstance(m, dict) and m.get("role") == "system" for m in msgs):
+                live = dynamic_context().strip()
+                if live and "[Swarm live state]" not in flat_text:
+                    _append_user_text(last, "\n[Swarm live state]\n" + live + "\n[/Swarm live state]")
+                state["context_injected"] = True
+            if TIME_TAG not in flat_text:
+                _append_user_text(last, _now_line(state["clock_offset"]))
         return nxt(gactx)
 
     def llm_after(gactx, nxt):
@@ -518,7 +530,34 @@ def apply(ctx, config):
                                 client._pending_tool_ids = [u for u in pending if u not in done_ids]
         return nxt(gactx)
 
-    def role_prompt(*, full=True, acp=False):
+    def dynamic_context():
+        """Per-run live swarm state kept out of GA's system prompt so prefix caching survives wake-ups."""
+        info = state["info"]
+        role = state["role"]
+        if role not in ("boss", "member"):
+            return ""
+        roster = _format_roster(info, exclude=info.get("name") if role == "member" else None)
+        rules = (info.get("rules") or "").strip()
+        rules_block = f"Shared team rules ({info.get('rules_path', 'RULES.md')}):\n{rules}\n" if rules else ""
+        out = roster + rules_block
+        if role == "boss":
+            if info.get("threads"):
+                board_rows = [t for t in info["threads"] if t.get("id") != "main"]
+                if board_rows:
+                    out += "Task board threads: " + json.dumps(board_rows, ensure_ascii=False) + "\n"
+            if info.get("schedules"):
+                out += "Active schedules: " + json.dumps(info["schedules"], ensure_ascii=False) + "\n"
+            if info.get("reflections"):
+                out += "Active event monitors (swarm_reflect): " + json.dumps(info["reflections"], ensure_ascii=False) + "\n"
+            if info.get("pending_questions"):
+                out += "Pending user questions: " + json.dumps(info["pending_questions"], ensure_ascii=False) + "\n"
+        else:
+            notes = (info.get("notes") or "").strip()
+            if notes:
+                out += f"Your personal notes ({info.get('notes_path', '')}):\n{notes}\n"
+        return out
+
+    def role_prompt(*, full=True, acp=False, include_dynamic=True):
         info = state["info"]
         role = state["role"]
         if role not in ("boss", "member"):
@@ -536,17 +575,8 @@ def apply(ctx, config):
             )
             if acp:
                 out = out.replace("call `swarm_end_turn` on its own", "finish your reply")
-            out += "\n" + roster + rules_block
-            if info.get("threads"):
-                board_rows = [t for t in info["threads"] if t.get("id") != "main"]
-                if board_rows:
-                    out += "Task board threads: " + json.dumps(board_rows, ensure_ascii=False) + "\n"
-            if info.get("schedules"):
-                out += "Active schedules: " + json.dumps(info["schedules"], ensure_ascii=False) + "\n"
-            if info.get("reflections"):
-                out += "Active event monitors (swarm_reflect): " + json.dumps(info["reflections"], ensure_ascii=False) + "\n"
-            if info.get("pending_questions"):
-                out += "Pending user questions: " + json.dumps(info["pending_questions"], ensure_ascii=False) + "\n"
+            if include_dynamic:
+                out += "\n" + dynamic_context()
             if acp:
                 out += _now_line(state["clock_offset"]) + "\n"
             return out
@@ -561,10 +591,8 @@ def apply(ctx, config):
         )
         if acp:
             out = out.replace("call `swarm_end_turn` on its own", "finish your reply")
-        out += "\n" + roster + rules_block
-        notes = (info.get("notes") or "").strip()
-        if notes:
-            out += f"Your personal notes ({info.get('notes_path', '')}):\n{notes}\n"
+        if include_dynamic:
+            out += "\n" + dynamic_context()
         if acp:
             out += _now_line(state["clock_offset"]) + "\n"
         return out
@@ -592,7 +620,8 @@ def apply(ctx, config):
     def prompt(text, nxt):
         role = bridge.role()
         text = nxt(text)
-        return text + "\n" + role_prompt() if role else text
+        # Keep dynamic roster/board/schedule state out of system_prompt (delivered on Turn 1 user message).
+        return text + "\n" + role_prompt(include_dynamic=False) if role else text
 
     ctx.on("ga.agent_before", before)
     ctx.on("ga.llm_before", llm_before)

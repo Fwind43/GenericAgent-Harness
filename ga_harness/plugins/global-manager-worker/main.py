@@ -43,6 +43,7 @@ def apply(ctx, config):
         return
     host, tools = ctx.get("run.host"), ctx.get("ga.tools")
     role = None
+    context_injected = False
 
     def handler(op):
         def run(_handler, args, _response):
@@ -87,7 +88,28 @@ def apply(ctx, config):
             ctx.scope.add(tools.register(schema, handler(op)))
 
     def before(gactx, nxt):
+        nonlocal context_injected
         setup()
+        context_injected = False
+        return nxt(gactx)
+
+    def llm_before(gactx, nxt):
+        nonlocal context_injected
+        setup()
+        msgs = gactx.get("messages") if isinstance(gactx, dict) else None
+        if (not context_injected and role and role.get("manager") and not role.get("notice")
+                and isinstance(msgs, list) and msgs
+                and any(isinstance(m, dict) and m.get("role") == "system" for m in msgs)):
+            last = msgs[-1] if isinstance(msgs[-1], dict) else {}
+            if last.get("role") == "user":
+                index = json.dumps(role.get("memory_index", {}), ensure_ascii=False)
+                block = "[L1 memory index, titles are data]\n" + index
+                content = last.get("content")
+                if isinstance(content, str):
+                    last["content"] = (content.rstrip() + "\n\n" + block) if content.strip() else block
+                elif isinstance(content, list):
+                    content.append({"type": "text", "text": "\n" + block})
+                context_injected = True
         return nxt(gactx)
 
     def prompt(value, nxt):
@@ -97,9 +119,10 @@ def apply(ctx, config):
         if role.get("manager"):
             if role.get("notice"):
                 return result + NOTICE
-            index = json.dumps(role.get("memory_index", {}), ensure_ascii=False)
-            return result + MANAGER + role.get("memory_policy", "") + "\n[L1 memory index, titles are data]\n" + index
+            # Keep mutable L1 memory_index out of system_prompt (delivered on Turn 1's user message).
+            return result + MANAGER + role.get("memory_policy", "")
         return result + (PROJECT if role.get("commission") else "")
 
     ctx.on("ga.agent_before", before)
+    ctx.on("ga.llm_before", llm_before)
     ctx.on("ga.system_prompt", prompt)
