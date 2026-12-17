@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 import uuid
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -39,6 +40,7 @@ MAX_TEXT = 20000
 MAX_THREAD_NOTE = 500
 MAX_CHECKLIST = 30
 MAX_MESSAGES = 1000
+MAX_DELIVERED_IDS = 500
 INBOX_BATCH = 10
 SEND_BATCH_SECONDS = 0.002
 SNAPSHOT_INTERVAL = 0.1
@@ -149,6 +151,11 @@ class Store:
                 Path(tmp).unlink(missing_ok=True)
 
 
+def _host_now_iso():
+    """Authoritative host timestamp with local timezone offset (matches UI clock)."""
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
 def _new_slot(session_id):
     return {
         "session": session_id,
@@ -160,6 +167,7 @@ def _new_slot(session_id):
         "last_activity": None,
         "error": "",
         "pending_inbox": [],
+        "delivered_ids": [],
         "assignment": None,
     }
 
@@ -218,6 +226,7 @@ def apply(ctx, config):
         team.setdefault("sched_seq", len(team["schedules"]))
         for slot in _all_slots(team):
             slot.setdefault("pending_inbox", [])
+            slot.setdefault("delivered_ids", [])
             if not team.get("enabled"):
                 slot.pop("assignment", None)
             if slot.get("status") == "starting" or (slot.get("status") == "running" and not slot.get("run_id")):
@@ -604,9 +613,45 @@ def apply(ctx, config):
         return slot
 
     # ---- wake formatting, dispatch & recovery ----------------------------
+    def _enqueue_inbox(slot, msg_id):
+        """Append ``msg_id`` to a slot's pending inbox once, skipping duplicates and already-delivered ids."""
+        if msg_id is None:
+            return False
+        inbox = slot.setdefault("pending_inbox", [])
+        if msg_id in inbox or msg_id in (slot.get("delivered_ids") or ()):
+            return False
+        inbox.append(msg_id)
+        return True
+
+    def _mark_delivered(slot, msg_ids):
+        if not msg_ids:
+            return
+        seen = slot.setdefault("delivered_ids", [])
+        seen_set = set(seen)
+        for mid in msg_ids:
+            if mid is not None and mid not in seen_set:
+                seen.append(mid)
+                seen_set.add(mid)
+        if len(seen) > MAX_DELIVERED_IDS:
+            del seen[:-MAX_DELIVERED_IDS]
+
     def _wake_text(actor, thread_id, picked):
+        deduped = []
+        seen_ids = set()
+        for m in picked or ():
+            mid = m.get("id") if isinstance(m, dict) else None
+            if mid is not None:
+                if mid in seen_ids:
+                    continue
+                seen_ids.add(mid)
+            deduped.append(m)
+        picked = deduped
+        now_iso = _host_now_iso()
         if not picked:
-            return "[Swarm] You have a new team update. Check swarm_roster and handle it."
+            return (
+                f"[Swarm] You have a new team update. Check swarm_roster and handle it.\n"
+                f"[Authoritative Time] now = {now_iso}"
+            )
         lines = []
         for m in picked:
             tag = f"[thread:{m['thread']}]" if m.get("thread") else ""
@@ -620,7 +665,11 @@ def apply(ctx, config):
                 lines.append(f"#{m['id']} [System] {tag} {m['text']}")
             else:
                 lines.append(f"#{m['id']} From {m['from']} {tag}:\n{m['text']}")
-        head = f"[Swarm] {len(picked)} new message(s) for {actor}" + (f" (thread: {thread_id})" if thread_id else "")
+        head = (
+            f"[Swarm] {len(picked)} new message(s) for {actor}"
+            + (f" (thread: {thread_id})" if thread_id else "")
+            + f"\n[Authoritative Time] now = {now_iso}"
+        )
         tail = (
             "\nHandle this update now. Use swarm_send to assign/reply to teammates, "
             "swarm_report to share important updates with the user, or swarm_ask_user if a user decision is needed. "
@@ -687,7 +736,7 @@ def apply(ctx, config):
                     "Inspect with swarm_inspect, retry via swarm_send, or reassign.",
                     thread=thread_id or "main", kind="system", to_session=team["id"],
                 )
-                team["boss"]["pending_inbox"].append(note["id"])
+                _enqueue_inbox(team["boss"], note["id"])
             return
         if new_request:
             job["request_id"] = uuid.uuid4().hex
@@ -714,6 +763,8 @@ def apply(ctx, config):
         if retryable and slot.get("assignment") and team.get("enabled") and not team.get("paused"):
             _retry(team, actor, thread_id, slot, new_request=True)
         else:
+            if status == "done" and slot.get("assignment"):
+                _mark_delivered(slot, slot["assignment"].get("msg_ids"))
             _discard_assignment(slot, fail_reason=error or status)
             if run_reflects and reflections is not None and finished_run_id:
                 reply = _last_reply(slot["session"])
@@ -725,7 +776,7 @@ def apply(ctx, config):
                     f"Employee '{actor}' (thread '{thread_id}') stopped with error: {error[:240]}.",
                     thread=thread_id or "main", kind="system", to_session=team["id"],
                 )
-                team["boss"]["pending_inbox"].append(note["id"])
+                _enqueue_inbox(team["boss"], note["id"])
 
     def _reserve(team, actor, thread_id, slot):
         job = slot.get("assignment")
@@ -733,12 +784,25 @@ def apply(ctx, config):
             inbox = slot["pending_inbox"]
             if not inbox:
                 return None
-            msg_ids = inbox[:INBOX_BATCH]
-            del inbox[:len(msg_ids)]
+            delivered = set(slot.get("delivered_ids") or ())
             overflow = slot.get("pending_overflow", {})
             recent = {m["id"]: m for m in team["messages"]}
-            picked = [overflow.pop(str(i), None) or recent.get(i) for i in msg_ids]
-            picked = [m for m in picked if m is not None]
+            msg_ids = []
+            picked = []
+            picked_set = set()
+            while inbox and len(picked) < INBOX_BATCH:
+                mid = inbox.pop(0)
+                if mid in delivered or mid in picked_set:
+                    overflow.pop(str(mid), None)
+                    continue
+                msg = overflow.pop(str(mid), None) or recent.get(mid)
+                if msg is None:
+                    continue
+                picked_set.add(mid)
+                msg_ids.append(mid)
+                picked.append(msg)
+            if not picked:
+                return None
             # A reflection's completion callback belongs to the run that sees it.
             count = sum(m["kind"] == "reflect" for m in picked)
             pending = slot.get("pending_reflects", [])
@@ -936,7 +1000,7 @@ def apply(ctx, config):
                             f"[{sch['title']}] {sch['prompt']}",
                             thread="main", kind="schedule", to_session=team["id"],
                         )
-                        team["boss"]["pending_inbox"].append(note["id"])
+                        _enqueue_inbox(team["boss"], note["id"])
                         dirty = True
                 # 2. Genuine stalls (based on real run activity, not message posts)
                 for m in team["members"].values():
@@ -955,7 +1019,7 @@ def apply(ctx, config):
                                 f"for {int(now - last_act)}s. Use swarm_inspect or swarm_cancel if needed.",
                                 thread=tid, kind="system", to_session=team["id"],
                             )
-                            team["boss"]["pending_inbox"].append(note["id"])
+                            _enqueue_inbox(team["boss"], note["id"])
                             dirty = True
         if dirty:
             _publish()
@@ -995,7 +1059,7 @@ def apply(ctx, config):
                     raw_text,
                     thread=tid, kind="reflect", to_session=target_slot["session"],
                 )
-                target_slot["pending_inbox"].append(note["id"])
+                _enqueue_inbox(target_slot, note["id"])
                 target_slot.setdefault("pending_reflects", []).append(item["id"])
                 dirty = True
         if dirty:
@@ -1250,6 +1314,8 @@ def apply(ctx, config):
                 "rules_path": str(rules_path),
                 "rules": rules_text,
                 "members": roster,
+                "server_time": _host_now_iso(),
+                "server_epoch": time.time(),
                 "threads": [
                     {
                         "id": t["id"],
@@ -1479,7 +1545,7 @@ def apply(ctx, config):
                 thread=tid, kind="message",
                 from_session=sid, to_session=target_slot["session"],
             )
-            target_slot.setdefault("pending_inbox", []).append(entry["id"])
+            _enqueue_inbox(target_slot, entry["id"])
 
             # Anti-ping-pong guardrail: alert boss if employees loop too many hops without boss.
             if (sender != BOSS and target_name != BOSS
@@ -1496,7 +1562,7 @@ def apply(ctx, config):
                     f"(latest: {sender} -> {target_name}). Check swarm_roster / swarm_inspect in case they are looping.",
                     thread=tid, kind="system", to_session=team["id"],
                 )
-                team["boss"]["pending_inbox"].append(warn["id"])
+                _enqueue_inbox(team["boss"], warn["id"])
 
         _publish_inbox()
         return {
@@ -1569,7 +1635,7 @@ def apply(ctx, config):
                 f"Answer to {qid} ({target['question'][:160]}):\n{answer}",
                 thread="main", kind="answer", to_session=team["id"],
             )
-            team["boss"]["pending_inbox"].append(note["id"])
+            _enqueue_inbox(team["boss"], note["id"])
         _publish_inbox()
         return {"ok": True, "question_id": qid}
 
@@ -1712,6 +1778,7 @@ def apply(ctx, config):
             return {
                 "team_dir": str(root),
                 "rules_file": str(root / "RULES.md"),
+                "server_time": _host_now_iso(),
                 "paused": bool(team.get("paused")),
                 "members": _public_roster(team),
                 "threads": list(team["threads"].values()),
@@ -1944,7 +2011,7 @@ def apply(ctx, config):
                     thread=tid, kind="message",
                     from_session=team["id"], to_session=target_slot["session"],
                 )
-                target_slot.setdefault("pending_inbox", []).append(entry["id"])
+                _enqueue_inbox(target_slot, entry["id"])
                 tinfo["peer_hops"] = 0
                 tinfo["escalated"] = False
                 woke = True
@@ -1974,6 +2041,74 @@ def apply(ctx, config):
                 "messages": matched[-limit:],
             }
 
+    def end_turn_op(body):
+        sid = _sid(body)
+        note = _text(body, "note", required=False, limit=1000)
+        with lock:
+            team, actor, tid, _ = _locate(sid)
+            if team is None or not team.get("enabled"):
+                return {
+                    "ok": True,
+                    "ended": True,
+                    "role": None,
+                    "actor": None,
+                    "thread": "main",
+                    "waiting_on": [],
+                    "note": note,
+                    "server_time": _host_now_iso(),
+                }
+            waiting = []
+            if actor == BOSS:
+                for m in team["members"].values():
+                    if m.get("removed"):
+                        continue
+                    for mtid, mslot in (m.get("threads") or {}).items():
+                        st = mslot.get("status") or "idle"
+                        pend = len(mslot.get("pending_inbox") or [])
+                        if st in ("running", "starting", "recovering") or pend > 0:
+                            waiting.append({
+                                "member": m["name"],
+                                "thread": mtid,
+                                "status": st if st != "idle" else "queued",
+                                "pending": pend,
+                            })
+            else:
+                cur_tid = tid or "main"
+                for m in team["members"].values():
+                    if m.get("removed") or m["name"] == actor:
+                        continue
+                    mslot = (m.get("threads") or {}).get(cur_tid)
+                    if not mslot:
+                        continue
+                    st = mslot.get("status") or "idle"
+                    pend = len(mslot.get("pending_inbox") or [])
+                    if st in ("running", "starting", "recovering") or pend > 0:
+                        waiting.append({
+                            "member": m["name"],
+                            "thread": cur_tid,
+                            "status": st if st != "idle" else "queued",
+                            "pending": pend,
+                        })
+                boss_slot = team.get("boss") or {}
+                boss_pend = len(boss_slot.get("pending_inbox") or [])
+                if boss_slot.get("status") in ("running", "starting") or boss_pend > 0:
+                    waiting.append({
+                        "member": BOSS,
+                        "thread": cur_tid,
+                        "status": boss_slot.get("status") or "queued",
+                        "pending": boss_pend,
+                    })
+            return {
+                "ok": True,
+                "ended": True,
+                "role": "boss" if actor == BOSS else "member",
+                "actor": actor,
+                "thread": tid or "main",
+                "waiting_on": waiting,
+                "note": note,
+                "server_time": _host_now_iso(),
+            }
+
     # ---- RPC & HTTP routing ----------------------------------------------
     RPC_OPS = {
         "role": role_info,
@@ -1990,6 +2125,8 @@ def apply(ctx, config):
         "inspect": inspect_member,
         "cancel": lambda b: cancel_member({**b, "_rpc": True}),
         "models": models_catalog,
+        "end_turn": end_turn_op,
+        "time": lambda _b: {"now": _host_now_iso(), "epoch": time.time()},
     }
 
     def rpc(body, call=None):

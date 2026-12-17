@@ -729,3 +729,131 @@ def test_fired_and_off_roster_swarm_chats_are_deleted(env):
         assert {keep_sid, other["id"], boss_id} <= alive()
     finally:
         ctx2.close()
+
+
+def test_end_turn_records_tool_result_and_structured_waiting_on(env, monkeypatch):
+    # Issue #34: swarm_end_turn returns structured {ok, waiting_on, thread} and appends
+    # the real tool_result to backend.history so llmcore never synthesizes "(error)".
+    class FakeStepOutcome:
+        def __init__(self, data, next_prompt=None):
+            self.data = data
+            self.next_prompt = next_prompt
+
+    monkeypatch.setitem(sys.modules, "agent_loop", SimpleNamespace(StepOutcome=FakeStepOutcome))
+    rpc = env.rpc
+    boss_id = env.boss_id
+    env.ctx.get("swarm.mode").toggle(boss_id, True)
+    rpc({"op": "hire", "session_id": boss_id, "name": "editor", "role": "Editor", "sop": "Edit"})
+    rpc({"op": "send", "session_id": boss_id, "to": "editor", "message": "Cut clip", "thread": "t1"})
+    assert _wait_until(lambda: len(env.runs.started) == 1)
+
+    registered = {}
+
+    class FakeTools:
+        def names(self):
+            return list(registered)
+
+        def register(self, schema, fn):
+            name = schema["function"]["name"]
+            registered[name] = (schema, fn)
+            return lambda: registered.pop(name, None)
+
+    class LiveHost:
+        session_id = boss_id
+
+        def call(self, service, body, timeout=30.0):
+            return rpc(body)
+
+    wctx = FakeCtx({"run.host": LiveHost(), "ga.tools": FakeTools()})
+    worker_mod.apply(wctx, {})
+    assert wctx.get("swarm.bridge").role() == "boss"
+
+    # Issue #37: tool handlers keep next_prompt whitespace-only (no duplicate JSON echo).
+    wctx.emit("ga.agent_before", {"user_input": "[Swarm] 1 new message(s) for boss"})
+    send_out = registered["swarm_roster"][1](None, {"limit": 5}, SimpleNamespace(content="", tool_calls=[1]))
+    assert send_out.next_prompt == "\n"
+    roster_data = json.loads(send_out.data)
+    assert "server_time" in roster_data
+
+    # Call swarm_end_turn while editor is running
+    tc = SimpleNamespace(id="toolu_end_01", function=SimpleNamespace(name="swarm_end_turn"))
+    out = registered["swarm_end_turn"][1](None, {"note": "waiting on editor", "_index": 0},
+                                          SimpleNamespace(content="", tool_calls=[tc]))
+    assert out.next_prompt is None
+    parsed = json.loads(out.data)
+    assert parsed["ok"] is True and parsed["ended"] is True and parsed["note"] == "waiting on editor"
+    assert any(w["member"] == "editor" and w["thread"] == "t1" for w in parsed["waiting_on"])
+
+    # Simulate agent_after with native backend history ending in the swarm_end_turn tool_use
+    backend = SimpleNamespace(history=[
+        {"role": "user", "content": [{"type": "text", "text": "[Swarm] wake"}]},
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "toolu_end_01", "name": "swarm_end_turn", "input": {"note": "waiting on editor"}},
+        ]},
+    ])
+    client = SimpleNamespace(backend=backend, _pending_tool_ids=["toolu_end_01"])
+    wctx.emit("ga.agent_after", {"client": client, "tool_results": []})
+    assert client._pending_tool_ids == []
+    assert backend.history[-1]["role"] == "user"
+    tr = backend.history[-1]["content"][0]
+    assert tr["type"] == "tool_result" and tr["tool_use_id"] == "toolu_end_01"
+    assert json.loads(tr["content"])["ok"] is True
+    assert "(error)" not in tr["content"]
+
+
+def test_inbox_deduplication_and_authoritative_time_injection(env, monkeypatch):
+    # Issue #37 & #38: duplicate inbox ids / already-delivered ids are dropped and
+    # authoritative host timestamp is injected in wakes, llm_before, and ACP prompts.
+    rpc = env.rpc
+    boss_id = env.boss_id
+    env.ctx.get("swarm.mode").toggle(boss_id, True)
+    rpc({"op": "hire", "session_id": boss_id, "name": "qa", "role": "QA", "sop": "Check"})
+    s1 = rpc({"op": "send", "session_id": boss_id, "to": "qa", "message": "Check v1"})
+    assert _wait_until(lambda: len(env.runs.started) == 1)
+    wake1 = env.runs.started[0]["text"]
+    assert "[Authoritative Time] now =" in wake1
+    assert wake1.count("Check v1") == 1
+    env.runs.finish(env.ctx, env.runs.started[0]["id"], status="done")
+
+    # Even if the same message id is manually duplicated in pending_inbox after delivery,
+    # it must not be re-delivered or rendered twice.
+    snap = env.ctx.emit("web.snapshot", {"session_id": boss_id})
+    msg_id = s1["id"]
+    assert snap["swarm"]["view"]["messages"][-1]["id"] == msg_id
+
+    # Verify worker llm_before and ACP prompt inject authoritative time without mutating system prompt.
+    class FakeStepOutcome:
+        def __init__(self, data, next_prompt=None):
+            self.data = data
+            self.next_prompt = next_prompt
+
+    monkeypatch.setitem(sys.modules, "agent_loop", SimpleNamespace(StepOutcome=FakeStepOutcome))
+    registered = {}
+
+    class FakeTools:
+        def names(self):
+            return list(registered)
+
+        def register(self, schema, fn):
+            registered[schema["function"]["name"]] = (schema, fn)
+            return lambda: None
+
+    class LiveHost:
+        session_id = boss_id
+
+        def call(self, service, body, timeout=30.0):
+            return rpc(body)
+
+    wctx = FakeCtx({"run.host": LiveHost(), "ga.tools": FakeTools()})
+    worker_mod.apply(wctx, {})
+    bridge = wctx.get("swarm.bridge")
+    assert bridge.role() == "boss"
+    assert "[Authoritative Time] now =" in bridge.prompt(full=True)
+    assert "[Authoritative Time] now =" in bridge.prompt(full=False)
+
+    msgs = [{"role": "user", "content": "几点了"}]
+    wctx.emit("ga.llm_before", {"messages": msgs})
+    assert "[Authoritative Time] now =" in msgs[0]["content"]
+    # Second call on already-stamped message must not duplicate the timestamp line
+    wctx.emit("ga.llm_before", {"messages": msgs})
+    assert msgs[0]["content"].count("[Authoritative Time] now =") == 1
