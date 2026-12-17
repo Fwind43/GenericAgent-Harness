@@ -1,8 +1,8 @@
 name = "project-memory"
 category = "extension"
 entry = "main:apply"
-description = "Layered project memory: a per-project memory/ directory (L0 policy, L1 index, L2 facts, L3 topics). Consistent with global memory, only the L1 index and file paths are injected by default; L2/L3 and official project_memory.md are read on demand (set facts_limit / legacy_limit > 0 to pre-inject excerpts). Replaces the official project_mode injection while enabled; project_memory.md is kept as a read-only source."
-description_zh = "分层项目记忆：每个项目一个 memory/ 目录（L0 规范 / L1 索引 / L2 事实 / L3 专题）。与全局记忆保持一致，默认只向系统提示注入 L1 索引与文件路径，L2/L3 与官方 project_memory.md 按需读取（如需预注入摘录，可将 facts_limit / legacy_limit 设为正数）。启用时替代官方 project_mode 的注入，其钩子在本插件启用期间被摘除；project_memory.md 保留为只读来源。"
+description = "Layered project memory: a per-project memory/ directory (L1 index, L2 facts, L3 topics) sharing GA's global L0 meta-SOP. Consistent with global memory, only the L1 index and file paths are injected by default; L2/L3 and official project_memory.md are read on demand (set facts_limit / legacy_limit > 0 to pre-inject excerpts). Replaces the official project_mode injection while enabled; project_memory.md is kept as a read-only source."
+description_zh = "分层项目记忆：每个项目一个 memory/ 目录（L1 索引 / L2 事实 / L3 专题），共用 GA 全局 L0 规范。与全局记忆保持一致，默认只向系统提示注入 L1 索引与文件路径，L2/L3 与官方 project_memory.md 按需读取（如需预注入摘录，可将 facts_limit / legacy_limit 设为正数）。启用时替代官方 project_mode 的注入，其钩子在本插件启用期间被摘除；project_memory.md 保留为只读来源。"
 inject = ["ga.hooks"]
 provides = ["project.memory"]
 

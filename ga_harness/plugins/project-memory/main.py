@@ -1,19 +1,20 @@
-"""project-memory: layered project memory (L0 policy / L1 index / L2 facts / L3 topics).
+"""project-memory: layered project memory (shared global L0 / project L1-L3).
 
 Activation follows GA's official ``plugins/project_mode``: the active project is
 ``agent._ga_project_mode_name`` (set per request by workspace-store, both in the
 host and in isolated run workers).  For that project this plugin
 
-* seeds ``<GA>/temp/projects/<name>/memory/`` with L0 ``memory_management_sop.md``,
-  L1 ``project_mem_insight.txt`` and L2 ``project_mem.txt`` (create-only, never
-  overwriting existing knowledge), and
+* seeds ``<GA>/temp/projects/<name>/memory/`` with L1 ``project_mem_insight.txt``
+  and L2 ``project_mem.txt`` (create-only, never overwriting existing knowledge;
+  L0 follows GA's shared global ``<GA>/memory/memory_management_sop.md`` rather
+  than duplicating a per-project copy), and
 * appends a ``[project memory]`` block whenever GA passes a ``role="system"``
-  message (turn 1 of each run): identity, layer rules, L1 in full and paths to
-  L0/L2/L3 and the official ``project_memory.md``. Consistent with global
-  memory, L2 and ``project_memory.md`` are read on demand by default (optional
-  excerpts are only pre-injected when ``facts_limit`` / ``legacy_limit`` > 0).
-  Later turns omit the system message so GA's ``backend.system`` stays intact
-  and prompt-cacheable.
+  message (turn 1 of each run): identity, shared global L0 path, project L1 in
+  full and paths to project L2/L3 and the official ``project_memory.md``.
+  Consistent with global memory, L2 and ``project_memory.md`` are read on demand
+  by default (optional excerpts are only pre-injected when ``facts_limit`` /
+  ``legacy_limit`` > 0). Later turns omit the system message so GA's
+  ``backend.system`` stays intact and prompt-cacheable.
 
 The block is delimited, so it is replaced rather than duplicated on each call and
 coexists with other system-prompt plugins regardless of hook order.  GA's own
@@ -29,22 +30,23 @@ BEGIN = "[project memory]"
 END = "[/project memory]"
 _BLOCK = re.compile(r"\n*" + re.escape(BEGIN) + r".*?" + re.escape(END) + r"\n?", re.S)
 
-POLICY = (
-    '# Project Memory Management\n'
-    'Before any memory write, read this SOP. Use file tools and small patches; never overwrite existing knowledge.\n'
-    'Only retain action-verified, durable project knowledge. No guesses, transient state, logs, transcripts, secrets or common knowledge.\n'
-    'L1: project_mem_insight.txt is a minimal index, at most 30 lines, preferably below 1000 tokens.\n'
-    'Use frequent scenario -> L2 section/SOP mappings, a low-frequency filename list, and RULES for one-line red lines and recurring pitfalls.\n'
-    'No how-to, explanations or technical details in L1. Self-explanatory filenames need no description; parentheses only hold short scenario triggers.\n'
-    'L2: project_mem.txt holds verified project facts under ## [SECTION]. L3: topic SOP .md and reusable .py files live in this memory directory. No L4.\n'
-    'New L2/L3 scenarios default to low-frequency L1 pointers; remove pointers when deleting topics. Value-only updates need no L1 edit unless navigation changes.\n'
-    'Keep valuable knowledge when compressing or relocating; move detail out of L1 rather than deleting it. Do not mechanically truncate old L1.\n'
-    'Retired l1.md/l2.md/l3/ must not be retained or referenced as sources after knowledge is migrated to canonical files.\n'
-    'Project memory supplements global memory; never change global memory or official project_memory.md as part of migration.\n'
-)
-INDEX = '# [Project Memory Insight]\nL0: memory_management_sop.md\nL2: project_mem.txt\nL3:\n[RULES]\n'
-SEEDS = (("project_mem_insight.txt", INDEX), ("project_mem.txt", "# [Project Facts]\n"),
-         ("memory_management_sop.md", POLICY))
+INDEX = '# [Project Memory Insight]\nL2: project_mem.txt\nL3:\n[RULES]\n'
+SEEDS = (("project_mem_insight.txt", INDEX), ("project_mem.txt", "# [Project Facts]\n"))
+
+
+def ga_root(hooks) -> Path:
+    try:
+        from plugins import project_mode
+        root = getattr(project_mode, "_PROJECT_ROOT", None)
+        if root:
+            return Path(root)
+    except Exception:
+        pass
+    return Path(hooks.__file__).resolve().parents[1]
+
+
+def global_l0_path(hooks) -> Path:
+    return ga_root(hooks) / "memory" / "memory_management_sop.md"
 
 
 def project_dir(hooks, name):
@@ -53,7 +55,7 @@ def project_dir(hooks, name):
         from plugins import project_mode
         return Path(project_mode._project_dir(name))
     except Exception:
-        return Path(hooks.__file__).resolve().parents[1] / "temp" / "projects" / name
+        return ga_root(hooks) / "temp" / "projects" / name
 
 
 def seed(workspace: Path) -> Path:
@@ -94,12 +96,20 @@ def _limit(config, key: str, default: int = 0) -> int:
     return max(0, int(raw))
 
 
-def build(name: str, workspace: Path, memory: Path, facts_limit: int = 0, legacy_limit: int = 0) -> str:
+def build(
+    name: str,
+    workspace: Path,
+    memory: Path,
+    facts_limit: int = 0,
+    legacy_limit: int = 0,
+    global_l0: Path | None = None,
+) -> str:
     try:
         l1 = (memory / "project_mem_insight.txt").read_text(encoding="utf-8")
     except (OSError, UnicodeError) as exc:
         l1 = "[Project L1 unavailable: %s]" % exc
     official = workspace / "project_memory.md"
+    l0 = str(global_l0) if global_l0 is not None else "../memory/memory_management_sop.md"
     parts = [
         BEGIN + "\nCurrent project: " + name,
         "Project workspace: " + str(workspace),
@@ -110,15 +120,12 @@ def build(name: str, workspace: Path, memory: Path, facts_limit: int = 0, legacy
         "Before answering questions about earlier work, consult L1 and read relevant L2/L3 files on demand. "
         "Missing or partial memory does not mean no work was done. Never invent unsaved history.",
         "Memory directory: " + str(memory),
-        "L0: memory_management_sop.md; L1: project_mem_insight.txt; "
-        "L2: project_mem.txt; L3: topic SOP .md/.py files in this directory. No L4. "
-        "Before writing memory, read L0. L1 is a minimal two-tier scenario index plus RULES, "
-        "at most 30 lines, preferably below 1000 tokens. Use only small file patches for L1, "
-        "never overwrite or code execution. No how-to, technical detail, logs or secrets. "
-        "Keep only action-verified durable knowledge. New/deleted L2/L3 topics require matching "
-        "L1 pointers; value changes without navigation changes do not. Read L2/L3 on demand. "
-        "Retired l1.md/l2.md/l3/ must not be retained as sources after migration. "
-        "Project rules supplement, not replace, global rules; preserve official project storage.",
+        "L0 (shared global meta-SOP; read before writing any project memory): " + l0,
+        "Project layers: L1: project_mem_insight.txt; L2: project_mem.txt; "
+        "L3: topic SOP .md/.py files in this memory directory. No L4. "
+        "Follow the shared global L0 rules for all project memory writes (patch only, never overwrite or code_run); "
+        "project memory supplements, not replaces, global memory. Read L2/L3 on demand. "
+        "Preserve official project storage.",
         "Official memory source (preserve the original; read and distill relevant "
         "knowledge into L1-L3 as needed): " + str(official),
         "[Project L1]\n" + l1,
@@ -209,7 +216,14 @@ def apply(ctx, config):
             if name:
                 try:
                     workspace = project_dir(hooks, name)
-                    text = build(name, workspace, seed(workspace), facts_limit, legacy_limit)
+                    text = build(
+                        name,
+                        workspace,
+                        seed(workspace),
+                        facts_limit,
+                        legacy_limit,
+                        global_l0=global_l0_path(hooks),
+                    )
                 except OSError as exc:
                     text = BEGIN + "\n[Project memory unavailable for %s: %s]\n" % (name, exc) + END
             apply_block(messages, text)

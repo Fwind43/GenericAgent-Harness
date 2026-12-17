@@ -60,7 +60,7 @@ CLI 默认把配置、插件设置、上传文件和聊天记录放在 `~/.ga-ha
 | `ga-file-changes` | 记录每次任务中 Agent 通过 `file_write` / `file_patch` 成功修改的文件，任务结束时在对话中列出（`+` 新建、`~` 修改），每个文件可展开查看本次任务的改动差异（二进制或超过 1 MiB 的文件只列文件名；`max_diff_lines = 0` 关闭差异）；`code_run` 脚本间接改动的文件不计 |
 | `session-store` | 独立的会话持久化插件；保存对话和 GA 上下文，供前端切换、恢复会话 |
 | `workspace-store` | 会话绑定的工作目录与项目（项目记忆复用 GA 官方 project_mode） |
-| `project-memory` | 分层项目记忆（L0 规范 / L1 索引 / L2 事实 / L3 专题）：与全局记忆一致，默认仅向系统提示注入 L1 索引与文件路径，L2/L3 与官方 `project_memory.md` 按需读取（官方 `project_memory.md` 保留为只读来源） |
+| `project-memory` | 分层项目记忆（共用 GA 全局 L0 规范，项目内维护 L1 索引 / L2 事实 / L3 专题）：与全局记忆一致，默认仅向系统提示注入 L1 索引与文件路径，L2/L3 与官方 `project_memory.md` 按需读取（官方 `project_memory.md` 保留为只读来源） |
 | `model-store` | 独立的运行时模型目录、切换和文件配置管理；接口不返回 API 密钥 |
 | `run-store` | Web 模式的持久化任务记录与独立 worker 进程；同一会话只允许一个活动任务，不同会话可并行 |
 | `plugin-manager` | 独立的插件目录、依赖检查与配置持久化；网页保存的修改在下次启动生效 |

@@ -1268,8 +1268,8 @@ def memory_context(ctx, root=None, tools=False, disabled_tools=(), plugin_tools=
     if project:
         pmem = root / 'temp' / 'projects' / project / 'memory'
         if pmem.is_dir():
-            parts.append(f'\n[Project memory: {project}] Project rules supplement global ones.'
-                         f'\n- L0: {pmem / "memory_management_sop.md"}\n- L2: {pmem / "project_mem.txt"}'
+            parts.append(f'\n[Project memory: {project}] Project rules supplement global ones; follow the shared global L0 above (no L4).'
+                         f'\n- L2: {pmem / "project_mem.txt"}'
                          f'\n- L3: {pmem}/*.md and *.py')
             pinsight = read_limited(pmem / 'project_mem_insight.txt', MEMORY_L1_LIMIT // 2)
             if pinsight:

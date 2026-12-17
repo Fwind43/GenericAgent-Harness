@@ -178,10 +178,14 @@ def test_default_and_zero_limits_inject_only_l1_like_global_memory(tmp_path):
         assert "[Project L1]" in sys_text
         assert "demo-index" in sys_text
         assert "L2: project_mem.txt" in sys_text
+        assert str(fake_ga_root / "memory" / "memory_management_sop.md") in sys_text
         assert "[Saved project facts" not in sys_text
         assert "SECRET_L2_BODY_SHOULD_NOT_BE_INJECTED" not in sys_text
         assert "[Legacy project history" not in sys_text
         assert "LEGACY_HISTORY_SHOULD_NOT_BE_INJECTED" not in sys_text
+
+    # seed() does not duplicate a per-project L0 copy.
+    assert not (memory / "memory_management_sop.md").exists()
 
     # Positive limits still pre-inject bounded excerpts when explicitly configured.
     ctx = _FakeCtx(fake_hooks)
@@ -195,3 +199,26 @@ def test_default_and_zero_limits_inject_only_l1_like_global_memory(tmp_path):
     assert "[Legacy project history \u2014 read-only source]" in sys_text
     assert "LEGACY_HISTO" in sys_text
     assert "LEGACY_HISTORY_SHOULD_NOT_BE_INJECTED" not in sys_text
+
+
+def test_acp_agents_project_memory_reuses_global_l0(tmp_path):
+    path = Path(__file__).resolve().parents[1] / "ga_harness" / "plugins" / "acp-agents" / "main.py"
+    spec = importlib.util.spec_from_file_location("gah_test_acp_agents_l0", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    gmem = tmp_path / "memory"
+    gmem.mkdir(parents=True)
+    (gmem / "global_mem_insight.txt").write_text("# [Global]\n", encoding="utf-8")
+    pmem = tmp_path / "temp" / "projects" / "demo" / "memory"
+    pmem.mkdir(parents=True)
+    (pmem / "project_mem_insight.txt").write_text("# [Project]\n", encoding="utf-8")
+
+    raw = agent()
+    raw._ga_project_mode_name = "demo"
+    ctx = NS(has=lambda k: k == "ga.agent", get=lambda k: raw if k == "ga.agent" else None)
+
+    out = mod.memory_context(ctx, root=tmp_path)
+    assert str(gmem / "memory_management_sop.md") in out
+    assert str(pmem / "memory_management_sop.md") not in out
+    assert "follow the shared global L0 above" in out
