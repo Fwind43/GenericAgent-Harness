@@ -172,14 +172,34 @@ def test_timeout_keeps_scope_until_queue_drained(tmp_path):
     sessions.change("new")
 
 
-def test_injection_without_system_is_idempotent(tmp_path):
+def test_injection_skips_turn_without_system_message(tmp_path):
     raw, _, ws = setup(tmp_path)
-    g = dict(handler=NS(parent=raw), messages=[{"role": "user", "content": "hi"}])
+    turn2_messages = [{"role": "user", "content": "next turn", "tool_results": [{"tool_use_id": "1", "content": "ok"}]}]
+    g = dict(handler=NS(parent=raw), messages=turn2_messages)
     def run(_):
         for _ in range(3):
             ws.inject(g, lambda value: value)
     ws.request({}, run)
-    assert g["messages"][0]["content"].count("[Harness execution context]") == 1
+    assert g["messages"] == [{"role": "user", "content": "next turn", "tool_results": [{"tool_use_id": "1", "content": "ok"}]}]
+
+
+def test_injection_preserves_trailing_blocks_on_reinject(tmp_path):
+    raw, _, ws = setup(tmp_path)
+    project(ws, tmp_path)
+    g = dict(
+        handler=NS(parent=raw),
+        messages=[{"role": "system", "content": "base prompt\ncwd = old (./)"}],
+    )
+    def run(_):
+        ws.inject(g, lambda value: value)
+        g["messages"][0]["content"] += "\n\n[project memory]\ncwd = keep-me\n[/project memory]"
+        ws.inject(g, lambda value: value)
+    ws.request({}, run)
+    text = g["messages"][0]["content"]
+    assert text.count("[Harness execution context]") == 1
+    assert "[project memory]\ncwd = keep-me\n[/project memory]" in text
+    assert "base prompt" in text
+    assert "cwd = old" not in text
 
 
 def test_enter_binds_empty_conversation_or_opens_new(tmp_path):

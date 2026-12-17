@@ -7,9 +7,11 @@ host and in isolated run workers).  For that project this plugin
 * seeds ``<GA>/temp/projects/<name>/memory/`` with L0 ``memory_management_sop.md``,
   L1 ``project_mem_insight.txt`` and L2 ``project_mem.txt`` (create-only, never
   overwriting existing knowledge), and
-* appends a ``[project memory]`` block to the system message on every LLM
-  call: identity, layer rules, L1 in full, an L2 excerpt and an excerpt of the
-  official ``project_memory.md`` as a read-only legacy source.
+* appends a ``[project memory]`` block whenever GA passes a ``role="system"``
+  message (turn 1 of each run): identity, layer rules, L1 in full, an L2 excerpt
+  and an excerpt of the official ``project_memory.md`` as a read-only legacy
+  source. Later turns omit the system message so GA's ``backend.system`` stays
+  intact and prompt-cacheable.
 
 The block is delimited, so it is replaced rather than duplicated on each call and
 coexists with other system-prompt plugins regardless of hook order.  GA's own
@@ -118,11 +120,14 @@ def build(name: str, workspace: Path, memory: Path, facts_limit: int, legacy_lim
 
 
 def apply_block(messages, text):
-    """Replace (or remove, when text is None) this plugin's block in the system message."""
+    """Replace (or remove, when text is None) this plugin's block in an existing system message.
+
+    GA only carries a ``role="system"`` entry on turn 1; later turns omit it so
+    ``NativeToolClient`` keeps ``backend.system`` intact. Never insert a bare system
+    message when none is present, or it would overwrite GA's base prompt and bust caching.
+    """
     index = next((i for i, m in enumerate(messages) if isinstance(m, dict) and m.get("role") == "system"), None)
     if index is None:
-        if text:
-            messages.insert(0, {"role": "system", "content": text})
         return
     message = messages[index]
     content = message.get("content")
@@ -185,6 +190,8 @@ def apply(ctx, config):
         handler = g.get("handler")
         agent = getattr(handler, "parent", None)
         if isinstance(messages, list) and agent is not None:
+            if not any(isinstance(m, dict) and m.get("role") == "system" for m in messages):
+                return nxt(g)
             name = getattr(agent, "_ga_project_mode_name", None)
             text = None
             if name:

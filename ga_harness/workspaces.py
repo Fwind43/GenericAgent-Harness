@@ -12,6 +12,13 @@ import threading
 import time
 import uuid
 
+_HARNESS_CONTEXT_BLOCK = re.compile(
+    r"(?:^|\n)\[Harness execution context\]\n"
+    r"Actual tool working directory \(cwd\): [^\n]*\n"
+    r"This overrides any default cwd above\.[^\n]*\n"
+    r"(?:No project is selected\.[^\n]*\n)?"
+)
+
 
 class Workspaces:
     def __init__(self, sessions, default_workspace, projects_root=None):
@@ -336,10 +343,13 @@ class Workspaces:
         return nxt(g)
 
     def inject(self, g, nxt):
-        """Reassert the pinned scope at every LLM call, without modifying user text.
+        """Inject the pinned scope into GA's system message without overwriting it on Turn 2+.
 
-        GA replaces messages after each tool turn. A fresh system block also lets
-        providers that keep their own history update the system context reliably.
+        GA sends the full system message on turn 1 and replaces ``messages`` with only
+        the new user/tool_results turn afterwards; ``NativeToolClient`` keeps
+        ``backend.system`` from turn 1 unless a later call includes a ``role="system"``
+        entry. Inserting a synthetic system message when none is present would wipe out
+        GA's base prompt and bust prompt caching.
         """
         handler = g.get("handler")
         if handler is not None and getattr(handler, "parent", None) is self.sessions.agent and self.active:
@@ -352,11 +362,9 @@ class Workspaces:
             if not project:
                 text += "No project is selected. Do not use any project's memory.\n"
             messages = g.get("messages", [])
-            system = next((m for m in messages if m.get("role") == "system"), None)
-            if system is None:
-                messages.insert(0, {"role": "system", "content": text})
-            elif isinstance(system.get("content"), str):
-                original = re.split(r"(?:^|\n)\[Harness execution context\]", system["content"], maxsplit=1)[0]
-                original = re.sub(r"(?m)^cwd = .*?$", "cwd = " + context["workspace"].replace("\\", "\\\\") + " (./)", original)
-                system["content"] = original + "\n" + text
+            system = next((m for m in messages if isinstance(m, dict) and m.get("role") == "system"), None)
+            if system is not None and isinstance(system.get("content"), str):
+                original = _HARNESS_CONTEXT_BLOCK.sub("", system["content"]).rstrip("\n")
+                original = re.sub(r"(?m)^cwd = .*?$", "cwd = " + context["workspace"].replace("\\", "\\\\") + " (./)", original, count=1)
+                system["content"] = (original + "\n" + text) if original else text
         return nxt(g)
