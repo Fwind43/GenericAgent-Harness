@@ -129,14 +129,11 @@ def test_running_task_queues_message_with_image(queue_app):
         page.add_init_script("localStorage.setItem('gah-lang', 'zh');")
         try:
             page.goto(base, wait_until="domcontentloaded")
-            page.locator(".gah-attach-btn").wait_for(timeout=10000)
-            page.wait_for_function("() => window.__GAH_PLUGIN_HOST__ || document.querySelector('#form #input')")
+            # The composer mounts before the initial snapshot. Wait for the active
+            # session so the first draft isn't written under the empty session id.
+            page.locator(".gah-chat-head .session-title").wait_for(state="attached", timeout=10000)
             send = page.locator("#send")
-            for _ in range(20):
-                page.locator("#input").fill("hold")
-                if send.is_enabled():
-                    break
-                page.wait_for_timeout(250)
+            page.locator("#input").fill("hold")
             send.click()
             assert agent.busy.wait(5)
             page.wait_for_function("() => document.body.innerText.includes('hold')")
@@ -176,11 +173,32 @@ def test_live_composer_steers_current_run(queue_app, monkeypatch):
     live = load()
     runs = qctx.get("runs")
     pushed = []
+    first_pending, acknowledge = threading.Event(), threading.Event()
 
     def push(run_id, topic, data):
         pushed.append((run_id, topic, data))
-        return True
+        if data["text"] == "打开第二个文件":
+            first_pending.set()
+            return acknowledge.wait(10)
+        return data["text"] != "这条发送失败"
 
+    # Exercise the parallel host contract: an idle Live toggle is followed by
+    # a run.started delta, not a new snapshot with plugin-specific fields.
+    def start(task, *, session_id, **kwargs):
+        assert not agent.busy.is_set()
+        agent.calls.append(task)
+        agent.busy.set()
+        run = {**runs.active_for(session_id), "status": "running", "seq": 1}
+        fe.broadcast("run.started", {"session_id": session_id, "run_id": run["id"], "run": run,
+                                     "seq": 1, "messages": [{"role": "user", "text": task, "status": "done"},
+                                                             {"role": "assistant", "run_id": run["id"],
+                                                              "text": "", "status": "running"}]})
+        return run
+
+    monkeypatch.setattr(fe, "runs", runs)
+    monkeypatch.setattr(runs, "start", start, raising=False)
+    monkeypatch.setattr(runs, "listing", lambda: [], raising=False)
+    monkeypatch.setattr(runs, "live_snapshot", lambda *a, **kw: None, raising=False)
     monkeypatch.setattr(runs, "push", push)
     monkeypatch.setattr(runs, "register_rpc", lambda name, fn: lambda: None, raising=False)
     monkeypatch.setattr(live, "_model_choices", lambda: [])
@@ -207,10 +225,34 @@ def test_live_composer_steers_current_run(queue_app, monkeypatch):
             page.wait_for_function("() => document.body.innerText.includes('hold')")
             composer.fill("打开第二个文件")
             send.click()
-            pw.expect(composer).to_have_value("")
-            pw.expect(page.locator(".gah-queue-item")).to_contain_text("引导中")
-            item, = fe.snapshot()["queue"]
-            assert pushed == [("run-1", "steer", {"id": item["id"], "text": "打开第二个文件"})]
+            assert first_pending.wait(3)
+            rows = page.locator(".gah-queue-item")
+            pw.expect(composer).to_have_value("", timeout=2000)
+            pw.expect(rows).to_contain_text("发送中")
+            # The first POST still has no reply. A second submission must clear
+            # immediately too, without overtaking the first or locking a draft.
+            composer.fill("改选第三个")
+            composer.press("Enter")
+            pw.expect(composer).to_have_value("", timeout=2000)
+            pw.expect(rows).to_contain_text(["打开第二个文件", "改选第三个"])
+            assert len(pushed) == 1
+            acknowledge.set()
+            pw.expect(rows).to_have_count(2)
+            pw.expect(rows).to_contain_text(["引导中", "引导中"])
+            items = fe.snapshot()["queue"]
+            assert [item["text"] for item in items] == ["打开第二个文件", "改选第三个"]
+            assert pushed == [("run-1", "steer", {"id": item["id"], "text": item["text"]}) for item in items]
+
+            composer.fill("这条发送失败")
+            send.click()
+            composer.fill("新草稿")
+            failed = rows.filter(has_text="这条发送失败")
+            pw.expect(failed.get_by_role("alert")).to_contain_text("发送未确认")
+            pw.expect(composer).to_have_value("新草稿")
+            failed.get_by_role("button", name="关闭").click()
+            pw.expect(rows).to_have_count(2)
+            assert len(pushed) == 3 and fe.snapshot()["queue"] == items
             assert agent.calls == ["hold"]
         finally:
+            acknowledge.set()
             browser.close()

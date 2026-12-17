@@ -261,8 +261,16 @@ def test_control_is_explicit_and_bound_to_one_run():
     assert not rpc(status, owner)['ok']
     finish({'session_id': 's', 'run_id': owner.run_id})
     runs.active = None
+    updates = []
+    host.frontend = types.SimpleNamespace(
+        snapshot=lambda: {'queue_live_enabled': mode.enabled('s')},
+        broadcast=lambda kind, data: updates.append((kind, data['queue_live_enabled'])),
+    )
     assert start(request)[0] == 200
+    finish({'session_id': 's', 'run_id': other.run_id})
+    assert updates == [('snapshot', True)]
     finish({'session_id': 's', 'run_id': runs.active})
+    assert updates == [('snapshot', True), ('snapshot', False)]
     assert not mode.enabled('s') and not rpc(config)['enabled']
     assert toggle(request)[0] == 200 and 'control' not in rpc(config)
 
@@ -416,6 +424,48 @@ def test_live_first_request_preserves_user_and_isolates_tasks(fake_live, tmp_pat
         assert request(h, "stopped") == "stopped"
     finally:
         ctx.handlers["ga.agent_after"]({"handler": h}, lambda g: None)
+
+
+@pytest.mark.parametrize("first_request", [True, False])
+def test_live_collects_late_text_once_before_request(fake_live, monkeypatch, tmp_path, first_request):
+    mod, h, wh = load(), handler(tmp_path), WorkerHost(True)
+    live_ctx, steer_ctx = Ctx(), Ctx(**{"run.host": wh})
+    importlib.import_module("ga_harness.plugins.ga-steer.main").apply(steer_ctx, {})
+    mod._worker(live_ctx, wh, {"session_id": "s"})
+    h.history_info = []
+    h.turn_end_callback = lambda response, calls, results, turn, prompt, reason: prompt
+    audio = {"type": "input_audio", "input_audio": {"data": "speech"}}
+    upload = {"type": "image_ref", "id": "upload"}
+
+    def read(reader, listen):
+        # Arrives while preparing media, after the turn callback (if any).
+        wh.push["steer"]({"id": "b", "text": "改选蓝色"})
+        return [{"type": "image"}, audio]
+
+    monkeypatch.setattr(mod.media.Reader, "read", read)
+    g = {"handler": h}
+    steer_ctx.handlers["ga.agent_before"](g, lambda g: None)
+    live_ctx.handlers["ga.agent_before"](g, lambda g: None)
+    try:
+        if not first_request:
+            assert h.turn_end_callback(None, [{}], [], 1, "tool output", {}) == "tool output"
+        wh.push["steer"]({"id": "a", "text": "选第二个"})
+        user = {"role": "user", "content": [upload], "tool_results": [{"tool_use_id": "id"}]}
+        g["messages"] = [user]
+        live_ctx.handlers["ga.llm_before"](g, lambda g: None)
+        delivered = g["messages"][-1]
+        assert delivered["tool_results"] == user["tool_results"] and user["content"] == [upload]
+        blocks = delivered["content"]
+        assert upload in blocks and audio in blocks
+        text = "".join(block.get("text", "") for block in blocks)
+        assert text.count("选第二个") == text.count("改选蓝色") == 1
+        assert text.index("选第二个") < text.index("改选蓝色")
+        assert h.turn_end_callback(None, [{}], [], 2, "next", {}) == "next"
+        assert h.history_info == ["[USER]: 选第二个", "[USER]: 改选蓝色"]
+        assert [(e, d["ids"]) for e, d in wh.emitted if e.startswith("steer.")] == [("steer.applied", ["a", "b"])]
+    finally:
+        live_ctx.handlers["ga.agent_after"](g, lambda g: None)
+        steer_ctx.handlers["ga.agent_after"](g, lambda g: None)
 
 
 def test_live_first_frame_retry_and_no_audio_backend(fake_live, monkeypatch, tmp_path):

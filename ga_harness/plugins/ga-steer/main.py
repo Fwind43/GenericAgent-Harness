@@ -158,9 +158,25 @@ def apply(ctx, config):
 
             # Only the agent thread touches these flags. Pushes keep using the
             # locked queue, including while a turn-end hook waits for input.
-            boundary = SimpleNamespace(delivered=False, collect_after_wait=False)
+            def collect_before_request(messages):
+                # Live can receive text after turn_end (including during media
+                # preparation), or even before the first model request. Use the
+                # same queue and receipts; never consume into a non-user prompt.
+                if not messages or messages[-1].get("role") != "user":
+                    return
+                content = messages[-1].get("content", "")
+                if not isinstance(content, (str, list)):
+                    return
+                prompt, applied = deliver(content, boundary.turn, can_append=True)
+                if applied:
+                    messages[-1] = {**messages[-1], "content": prompt}
+                    _flush_history(handler)
+
+            boundary = SimpleNamespace(delivered=False, collect_after_wait=False, turn=None,
+                                       collect_before_request=collect_before_request)
 
             def turn_end(response, tool_calls, tool_results, turn, next_prompt, exit_reason):
+                boundary.turn = turn
                 boundary.collect_after_wait = False
                 next_prompt, boundary.delivered = deliver(next_prompt, turn, can_append=not exit_reason)
                 try:

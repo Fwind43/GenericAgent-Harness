@@ -103,8 +103,8 @@ def _upload(name, data=b"\x89PNG\r\n\x1a\nxx", mime="image/png"):
 
 
 def _drain(ctx, sid):
-    ctx.runs.active.pop(sid, None)
-    ctx.hooks["run.finished"]({"session_id": sid, "run": {"status": "done"}})
+    run = ctx.runs.active.pop(sid, None) or {}
+    ctx.hooks["run.finished"]({"session_id": sid, "run": {**run, "status": "done"}})
     for t in threading.enumerate():
         if t.name == "run-queue-drain":
             t.join(5)
@@ -226,3 +226,51 @@ def test_long_running_chat_auto_steers_plain_messages(env, mode):
     code, reply = ctx.call("add", {"session_id": "s2", "text": "普通排队"})
     assert code == 200 and not reply.get("steered")
     assert ctx.hooks["web.snapshot"]({"session_id": "s2"})["queue"][0]["state"] == "queued"
+
+
+def test_live_text_requires_same_active_run_and_never_falls_back(env):
+    from types import SimpleNamespace
+
+    _, ctx, _ = env
+    ctx.runs.active["s"] = {"id": "r"}
+    msg = {"session_id": "s", "run_id": "r", "text": "只在当前任务执行"}
+    snapshot = ctx.hooks["web.snapshot"]
+    assert snapshot({"session_id": "s"})["queue_live_enabled"] is False
+    assert ctx.call("live", msg)[0] == 409
+    ctx.values["ga-live.mode"] = SimpleNamespace(enabled=lambda sid: sid == "s")
+    assert snapshot({"session_id": "s"})["queue_live_enabled"] is True
+    assert ctx.call("live", {**msg, "attachments": [_upload("test.png")]})[0] == 400
+    ctx.runs.active["s"] = {"id": "new"}
+    assert ctx.call("live", msg)[0] == 409
+    assert not ctx.runs.pushed
+    ctx.runs.push = lambda *args: False
+    assert ctx.call("live", {**msg, "run_id": "new"})[0] == 409
+    _drain(ctx, "s")
+    assert ctx.call("live", msg)[0] == 409
+    assert not snapshot({"session_id": "s"})["queue"] and not ctx.host.frontend.submits
+
+
+def test_live_receipts_never_drain_or_persist_as_new_tasks(env):
+    from types import SimpleNamespace
+
+    mod, ctx, tmp = env
+    ctx.values["ga-live.mode"] = SimpleNamespace(enabled=lambda sid: True)
+    ctx.runs.active["s"] = {"id": "r"}
+    ids = []
+    for text in ("一", "二", "三"):
+        code, reply = ctx.call("live", {"session_id": "s", "run_id": "r", "text": text})
+        assert code == 200 and reply["steered"]
+        ids.append(reply["item"]["id"])
+    assert ctx.runs.pushed == [("r", "steer", {"id": uid, "text": text}) for uid, text in zip(ids, "一二三")]
+    assert ctx.values["run_queue.peek"]("s") is None
+    reloaded = _Ctx(tmp)
+    mod.apply(reloaded, {})
+    assert not reloaded.hooks["web.snapshot"]({"session_id": "s"})["queue"]
+    for event, uid in zip(("applied", "unused"), ids):
+        ctx.hooks["run.event"]({"name": "plugin.steer." + event, "session_id": "s", "data": {"ids": [uid]}})
+    snapshot = ctx.hooks["web.snapshot"]
+    assert [i["state"] for i in snapshot({"session_id": "s"})["queue"]] == ["unused", "steering"]
+    assert ctx.call("remove", {"session_id": "s", "id": ids[1]})[0] == 200
+    _drain(ctx, "s")
+    assert snapshot({"session_id": "s"})["queue"] == [{"id": ids[2], "state": "unused", "text": "三"}]
+    assert not ctx.host.frontend.submits

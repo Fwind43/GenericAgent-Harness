@@ -350,7 +350,12 @@ def _worker(ctx, host, run):
                 if mode != handle.audio_mode:
                     handle.audio_mode = mode
                     report(True, path=handle.path, audio_mode=mode)
-            handle.attach(gactx.get("messages"), accepts_audio=accepts is not False)
+            messages = gactx.get("messages")
+            handle.attach(messages, accepts_audio=accepts is not False)
+            handler = gactx["handler"]
+            collect = getattr(getattr(handler, "_gah_steer", None), "collect_before_request", None)
+            if collect and not handler.code_stop_signal and (not guarded or handle.recording()):
+                collect(messages)
         if guarded and (handle is None or not handle.recording() or gactx["handler"].code_stop_signal):
             _local_stop(gactx["client"])
         return nxt(gactx)
@@ -402,12 +407,16 @@ def mount_web(ctx, config):
         return nxt(data) if nxt else None
 
     def on_finished(data, nxt=None):
+        changed = False
         with lock:
             e = sessions.get(data.get("session_id"))
             if e and e.get("control_run") and e["control_run"] == data.get("run_id"):
                 e.update(enabled=False, live=False, control_run=None, audio_mode=None)
+                changed = True
                 if not e.get("error"):
                     e["error"] = (data.get("run") or {}).get("error")
+        if changed:
+            refresh_composer()
         return nxt(data) if nxt else None
 
     def public(sid):
@@ -489,6 +498,16 @@ def mount_web(ctx, config):
             return {"ok": True}
         raise ValueError("unknown op")
 
+    def refresh_composer():
+        # A run.started delta carries the run id but not plugin state. Publish
+        # consent even when toggled before the task, outside the session lock.
+        frontend = getattr(host, "frontend", None)
+        if frontend is not None:
+            try:
+                frontend.broadcast("snapshot", frontend.snapshot())
+            except Exception:
+                pass
+
     def start_control(sid, choice):
         if active_run(sid):
             return 409, {"error": "Computer control needs an idle session"}
@@ -513,6 +532,7 @@ def mount_web(ctx, config):
             if run["status"] == "running":
                 runs.cancel(run["id"])
             return 503, {"error": run.get("error") or "Computer control did not start"}
+        refresh_composer()
         return 200, {"ok": True, **public(sid)}
 
     def toggle(request, *, control=False):
@@ -577,13 +597,12 @@ def mount_web(ctx, config):
                     if e.get("control_run") == owner:
                         e["enabled"] = True  # let the user retry
                 return 503, {"error": f"Cannot stop computer control: {exc}"}
-            return 200, {"ok": True, **public(sid)}
-        run_id = active_run(sid)
-        if run_id:
+        elif (run_id := active_run(sid)):
             try:
                 runs.push(run_id, "live_start" if enabled else "live_stop", {})
             except Exception:
                 pass
+        refresh_composer()
         return 200, {"ok": True, **public(sid)}
 
     def get_state(request):

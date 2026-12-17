@@ -5,6 +5,7 @@
 .gah-queue-item:first-of-type{border-top:0}
 .gah-queue-item.steering{opacity:.65}
 .gah-queue-text{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.gah-queue-failed{white-space:pre-wrap;overflow-wrap:anywhere;max-height:6em;overflow:auto;user-select:text}
 .gah-queue-actions{display:flex;gap:4px;flex-shrink:0}
 .gah-queue-actions button{font-size:12px;padding:2px 8px;border-radius:6px;border:1px solid var(--line,#ddd);background:transparent;color:inherit;cursor:pointer}
 .gah-queue-actions button:disabled{opacity:.5;cursor:default}

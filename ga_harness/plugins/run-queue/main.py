@@ -76,6 +76,9 @@ def apply(ctx, config):
     store = Store(_store_path(sessions))
     # session_id -> [{"id", "text", "created", "state": "queued" | "steering", "run_id"?, "attachments"?}]
     queues = store.load()
+    # A Live instruction belongs to exactly one run. Never persist it in the
+    # ordinary queue: restart, unused steering and drain must not replay it.
+    live_items = {}
     held = set()  # sessions whose queue stopped after an aborted run
 
     def peek(sid):
@@ -100,7 +103,7 @@ def apply(ctx, config):
             return [{"id": i["id"], "text": i["text"], "state": i["state"],
                      **({"attachments": [{"name": a.get("name"), "image": bool(a.get("image"))}
                                          for a in i["attachments"]]} if i.get("attachments") else {})}
-                    for i in queues.get(sid, [])]
+                    for i in (*queues.get(sid, []), *live_items.get(sid, []))]
 
     def _persist():
         with lock:
@@ -135,12 +138,17 @@ def apply(ctx, config):
             raise ValueError("session_id is required")
         return sid
 
+    def _live_enabled(sid):
+        mode = ctx.get("ga-live.mode")
+        return bool(mode and runs is not None and mode.enabled(sid))
+
     def snapshot(data, nxt=None):
         try:
             sid = data.get("session_id")
             if sid:
                 data["queue"] = _public(sid)
                 data["queue_manager_chat"] = _manager_chat(sid)
+                data["queue_live_enabled"] = _live_enabled(sid)
         except Exception:
             pass
         return nxt(data) if nxt else data
@@ -162,6 +170,27 @@ def apply(ctx, config):
         # only the client-facing fields are kept, the run resolves paths again.
         files = uploads.resolve(body.get("attachments"))
         return [{k: a[k] for k in ("name", "mime", "size", "image", "url")} for a in files]
+
+    def live(body):
+        sid, text, run_id = _sid(body), _text(body), body.get("run_id")
+        if body.get("attachments"):
+            raise ValueError("Live accepts text only")
+        active = runs.active_for(sid) if run_id and _live_enabled(sid) else None
+        if not active or active["id"] != run_id:
+            raise RuntimeError("Live is off or the task has changed")
+        item = {"id": uuid.uuid4().hex[:12], "text": text, "run_id": run_id, "state": "steering"}
+        with lock:
+            live_items.setdefault(sid, []).append(item)
+        try:
+            ok = runs.push(run_id, "steer", {"id": item["id"], "text": text})
+        except Exception:
+            ok = False
+        if not ok:
+            with lock:
+                if item in live_items.get(sid, []):
+                    live_items[sid].remove(item)
+            raise RuntimeError("the running task can no longer be steered")
+        return {"item": {"id": item["id"]}, "steered": True}
 
     def add(body):
         sid, files = _sid(body), _attachments(body)
@@ -216,6 +245,10 @@ def apply(ctx, config):
     def remove(body):
         sid = _sid(body)
         with lock:
+            for failed in live_items.get(sid, []):
+                if failed["id"] == body.get("id") and failed["state"] == "unused":
+                    live_items[sid].remove(failed)
+                    return
             item = _find(sid, body.get("id"))
             if item["state"] != "queued":
                 raise RuntimeError("item is already being steered")
@@ -251,8 +284,13 @@ def apply(ctx, config):
                 with lock:
                     items = queues.get(sid, [])
                     if name == "plugin.steer.applied":
+                        if sid in live_items:
+                            live_items[sid] = [i for i in live_items[sid] if i["id"] not in ids]
                         queues[sid] = [i for i in items if i["id"] not in ids]
                     else:
+                        for i in live_items.get(sid, []):
+                            if i["id"] in ids:
+                                i["state"] = "unused"
                         back = [i for i in items if i["id"] in ids]
                         for i in back:
                             i["state"] = "queued"
@@ -316,6 +354,11 @@ def apply(ctx, config):
         sid = data.get("session_id")
         status = (data.get("run") or {}).get("status") or data.get("status")
         if sid:
+            run_id = data.get("run_id") or (data.get("run") or {}).get("id")
+            with lock:
+                for i in live_items.get(sid, []):
+                    if i["run_id"] == run_id:
+                        i["state"] = "unused"
             # A run the user stopped does not pull the next message in automatically.
             auto = status != "aborted"
             # Off the monitor thread: submit starts a new run and emits events.
@@ -331,6 +374,7 @@ def apply(ctx, config):
     script = HERE / "client.js"
     ctx.scope.add(host.register("run-queue", script=script if script.is_file() else None,
                                 style=HERE / "client.css", order=35,
-                                routes={("POST", "add"): _route(add), ("POST", "edit"): _route(edit),
+                                routes={("POST", "live"): _route(live),
+                                        ("POST", "add"): _route(add), ("POST", "edit"): _route(edit),
                                         ("POST", "remove"): _route(remove), ("POST", "steer"): _route(steer),
                                         ("POST", "send"): _route(send)}))
