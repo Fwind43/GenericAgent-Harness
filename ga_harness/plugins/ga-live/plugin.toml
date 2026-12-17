@@ -1,5 +1,5 @@
 name = "ga-live"
-version = "0.8.0"
+version = "0.8.1"
 category = "extension"
 entry = "main:apply"
 inject = ["ga.hooks?", "run.host?", "run.context?"]

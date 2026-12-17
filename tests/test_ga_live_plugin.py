@@ -71,7 +71,10 @@ def test_start_live_feeds_media_and_stops_cleanly(fake_live, tmp_path):
     hook = h.parent._turn_end_hooks[("ga_live", id(h))]
     messages = [{"role": "user", "content": "look"}]
     live.attach(messages)
-    assert [b["type"] for b in messages[0]["content"]] == ["text", "text", "image"]
+    prompt, rules, frame, image = messages[0]["content"]
+    assert prompt == {"type": "text", "text": "look"}
+    assert "屏幕" in rules["text"] and "麦克风声音" in rules["text"]
+    assert frame == {"type": "text", "text": "frame"} and image["type"] == "image"
     hook({"self": h, "exit_reason": None, "next_prompt": "x", "turn": 1, "tool_calls": []})
     assert not h._media
     assert mod.IDLE in h._done_hooks
@@ -426,6 +429,56 @@ def test_live_first_request_preserves_user_and_isolates_tasks(fake_live, tmp_pat
         ctx.handlers["ga.agent_after"]({"handler": h}, lambda g: None)
 
 
+@pytest.mark.parametrize("authorized", [False, True])
+@pytest.mark.parametrize("continuous", [False, True])
+def test_live_rules_follow_host_grant_even_without_media(fake_live, monkeypatch, tmp_path, authorized, continuous):
+    mod, h, ctx, wh = load(), handler(tmp_path), Ctx(), WorkerHost(True)
+    h.dispatch = lambda *a: pytest.fail("unexpected tool")
+    config = dict(enabled=True, video="screen", audio="none", demo=False,
+                  continuous=continuous, control=authorized)
+    wh.call = lambda svc, body, timeout=None: config if body["op"] == "config" else {"ok": True}
+    monkeypatch.setattr(mod.media.Reader, "read", lambda self, audio: [])
+    if continuous:
+        controller = importlib.import_module("ga_harness.plugins.ga-live.continuous").Controller
+        monkeypatch.setattr(controller, "take", lambda self: [])
+    mod._worker(ctx, wh, {"session_id": "s"})
+    g = {"handler": h}
+    ctx.handlers["ga.agent_before"](g, lambda c: None)
+    try:
+        for prompt in ("查看当前画面", mod.IDLE):
+            user = {"role": "user", "content": prompt, "tool_results": [{"tool_use_id": "id"}]}
+            g["messages"] = [user]
+            ctx.handlers["ga.llm_before"](g, lambda c: None)
+            delivered = g["messages"][-1]
+            assert user["content"] == prompt and delivered["tool_results"] == user["tool_results"]
+            original, rules, *media = delivered["content"]
+            assert media == ([] if continuous else [mod.media._text("first frame unavailable")])
+            assert original == {"type": "text", "text": prompt}
+            text = rules["text"]
+            assert "无待办" in text and "不调用任何工具" in text and "<summary>" in text
+            assert "麦克风已关闭" in text
+            assert ("电脑控制" in text) is authorized
+            assert ("物理坐标" in text) is authorized
+            assert ("下一帧核对" in text) is authorized
+            assert ("toast.at(" in text) is authorized
+            assert ("引导当前任务" in text) is not authorized
+    finally:
+        ctx.handlers["ga.agent_after"](g, lambda c: None)
+
+
+@pytest.mark.parametrize("video, demo, source", [
+    ("USB Camera", False, "摄像头画面"),
+    ("screen", True, "演示画面"),
+])
+def test_live_control_does_not_treat_other_sources_as_desktop(video, demo, source):
+    rules = load()._live_rules(computer_control=True, video=video, audio="USB Mic", demo=demo,
+                               listen=False, transcribe=False, describe=True)
+    text = rules["text"]
+    assert source in text and "文字观察" in text and "当前模型不接收音频" in text
+    assert "不据此定位点击" in text and "物理坐标" not in text and "toast.at(" not in text
+    assert "USB Camera" not in text and "USB Mic" not in text
+
+
 @pytest.mark.parametrize("first_request", [True, False])
 def test_live_collects_late_text_once_before_request(fake_live, monkeypatch, tmp_path, first_request):
     mod, h, wh = load(), handler(tmp_path), WorkerHost(True)
@@ -776,8 +829,11 @@ def test_live_split_worker_text_only_for_non_audio_chat(fake_live, monkeypatch, 
         ctx.handlers['ga.llm_before'](g, lambda g: None)
         assert wh.emitted[-1][1]['audio_mode'] == 'transcribe'
         assert calls == [('ears', True, 'user', 'text', sound), ('eyes', False, 'user', 'text', image)]
-        assert messages[0]['content'] == [{'type': 'text', 'text': t} for t in (
-            'private question', '[Live transcript]\nears result', 'timestamp', '[Live visual observation]\neyes result')]
+        question, rules, *results = messages[0]['content']
+        assert question == {'type': 'text', 'text': 'private question'}
+        assert '演示画面的文字观察' in rules['text'] and '演示音频的转写' in rules['text']
+        assert results == [{'type': 'text', 'text': t} for t in (
+            '[Live transcript]\nears result', 'timestamp', '[Live visual observation]\neyes result')]
         assert entries == {'claude_v': {'model': 'eyes'}, 'oai_a': {'model': 'ears'}}
     finally:
         ctx.handlers['ga.agent_after'](g, lambda g: None)
@@ -882,7 +938,10 @@ def test_continuous_steer_owns_delivery_across_request_boundary(fake_live, tmp_p
         wh.push["steer"]({"id": "s1", "text": "第二个"})
         messages = [{"role": "user", "content": "old prompt"}]
         live.attach(messages)
-        assert messages[0]["content"] == "old prompt" and not wh.emitted
+        prompt_block, rules = messages[0]["content"]
+        assert prompt_block == {"type": "text", "text": "old prompt"}
+        assert "麦克风已关闭" in rules["text"] and "第二个" not in rules["text"]
+        assert not wh.emitted
         assert "Not executed" in dispatch_result(h).data
         prompt = h.turn_end_callback(None, [{}], [], 1, "tool output", {})
         assert prompt.count("第二个") == 1
@@ -917,7 +976,9 @@ def test_continuous_slow_vision_does_not_block_speech_or_close(fake_live, monkey
         msgs = [{"role": "user", "content": "typed"}]
         live.attach(msgs, accepts_audio=False)
         blocks = msgs[-1]["content"]
-        assert blocks[0]["text"] == "typed" and "改选蓝色" in blocks[1]["text"]
+        prompt, rules, *results = blocks
+        assert prompt["text"] == "typed" and "麦克风声音的转写" in rules["text"]
+        assert results and "改选蓝色" in results[0]["text"]
         assert all(b["type"] == "text" for b in blocks)
         live.stop()
         assert live.closed.wait(2) and not control.finished.is_set()
