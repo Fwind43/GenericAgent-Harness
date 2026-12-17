@@ -1,5 +1,5 @@
 name = "ga-adaptive-context"
-version = "0.4.0"
+version = "0.5.0"
 category = "extension"
 entry = "main:apply"
 description = "Beta: adapt GA's history budget and trim keep rate from measured token usage, and show estimates in chat."
@@ -47,8 +47,8 @@ type = "string"
 default = "[]"
 label = "Manual rules (edit in Settings > Context rules)"
 label_zh = "手动规则（请在 设置 > 上下文手动规则 面板中编辑）"
-description = "Written by the Context rules panel: per-model ID fixed window and keep rate, wildcards allowed. Malformed content disables all manual rules."
-description_zh = "由“上下文手动规则”面板写入：按模型固定窗口与裁剪保留比例，模型 ID 支持通配。内容无法解析时所有手动规则失效，回到自适应。"
+description = "Written by the Context rules panel: per-model ID fixed or adaptive window, wildcards allowed. Malformed content disables all manual rules."
+description_zh = "由“上下文手动规则”面板写入：按模型设置固定窗口或动态范围与成本优化，模型 ID 支持通配。内容无法解析时所有手动规则失效，回到自适应。"
 
 [settings.debug]
 type = "boolean"

@@ -466,7 +466,7 @@ def test_builtin_is_opt_in(tmp_path):
         rt.ctx.provide('plugin.catalog', {'preferences': prefs, 'tree': tree})
         mount(rt, [entry('plugin-manager')], ms)
         manager = rt.ctx.get('plugin.manager')
-        assert ms[NAME].path.resolve() == ROOT and ms[NAME].version == '0.4.0'
+        assert ms[NAME].path.resolve() == ROOT and ms[NAME].version == '0.5.0'
         registered = {}
 
         def register(name, **assets):
@@ -601,6 +601,41 @@ def test_native_history_with_real_hooks(tmp_path, monkeypatch, capsys):
     assert core.trim_messages_history is original and not hooks.has('llm_before')
     assert run('unlisted') == baseline
     print(f'Native messages: baseline={len(baseline)}, default={len(expanded)}, tight={len(tight)}')
+
+
+DYNAMIC = '[{"pattern":"*","window":64000,"max_window":128000,"cache_price":10}]'
+
+
+@pytest.mark.parametrize('adapter', [{'manual_rules': DYNAMIC}], indirect=True)
+@pytest.mark.parametrize('cached,expected', [(490, 128000), (0, 64000), (900, 128000)])
+def test_price_sensitive_range(adapter, cached, expected):
+    rt, core, arm, seen = adapter
+    sess = core.BaseSession()
+    for _ in range(3):
+        arm(sess, 'large')
+        core.trim_messages_history(['x' * 1000], sess)
+        core.STATS['cached'] = cached
+        report(rt, core, sess, 500)
+    arm(sess, 'large')
+    core.trim_messages_history(['x' * 400000], sess)
+    assert seen == [64000] * 3 + [expected]
+    event = rt.ctx.get('run.host').events[-1][1]
+    assert (event['reason'] == 'economy') == (expected == 64000)
+    arm(sess, 'allowed')
+    core.trim_messages_history(['x'], sess)
+    assert seen[-1] == 1000  # smaller model capacity overrides the requested floor
+
+
+def test_dynamic_validation():
+    import json
+    policy = _load_policy()
+    rule = json.loads(DYNAMIC)[0]
+    assert policy.check_rules([rule]) == [rule]
+    for bad in [dict(max_window=63000), dict(cache_price=True), dict(cache_price=101)]:
+        with pytest.raises(ValueError):
+            policy.check_rules([dict(rule, **bad)])
+    assert not policy.worth_expanding([(100, 99)] * 3, 100, .8)
+    assert policy.worth_expanding([(100, 0)] * 3, None, .8)
 
 
 def test_default_profile_ships_it_disabled():

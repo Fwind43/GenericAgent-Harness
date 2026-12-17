@@ -6,7 +6,7 @@ from collections import OrderedDict, deque
 from functools import wraps
 from pathlib import Path
 
-from .policy import (KEEP_RANGE, MAX_RULES, WINDOW_RANGE, ceiling, check_rules, decide,
+from .policy import (Budget, worth_expanding, KEEP_RANGE, MAX_RULES, WINDOW_RANGE, ceiling, check_rules, decide,
                      keep_rate, learn, match_rule, parse_limits, parse_rules)
 
 CAPACITY = 256_000  # Tokens assumed for a model without a configured capacity.
@@ -18,7 +18,7 @@ EVENT = "plugin." + NAME + ".budget"
 
 def reading(data):
     if not isinstance(data, dict) or data.get("reason") not in (
-            "start", "hold", "pressure", "tools", "quiet", "manual"):
+            "start", "hold", "pressure", "tools", "quiet", "manual", "economy", "capacity"):
         return None
     keys = ("original", "window", "limit", "cost")
     if any(type(data.get(k)) is not int or data[k] < 0 for k in keys):
@@ -133,8 +133,11 @@ def apply(ctx, config):
         if type(original) is not int or original <= 0:
             return None
         track = getattr(local, "track", None)
-        if not track or track["sess"] is not sess or track["key"] != key:
+        model = getattr(sess, "model", None)
+        if not track or track["sess"] is not sess or track["key"] != key or track["model"] != model:
+            local.last = None
             track = local.track = {"sess": sess, "key": key, "rates": deque(maxlen=5),
+                                   "model": model, "samples": deque(maxlen=5),
                                    "growth": deque(maxlen=8), "sent": None, "fresh": False}
         # The median ignores one reading that leaked in from a parallel session.
         rates = sorted(track["rates"])
@@ -145,11 +148,10 @@ def apply(ctx, config):
         if track["sent"] is not None and cost > track["sent"]:
             track["growth"].append(cost - track["sent"])
         # Match the request model first. Old panels saved configuration keys.
-        model = getattr(sess, "model", None)
         rule = match_rule(rules, model.strip() if isinstance(model, str) else None)
         if rule is None:
             rule = match_rule(rules, key)
-        if rule is not None:
+        if rule is not None and "max_window" not in rule:
             # Manual: the user's fixed window and keep rate. Nothing adapts or is learned.
             changed = track.get("manual") is not True
             track["manual"] = True
@@ -162,14 +164,26 @@ def apply(ctx, config):
             previous = None
             if last and last[0] is sess and last[1:3] == (key, original):
                 previous = last[3]
-            budget = decide(previous, original, limit, percent, cost, busy)
+            floor = rule["window"] if rule else None
+            if rule:
+                capacity = limits.get(model, limits.get(key, CAPACITY)) if isinstance(model, str) else limits.get(key, CAPACITY)
+                # Start at the requested floor before calibration. Known capacity wins.
+                safe = ceiling(capacity, floor, rate or 1.0, True)
+                limit = min(rule["max_window"], safe, floor if rate is None else safe)
+            budget = decide(previous, original, limit, percent, cost, busy, floor)
+            native = getattr(sess, "trim_keep_rate", 0.6)
+            valid = type(native) in (int, float) and 0 < native <= 1
+            growth = list(track["growth"])
+            if rule and limit < floor:
+                budget = Budget(limit, 0, "capacity")
+            elif rule and valid and previous and floor <= previous.window < budget.window:
+                retained = keep_rate(native, previous.window * 3, growth)
+                if not worth_expanding(track["samples"], rule.get("cache_price"), retained):
+                    budget = Budget(previous.window, 0, "economy")
             local.last = (sess, key, original, budget)
             window, reason = budget.window, budget.reason
             changed = previous is None or previous.window != window
-            native = getattr(sess, "trim_keep_rate", 0.6)
-            keep = None
-            if type(native) in (int, float) and 0 < native <= 1:
-                keep = keep_rate(native, window * 3, list(track["growth"]))
+            keep = keep_rate(native, window * 3, growth) if valid else None
         if debug and changed:
             print(f"[ga-adaptive-context] original={original} window={window} "
                   f"limit={limit} cost={cost} reason={reason} "
@@ -279,6 +293,11 @@ def apply(ctx, config):
                     rate = learn(stats.get("inp"), track["sent"])
                     if rate is not None:
                         track["rates"].append(rate)
+                        cached = stats.get("cached")
+                        if type(cached) is int and 0 <= cached <= stats["inp"]:
+                            track["samples"].append((stats["inp"], cached))
+                        else:
+                            track["samples"].clear()
             except Exception:
                 pass  # Learning is optional. The ceiling stays where it was.
         return nxt(g)

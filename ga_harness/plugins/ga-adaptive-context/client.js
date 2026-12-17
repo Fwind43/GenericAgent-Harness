@@ -10,6 +10,8 @@
     tools: t('为工具调用预留空间', 'Reserving room for tools'),
     quiet: t('连续三轮低占用，缩小窗口', 'Reduced after three quiet turns'),
     manual: t('手动规则：固定窗口与保留比例', 'Manual rule: fixed window and keep rate'),
+    economy: t('估算保留历史更贵，暂不扩窗', 'Expansion would cost more; holding budget'),
+    capacity: t('容量保护：暂低于设定下限', 'Capacity guard: below requested minimum'),
   };
   const number = new Intl.NumberFormat(zh ? 'zh-CN' : 'en-US');
   const short = n => n < 10000 ? number.format(n) : `${+(n / 1000).toFixed(1)}k`;
@@ -36,7 +38,9 @@
     });
   };
   let serial = 0;
-  const draft = rule => ({ id: ++serial, pattern: rule.pattern, window: String(rule.window), keep: rule.keep });
+  const draft = rule => ({ id: ++serial, pattern: rule.pattern, window: String(rule.window), keep: rule.keep ?? 80,
+    adaptive: rule.max_window != null, high: String(rule.max_window ?? Math.max(128000, Math.min(2000000, rule.window * 2))),
+    economy: rule.cache_price != null, price: String(rule.cache_price ?? 10) });
 
   function Rules({ api }) {
     const { React, SettingsPanel } = window.GAH;
@@ -72,7 +76,7 @@
       next.splice(index + step, 0, item);
       return next;
     });
-    const add = () => change(list => [...list, { id: ++serial, pattern: '', window: '128000', keep: 80 }]);
+    const add = () => change(list => [...list, draft({ pattern: '', window: 128000 })]);
 
     const [lo, hi] = meta.window;
     const problems = useMemo(() => {
@@ -84,6 +88,10 @@
         const dup = pattern && seen.has(key);
         if (pattern) seen.set(key, true);
         return {
+          range: rule.adaptive && (!/^\d+$/.test(rule.high) || Number(rule.high) <= size || Number(rule.high) > hi)
+            ? t(`上限须为大于下限且不超过 ${hi} 的整数`, `Maximum must be an integer above minimum and at most ${hi}`)
+            : rule.adaptive && rule.economy && (!/^\d+$/.test(rule.price) || +rule.price > 100)
+              ? t('价格比例须为 0–100 的整数', 'Enter a whole percentage from 0 to 100') : '',
           pattern: !pattern ? t('请填写模型 ID', 'Enter a model ID')
             : pattern.length > 120 ? t('最多 120 个字符', 'At most 120 characters')
             : dup ? t('与上面的规则重复', 'Duplicates a rule above') : '',
@@ -93,7 +101,7 @@
         };
       });
     }, [rules, lo, hi]);
-    const invalid = problems.some(item => item.pattern || item.window);
+    const invalid = problems.some(item => item.pattern || item.window || item.range);
     // Which models each rule actually governs, after precedence.
     const hits = useMemo(() => {
       const lists = rules.map(() => new Set());
@@ -107,7 +115,9 @@
 
     const save = () => {
       setPhase('saving');
-      const body = rules.map(rule => ({ pattern: rule.pattern.trim(), window: Number(rule.window), keep: rule.keep }));
+      const body = rules.map(rule => ({ pattern: rule.pattern.trim(), window: Number(rule.window),
+        ...(rule.adaptive ? { max_window: Number(rule.high), ...(rule.economy ? { cache_price: Number(rule.price) } : {}) }
+          : { keep: rule.keep }) }));
       api.post('rules', { rules: body }).then(data => {
         setRules((data.rules || body).map(draft));
         setDirty(false);
@@ -166,10 +176,13 @@
               title: t('删除', 'Remove'), 'aria-label': t('删除规则', 'Remove rule'),
               onClick: () => change(list => list.filter(item => item.id !== rule.id)) }, '✕'))),
         r('p', { className: 'gac-hint' }, hint),
+        r('label', { className: 'gac-label' }, t('范围自适应', 'Adaptive range'),
+          r('input', { type: 'checkbox', className: 'gac-adaptive', checked: rule.adaptive, disabled: busy,
+            onChange: e => patch(rule.id, { adaptive: e.target.checked }) })),
         r('div', { className: 'gac-fields' },
           r('div', { className: 'gac-field' },
             r('label', { className: 'gac-label', htmlFor: `gac-w-${rule.id}` },
-              t('上下文窗口', 'Context window'),
+              rule.adaptive ? t('最小窗口', 'Minimum window') : t('上下文窗口', 'Context window'),
               sizeOk ? r('span', { className: 'gac-value' }, compact(size)) : null),
             r('input', {
               id: `gac-w-${rule.id}`, className: 'gac-input gac-number' + (problem.window ? ' gac-invalid' : ''),
@@ -181,6 +194,21 @@
                 className: 'gac-preset' + (size === n ? ' gac-on' : ''), 'aria-pressed': size === n,
                 onClick: () => patch(rule.id, { window: String(n) }) }, compact(n)))),
             problem.window ? r('p', { className: 'gac-hint gac-bad' }, problem.window) : null),
+          rule.adaptive ? r('div', { className: 'gac-field' },
+            r('label', { className: 'gac-label', htmlFor: `gac-high-${rule.id}` }, t('最大窗口', 'Maximum window')),
+            r('input', { className: 'gac-input gac-high', id: `gac-high-${rule.id}`, inputMode: 'numeric',
+              value: rule.high, disabled: busy, onChange: e => patch(rule.id, { high: e.target.value }) }),
+            r('p', { className: 'gac-hint' }, t('自动调整裁剪保留比例。容量保护可低于下限。',
+              'Automatic retention. Capacity safety can override the minimum.')),
+            r('label', { className: 'gac-label' }, t('成本优化', 'Cost optimization'),
+              r('input', { type: 'checkbox', className: 'gac-economy', checked: rule.economy, disabled: busy,
+                onChange: e => patch(rule.id, { economy: e.target.checked }) })),
+            rule.economy && r('label', { className: 'gac-hint' },
+              t('缓存读取价 ÷ 普通输入价（%）', 'Cache read / regular input price (%)'),
+              r('input', { className: 'gac-input gac-price', inputMode: 'numeric', value: rule.price, disabled: busy,
+                onChange: e => patch(rule.id, { price: e.target.value }) }),
+              t('请按实际价格填写。仅估算未来三轮输入，不含写入费。', 'Check pricing. Estimates three calls, excluding cache writes.')),
+            problem.range && r('p', { className: 'gac-hint gac-bad' }, problem.range)) :
           r('div', { className: 'gac-field' },
             r('label', { className: 'gac-label', htmlFor: `gac-k-${rule.id}` },
               t('裁剪后保留', 'Keep after trim'),
@@ -204,8 +232,8 @@
         r('div', null,
           r('h2', { className: 'gac-title' }, t('上下文手动规则', 'Manual context rules')),
           r('p', { className: 'gac-sub' }, t(
-            '按模型 ID 匹配，未命中时兼容旧配置键。命中规则的模型使用固定的窗口和保留比例，不再自动伸缩；其余模型仍由插件自适应。',
-            'Match model IDs first, then legacy configuration keys. Matching models use a fixed window and keep rate with no auto-scaling; the rest stay adaptive.')))),
+            '按模型 ID 匹配，未命中时兼容旧配置键。可固定窗口与保留比例，或设定动态范围；其余模型仍由插件自适应。',
+            'Match model IDs first, then legacy configuration keys. Choose a fixed window and keep rate or an adaptive range; the rest stay adaptive.')))),
       r('div', { className: 'dialog-content gac-body' },
         r('datalist', { id: listId }, [...suggestions].map(([model, name]) =>
           r('option', { key: model, value: model }, name !== model ? name : undefined))),

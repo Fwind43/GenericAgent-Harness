@@ -30,7 +30,7 @@ MAX_RULES = 40
 def check_rules(rules):
     """Strictly validate manual rules from the settings panel.
 
-    Returns ``[{"pattern", "window", "keep"}]`` or raises ``ValueError``.
+    Fixed: window + keep. Adaptive: window floor + max_window, optional cache price %.
     """
     if not isinstance(rules, list):
         raise ValueError("rules must be a list")
@@ -50,6 +50,20 @@ def check_rules(rules):
         window, keep = rule.get("window"), rule.get("keep")
         if type(window) is not int or not WINDOW_RANGE[0] <= window <= WINDOW_RANGE[1]:
             raise ValueError(f"window must be an integer in {WINDOW_RANGE[0]}-{WINDOW_RANGE[1]}")
+        if 'max_window' in rule:
+            high = rule['max_window']
+            if type(high) is not int or not window < high <= WINDOW_RANGE[1]:
+                raise ValueError('max_window must exceed window and be at most 2000000')
+            item = {'pattern': pattern, 'window': window, 'max_window': high}
+            if 'cache_price' in rule:
+                price = rule['cache_price']
+                if type(price) is not int or not 0 <= price <= 100:
+                    raise ValueError('cache_price must be an integer percentage from 0 to 100')
+                item['cache_price'] = price
+            result.append(item)
+            continue
+        if 'cache_price' in rule:
+            raise ValueError('cache_price requires max_window')
         if type(keep) is not int or not KEEP_RANGE[0] <= keep <= KEEP_RANGE[1]:
             raise ValueError(f"keep must be an integer in {KEEP_RANGE[0]}-{KEEP_RANGE[1]}")
         result.append({"pattern": pattern, "window": window, "keep": keep})
@@ -122,9 +136,9 @@ class Budget:
     reason: str = "start"
 
 
-def decide(previous, original, limit, percent, cost, busy):
+def decide(previous, original, limit, percent, cost, busy, floor=None):
     """Grow before GA sees a full window. Delay contraction across quiet turns."""
-    base = min(limit, max(1, original * percent // 100))
+    base = min(limit, floor or max(1, original * percent // 100))
     current = min(limit, max(base, previous.window if previous else base))
     # GA uses 3 cost units per window unit. Leave more headroom for tools.
     load = 65 if busy else 80
@@ -140,3 +154,19 @@ def decide(previous, original, limit, percent, cost, busy):
             return Budget(max(base, need, current - step), 0, "quiet")
         return Budget(current, quiet, "hold")
     return Budget(current, 0, "hold" if previous else "start")
+
+
+def worth_expanding(samples, price, keep):
+    """Approximate relative input costs around the next cut, not a bill.
+
+    A cut replays the retained prefix cold once. Keeping the extra history
+    bills it for three more calls at the observed blended hit/miss price.
+    Common suffix and token conversion cancel. No samples: stay adaptive.
+    """
+    if price is None or len(samples) < 3:
+        return True
+    hit = sum(cached for _, cached in samples) / sum(total for total, _ in samples)
+    discount = hit * (1 - price / 100)
+    replay = keep * discount
+    extra = 3 * (1 - keep) * (1 - discount)
+    return replay > extra
