@@ -3,6 +3,7 @@ version = "0.8.0"
 category = "extension"
 entry = "main:apply"
 inject = ["ga.hooks?", "run.host?", "run.context?"]
+provides = ["ga-live.mode"]
 description = "GA Live: start a computer control task using your chat model and GA tools, or guide a current or future task with text and voice. Choose sources, models and optional continuous observation from the composer + menu. Requires FFmpeg, not the GenericAgent Live plugin."
 description_zh = "GA Live：在输入框「＋」启动电脑控制任务，由会话主模型使用 GA 工具执行文字和语音指令；也可为当前或下次任务提供音画。可选设备、独立模型和持续观察。需 FFmpeg，无需 GA 目录中的 Live 插件。"
 
