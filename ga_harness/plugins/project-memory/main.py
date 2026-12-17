@@ -8,10 +8,12 @@ host and in isolated run workers).  For that project this plugin
   L1 ``project_mem_insight.txt`` and L2 ``project_mem.txt`` (create-only, never
   overwriting existing knowledge), and
 * appends a ``[project memory]`` block whenever GA passes a ``role="system"``
-  message (turn 1 of each run): identity, layer rules, L1 in full, an L2 excerpt
-  and an excerpt of the official ``project_memory.md`` as a read-only legacy
-  source. Later turns omit the system message so GA's ``backend.system`` stays
-  intact and prompt-cacheable.
+  message (turn 1 of each run): identity, layer rules, L1 in full and paths to
+  L0/L2/L3 and the official ``project_memory.md``. Consistent with global
+  memory, L2 and ``project_memory.md`` are read on demand by default (optional
+  excerpts are only pre-injected when ``facts_limit`` / ``legacy_limit`` > 0).
+  Later turns omit the system message so GA's ``backend.system`` stays intact
+  and prompt-cacheable.
 
 The block is delimited, so it is replaced rather than duplicated on each call and
 coexists with other system-prompt plugins regardless of hook order.  GA's own
@@ -85,23 +87,30 @@ def excerpt(path: Path, limit: int) -> str:
     return "Source: %s\n%s" % (path, content)
 
 
-def build(name: str, workspace: Path, memory: Path, facts_limit: int, legacy_limit: int) -> str:
+def _limit(config, key: str, default: int = 0) -> int:
+    raw = config.get(key)
+    if raw is None or raw == "":
+        return default
+    return max(0, int(raw))
+
+
+def build(name: str, workspace: Path, memory: Path, facts_limit: int = 0, legacy_limit: int = 0) -> str:
     try:
         l1 = (memory / "project_mem_insight.txt").read_text(encoding="utf-8")
     except (OSError, UnicodeError) as exc:
         l1 = "[Project L1 unavailable: %s]" % exc
     official = workspace / "project_memory.md"
-    return (
-        BEGIN + "\nCurrent project: " + name
-        + "\nProject workspace: " + str(workspace)
-        + "\nThis conversation belongs to the current project above. Use this identity, "
+    parts = [
+        BEGIN + "\nCurrent project: " + name,
+        "Project workspace: " + str(workspace),
+        "This conversation belongs to the current project above. Use this identity, "
         "not a project inferred from global memory or previous conversation content. "
         "The workspace is project context, not evidence of a repository location or a changed process cwd. "
-        "Saved facts below describe prior project work, not necessarily current deployment state. "
-        "Before answering questions about earlier work, read relevant L2/L3 sources and any truncated "
-        "history. Missing or partial memory does not mean no work was done. Never invent unsaved history."
-        + "\nMemory directory: " + str(memory)
-        + "\nL0: memory_management_sop.md; L1: project_mem_insight.txt; "
+        "Saved project memory describes prior work, not necessarily current deployment state. "
+        "Before answering questions about earlier work, consult L1 and read relevant L2/L3 files on demand. "
+        "Missing or partial memory does not mean no work was done. Never invent unsaved history.",
+        "Memory directory: " + str(memory),
+        "L0: memory_management_sop.md; L1: project_mem_insight.txt; "
         "L2: project_mem.txt; L3: topic SOP .md/.py files in this directory. No L4. "
         "Before writing memory, read L0. L1 is a minimal two-tier scenario index plus RULES, "
         "at most 30 lines, preferably below 1000 tokens. Use only small file patches for L1, "
@@ -109,14 +118,17 @@ def build(name: str, workspace: Path, memory: Path, facts_limit: int, legacy_lim
         "Keep only action-verified durable knowledge. New/deleted L2/L3 topics require matching "
         "L1 pointers; value changes without navigation changes do not. Read L2/L3 on demand. "
         "Retired l1.md/l2.md/l3/ must not be retained as sources after migration. "
-        "Project rules supplement, not replace, global rules; preserve official project storage."
-        + "\nOfficial memory source (preserve the original; read and distill relevant "
-        "knowledge into L1-L3 as needed): " + str(official)
-        + "\n[Project L1]\n" + l1
-        + "\n[Saved project facts \u2014 L2]\n" + excerpt(memory / "project_mem.txt", facts_limit)
-        + "\n[Legacy project history \u2014 read-only source]\n" + excerpt(official, legacy_limit)
-        + "\n" + END
-    )
+        "Project rules supplement, not replace, global rules; preserve official project storage.",
+        "Official memory source (preserve the original; read and distill relevant "
+        "knowledge into L1-L3 as needed): " + str(official),
+        "[Project L1]\n" + l1,
+    ]
+    if facts_limit > 0:
+        parts.append("[Saved project facts \u2014 L2]\n" + excerpt(memory / "project_mem.txt", facts_limit))
+    if legacy_limit > 0:
+        parts.append("[Legacy project history \u2014 read-only source]\n" + excerpt(official, legacy_limit))
+    parts.append(END)
+    return "\n".join(parts)
 
 
 def apply_block(messages, text):
@@ -182,8 +194,8 @@ def apply(ctx, config):
 
     detach()
     ctx.scope.add(restore)
-    facts_limit = int(config.get("facts_limit") or 10000)
-    legacy_limit = int(config.get("legacy_limit") or 6000)
+    facts_limit = _limit(config, "facts_limit", 0)
+    legacy_limit = _limit(config, "legacy_limit", 0)
 
     def before(g, nxt):
         messages = g.get("messages")

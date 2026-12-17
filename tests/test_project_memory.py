@@ -148,3 +148,50 @@ def test_multiturn_preserves_base_system_and_avoids_turn2_overwrite(tmp_path):
             assert "No project is selected." in client.backend.system
 
         ws.request({}, run_no_project)
+
+
+def test_default_and_zero_limits_inject_only_l1_like_global_memory(tmp_path):
+    pm = _load_project_memory()
+    fake_ga_root = tmp_path / "ga"
+    fake_hooks_file = fake_ga_root / "plugins" / "hooks.py"
+    fake_hooks_file.parent.mkdir(parents=True)
+    fake_hooks_file.write_text("", encoding="utf-8")
+    fake_hooks = NS(__file__=str(fake_hooks_file), _registry={})
+
+    workspace = fake_ga_root / "temp" / "projects" / "demo"
+    memory = pm.seed(workspace)
+    (memory / "project_mem_insight.txt").write_text("# [Project Memory Insight]\nL2: demo-index\n", encoding="utf-8")
+    (memory / "project_mem.txt").write_text("# [Project Facts]\nSECRET_L2_BODY_SHOULD_NOT_BE_INJECTED\n", encoding="utf-8")
+    (workspace / "project_memory.md").write_text("LEGACY_HISTORY_SHOULD_NOT_BE_INJECTED\n", encoding="utf-8")
+
+    raw = agent()
+    raw._ga_project_mode_name = "demo"
+    handler = NS(parent=raw, cwd=str(tmp_path))
+
+    for cfg in ({}, {"facts_limit": 0, "legacy_limit": 0}, {"facts_limit": -5, "legacy_limit": ""}):
+        ctx = _FakeCtx(fake_hooks)
+        pm.apply(ctx, cfg)
+        before = ctx.handlers["ga.llm_before"][0]
+        msgs = [{"role": "system", "content": "GA_BASE_SYS"}, {"role": "user", "content": "hi"}]
+        before({"handler": handler, "messages": msgs, "turn": 1}, lambda v: v)
+        sys_text = msgs[0]["content"]
+        assert "[Project L1]" in sys_text
+        assert "demo-index" in sys_text
+        assert "L2: project_mem.txt" in sys_text
+        assert "[Saved project facts" not in sys_text
+        assert "SECRET_L2_BODY_SHOULD_NOT_BE_INJECTED" not in sys_text
+        assert "[Legacy project history" not in sys_text
+        assert "LEGACY_HISTORY_SHOULD_NOT_BE_INJECTED" not in sys_text
+
+    # Positive limits still pre-inject bounded excerpts when explicitly configured.
+    ctx = _FakeCtx(fake_hooks)
+    pm.apply(ctx, {"facts_limit": 24, "legacy_limit": 12})
+    before = ctx.handlers["ga.llm_before"][0]
+    msgs = [{"role": "system", "content": "GA_BASE_SYS"}, {"role": "user", "content": "hi"}]
+    before({"handler": handler, "messages": msgs, "turn": 1}, lambda v: v)
+    sys_text = msgs[0]["content"]
+    assert "[Saved project facts \u2014 L2]" in sys_text
+    assert "[Excerpt truncated" in sys_text
+    assert "[Legacy project history \u2014 read-only source]" in sys_text
+    assert "LEGACY_HISTO" in sys_text
+    assert "LEGACY_HISTORY_SHOULD_NOT_BE_INJECTED" not in sys_text

@@ -1,19 +1,19 @@
 name = "project-memory"
 category = "extension"
 entry = "main:apply"
-description = "Layered project memory: a per-project memory/ directory (L0 policy, L1 index, L2 facts, L3 topics) whose index and facts are injected into the system prompt on every LLM call. Replaces the official project_mode injection (single project_memory.md appended to the user message), whose hook is detached while this plugin is enabled; project_memory.md is kept as a read-only source."
-description_zh = "分层项目记忆：每个项目一个 memory/ 目录（L0 规范 / L1 索引 / L2 事实 / L3 专题），每次调用模型时把索引和事实注入系统提示。启用时替代官方 project_mode 的注入（向用户消息追加单个 project_memory.md 提示），其钩子在本插件启用期间被摘除；project_memory.md 保留为只读来源。"
+description = "Layered project memory: a per-project memory/ directory (L0 policy, L1 index, L2 facts, L3 topics). Consistent with global memory, only the L1 index and file paths are injected by default; L2/L3 and official project_memory.md are read on demand (set facts_limit / legacy_limit > 0 to pre-inject excerpts). Replaces the official project_mode injection while enabled; project_memory.md is kept as a read-only source."
+description_zh = "分层项目记忆：每个项目一个 memory/ 目录（L0 规范 / L1 索引 / L2 事实 / L3 专题）。与全局记忆保持一致，默认只向系统提示注入 L1 索引与文件路径，L2/L3 与官方 project_memory.md 按需读取（如需预注入摘录，可将 facts_limit / legacy_limit 设为正数）。启用时替代官方 project_mode 的注入，其钩子在本插件启用期间被摘除；project_memory.md 保留为只读来源。"
 inject = ["ga.hooks"]
 provides = ["project.memory"]
 
 [settings.facts_limit]
 type = "integer"
-label = "Characters of project_mem.txt (L2) injected per call"
-label_zh = "每次注入的 project_mem.txt（L2）字符数"
-default = 10000
+label = "Characters of project_mem.txt (L2) pre-injected (0 = on-demand only)"
+label_zh = "预注入的 project_mem.txt（L2）字符数（0 表示仅按需读取）"
+default = 0
 
 [settings.legacy_limit]
 type = "integer"
-label = "Characters of the official project_memory.md injected per call"
-label_zh = "每次注入的官方 project_memory.md 字符数"
-default = 6000
+label = "Characters of official project_memory.md pre-injected (0 = on-demand only)"
+label_zh = "预注入的官方 project_memory.md 字符数（0 表示仅按需读取）"
+default = 0
