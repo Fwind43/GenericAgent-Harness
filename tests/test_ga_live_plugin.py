@@ -214,6 +214,75 @@ def test_demo_forces_screen():
     assert mod._opts({"video": "camera", "demo": True})["video"] == "screen"
 
 
+class ControlRuns(Runs):
+    def __init__(self):
+        super().__init__()
+        self.starts, self.cancelled = [], []
+
+    def start(self, task, *, session_id, source):
+        self.starts.append((task, session_id, source))
+        self.active = f'control-{len(self.starts)}'
+        run = {'id': self.active, 'source': source, 'status': 'running'}
+        self.ctx.handlers['run.started']({'session_id': session_id, 'run_id': self.active, 'run': run})
+        return run
+
+    def cancel(self, run_id):
+        self.cancelled.append(run_id)
+        return True
+
+
+def test_control_is_explicit_and_bound_to_one_run():
+    mod, host, runs = load(), Host(), ControlRuns()
+    runs.ctx = Ctx(**{'web.host': host, 'runs': runs})
+    mod.mount_web(runs.ctx, {})
+    start, toggle = host.routes['POST', 'control'], host.routes['POST', 'toggle']
+    rpc, mode = runs.rpc['ga-live'], runs.ctx.get('ga-live.mode')
+    request = {'body': {'session_id': 's', 'enabled': True, 'audio': 'none', 'video': 'screen'}}
+    config = {'op': 'config', 'session_id': 's'}
+    runs.active = 'ordinary'
+    assert start(request)[0] == 409 and not runs.starts and not mode.enabled('s')
+    runs.active = None
+    code, state = start(request)
+    assert code == 200 and state['control_run'] == 'control-1' and mode.enabled('s')
+    assert runs.starts == [(mod.CONTROL_TASK, 's', 'ga-live')]
+    assert start(request)[0] == toggle(request)[0] == 409
+    owner = types.SimpleNamespace(session_id='s', run_id=runs.active)
+    other = types.SimpleNamespace(session_id='s', run_id='other')
+    assert not rpc(config, other)['enabled'] and not rpc(config)['enabled']
+    assert not rpc({**config, 'session_id': 'other'}, owner)['enabled']
+    assert rpc(config, owner)['control'] and rpc(config, owner)['audio'] == 'none'
+    status = {'op': 'status', 'session_id': 's', 'live': True}
+    assert not rpc(status, other)['ok'] and rpc(status, owner)['ok']
+    finish = runs.ctx.handlers['run.finished']
+    finish({'session_id': 's', 'run_id': other.run_id})
+    assert mode.enabled('s')
+    assert toggle({'body': {'session_id': 's', 'enabled': False}})[0] == 200
+    assert runs.cancelled == [owner.run_id] and not mode.enabled('s')
+    assert not rpc(status, owner)['ok']
+    finish({'session_id': 's', 'run_id': owner.run_id})
+    runs.active = None
+    assert start(request)[0] == 200
+    finish({'session_id': 's', 'run_id': runs.active})
+    assert not mode.enabled('s') and not rpc(config)['enabled']
+    assert toggle(request)[0] == 200 and 'control' not in rpc(config)
+
+
+def test_control_rejects_demo_and_rolls_back_failed_start(monkeypatch):
+    mod, runs = load(), ControlRuns()
+    request = {'body': {'session_id': 's', 'enabled': True, 'video': 'screen', 'audio': 'none'}}
+    for demo in (True, False):
+        host = Host()
+        runs.ctx = Ctx(**{'web.host': host, 'runs': runs})
+        mod.mount_web(runs.ctx, {'demo': demo})
+        def fail(*args, **kwargs):
+            raise RuntimeError('busy')
+        monkeypatch.setattr(runs, 'start', fail)
+        code, _ = host.routes['POST', 'control'](request)
+        assert code == (400 if demo else 409)
+        assert not runs.ctx.get('ga-live.mode').enabled('s')
+        assert not runs.starts and not runs.cancelled
+
+
 class WorkerHost:
     def __init__(self, enabled):
         self.enabled, self.emitted, self.calls, self.push = enabled, [], [], {}
@@ -226,6 +295,83 @@ class WorkerHost:
         self.emitted.append((name, data))
     def on_push(self, topic, fn):
         self.push[topic] = fn; return lambda: None
+
+
+def _dispatch_result(gen):
+    with pytest.raises(StopIteration) as done:
+        next(gen)
+    return done.value.value
+
+
+@pytest.mark.parametrize("failure", ["rpc", "denied", "recorder"])
+def test_control_fails_closed_before_first_model_request(fake_live, tmp_path, monkeypatch, failure):
+    mod = load()
+    ctx, wh, h = Ctx(), WorkerHost(True), handler(tmp_path)
+    original = h.dispatch = lambda *a: pytest.fail("unguarded tool")
+    client = types.SimpleNamespace(chat=lambda **k: pytest.fail("unexpected model call"))
+    chat = client.chat
+    rpc = wh.call
+
+    def call(service, body, timeout=None):
+        if body["op"] == "config":
+            if failure == "rpc":
+                raise TimeoutError("unavailable")
+            return {**rpc(service, body), "control": failure != "denied"}
+        return rpc(service, body)
+
+    def fail(*a, **kw):
+        raise OSError("recorder failed")
+
+    wh.call = call
+    monkeypatch.setattr(mod.capture, "launch", fail)
+    mod._worker(ctx, wh, {"session_id": "s"})
+    ctx.handlers["agent.native_before"]({"source": mod.SERVICE})
+    g = {"handler": h, "client": client}
+    ctx.handlers["ga.agent_before"](g, lambda g: None)
+    assert h.max_turns == 50 and wh.emitted[-1][1]["error"]
+    assert ("recorder failed" in wh.emitted[-1][1]["error"]) is (failure == "recorder")
+    ctx.handlers["ga.llm_before"](g, lambda g: None)
+    response = client.chat(messages=[], tools=[])
+    assert "GA Live" in next(response)
+    assert not _dispatch_result(response).tool_calls and client.chat is chat
+    assert _dispatch_result(h.dispatch("code_run")).should_exit
+    ctx.handlers["ga.agent_after"](g, lambda g: None)
+    assert h.dispatch is original and not fake_live
+
+
+@pytest.mark.parametrize("end", ["eof", "stop", "abort"])
+def test_control_blocks_pending_tools_after_stop(fake_live, tmp_path, end):
+    mod = load()
+    ctx, wh, h = Ctx(), WorkerHost(True), handler(tmp_path)
+    rpc = wh.call
+    wh.call = lambda svc, body, timeout=None: {**rpc(svc, body), "control": True}
+    calls = []
+
+    def dispatch(name):
+        calls.append(name)
+        yield from ()
+        return "ran"
+
+    h.dispatch = dispatch
+    mod._worker(ctx, wh, {"session_id": "s"})
+    ctx.handlers["agent.native_before"]({"source": mod.SERVICE})
+    g = {"handler": h}
+    ctx.handlers["ga.agent_before"](g, lambda g: None)
+    try:
+        assert _dispatch_result(h.dispatch("first")) == "ran"
+        ctx.handlers["ga.agent_after"]({"handler": handler(tmp_path)}, lambda g: None)
+        if end == "eof":
+            fake_live[0].code = 1
+        elif end == "abort":
+            h.code_stop_signal = True
+        else:
+            wh.push["live_stop"]()
+        assert _dispatch_result(h.dispatch("second")).should_exit
+        assert calls == ["first"]
+    finally:
+        ctx.handlers["ga.agent_after"](g, lambda g: None)
+    assert h.dispatch is dispatch and not h._done_hooks
+    assert wait(lambda: not wh.emitted[-1][1]["live"])
 
 
 def test_worker_starts_only_when_enabled_and_stops_after(fake_live, tmp_path):

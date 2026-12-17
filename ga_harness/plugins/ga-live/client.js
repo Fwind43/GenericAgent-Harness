@@ -1,7 +1,9 @@
 (function(jsxRuntime, react, sdk) {
   "use strict";
-  function SourcePicker({ api, initial, busy, onClose, onStart }) {
+  function SourcePicker({ api, initial, busy, running, onClose, onStart }) {
     const demo = initial.demo;
+    const [control, setControl] = react.useState(false);
+    const canControl = !!initial.control_supported && !running && !demo;
     const [audio, setAudio] = react.useState(demo && initial.audio !== "none" ? "default" : initial.audio);
     const [video, setVideo] = react.useState(initial.video);
     const [vision, setVision] = react.useState(initial.vision_model || "");
@@ -57,7 +59,7 @@
     const missingVideo = !["screen", "camera", ...inputs.video].includes(video);
     const [continuous, setContinuous] = react.useState(false);
     const needsSpeech = continuous && !noMic && !speech;
-    const blocked = busy || loading || modelsLoading || missingMic || missingVideo || missingModel || needsSpeech;
+    const blocked = control && !canControl || busy || loading || modelsLoading || missingMic || missingVideo || missingModel || needsSpeech;
     const title = sdk.T("GA Live · 选择来源", "GA Live · Choose sources");
     const unavailable = sdk.T("不可用", "Unavailable");
     const modelField = (kind, label, value, change) => /* @__PURE__ */ jsxRuntime.jsxs("label", { className: "model-field", style: { marginTop: 12 }, children: [
@@ -92,8 +94,28 @@
       ] }),
       /* @__PURE__ */ jsxRuntime.jsxs("form", { className: "dialog-content", onSubmit: (event) => {
         event.preventDefault();
-        if (!blocked) void onStart({ audio, video, vision_model: vision, speech_model: noMic ? "" : speech, continuous }).catch((reason) => setError(reason instanceof Error ? reason.message : String(reason)));
+        if (!blocked) void onStart({ audio, video, vision_model: vision, speech_model: noMic ? "" : speech, continuous }, control).catch((reason) => setError(reason instanceof Error ? reason.message : String(reason)));
       }, children: [
+        /* @__PURE__ */ jsxRuntime.jsxs("label", { className: "model-field", children: [
+          sdk.T("工作模式", "Mode"),
+          /* @__PURE__ */ jsxRuntime.jsxs(
+            "select",
+            {
+              name: "mode",
+              value: control ? "control" : "guide",
+              disabled: busy,
+              onChange: (event) => {
+                setControl(event.target.value === "control");
+                setError("");
+              },
+              children: [
+                /* @__PURE__ */ jsxRuntime.jsx("option", { value: "guide", children: sdk.T("引导当前或下次任务", "Guide the current or next task") }),
+                /* @__PURE__ */ jsxRuntime.jsx("option", { value: "control", disabled: !canControl, children: sdk.T("电脑控制 · 立即启动新任务", "Computer control · start a new task now") })
+              ]
+            }
+          )
+        ] }),
+        /* @__PURE__ */ jsxRuntime.jsx("p", { className: "model-help", children: !initial.control_supported ? sdk.T("当前后端不支持电脑控制。请更新 GA Live 至 0.8.0 或更高版本，待任务结束后重启 GAH。", "Computer control needs GA Live 0.8.0 or newer. Update and restart GAH after your tasks finish.") : demo ? sdk.T("演示模式不支持电脑控制。", "Computer control is unavailable in demo mode.") : running ? sdk.T("电脑控制需要空闲会话。请新建会话或等待当前任务结束。", "Computer control needs an idle session. Open a new session or wait for this task to finish.") : control ? sdk.T("点击启动后，主模型会用 GA 工具执行你说出或发送的指令。建议选「整个屏幕」。从「＋」关闭将停止本次控制任务。", "The chat model will use GA tools to act on spoken or typed instructions. Choose Entire screen for desktop feedback. Turn off from + to stop this task.") : sdk.T("此模式只为任务提供音画，不会自动启动任务。", "This mode supplies audio and video without starting a task.") }),
         /* @__PURE__ */ jsxRuntime.jsxs("label", { className: "model-field", children: [
           sdk.T("麦克风", "Microphone"),
           /* @__PURE__ */ jsxRuntime.jsxs("select", { name: "audio", value: audio, disabled: busy || loading, onChange: (event) => {
@@ -153,12 +175,12 @@
           " ",
           sdk.T("任务运行或待命时，发送纯文字即可引导当前任务；带附件的消息仍会排队。", "While the task is running or waiting, send plain text to guide it. Messages with attachments stay in the queue."),
           " ",
-          sdk.T("当前或下次任务开始录制，文件保存在本机。续听和独立模型可能额外计费。", "Recording starts with the current or next task and is saved locally. Extra turns and separate models may incur charges.")
+          sdk.T("录制文件保存在本机。续听和独立模型可能额外计费。", "Recordings are saved locally. Extra turns and separate models may incur charges.")
         ] }),
         error && /* @__PURE__ */ jsxRuntime.jsx("p", { role: "alert", className: "model-help", children: error }),
         /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "model-actions", children: [
           /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "secondary", disabled: busy, onClick: onClose, children: sdk.T("取消", "Cancel") }),
-          /* @__PURE__ */ jsxRuntime.jsx("button", { type: "submit", disabled: blocked, children: busy ? sdk.T("开启中…", "Starting…") : sdk.T("开启 GA Live", "Turn on GA Live") })
+          /* @__PURE__ */ jsxRuntime.jsx("button", { type: "submit", disabled: blocked, children: busy ? sdk.T("开启中…", "Starting…") : control ? sdk.T("启动电脑控制", "Start computer control") : sdk.T("开启 GA Live", "Turn on GA Live") })
         ] })
       ] })
     ] });
@@ -192,7 +214,7 @@
           setKnown(true);
           setUnavailable(false);
           if (data.enabled) setChoosing(false);
-          if (data.enabled && running || data.live) timer = window.setTimeout(refresh, 1500);
+          if (data.control_run || data.enabled && running || data.live) timer = window.setTimeout(refresh, 1500);
         } catch {
           if (!alive) return;
           setUnavailable(true);
@@ -205,18 +227,18 @@
         window.clearTimeout(timer);
       };
     }, [api, sid, running, busy]);
-    const toggle = async (choice) => {
+    const toggle = async (choice, control = false) => {
       if (api.state().session_id !== sid || busy) return;
       setBusy(true);
       try {
-        const data = await api.post("toggle", { session_id: sid, enabled: !!choice, ...choice });
+        const data = await api.post(control ? "control" : "toggle", { session_id: sid, enabled: !!choice, ...choice });
         setLive({ ...OFF, ...data });
         setChoosing(false);
       } finally {
         setBusy(false);
       }
     };
-    const label = unavailable ? sdk.T("GA Live：状态暂不可用", "GA Live: status unavailable") : !known ? sdk.T("GA Live：读取状态中…", "GA Live: checking…") : !live.enabled && live.live ? sdk.T("GA Live：停止中…", "GA Live: stopping…") : !live.enabled ? sdk.T("开启 GA Live…", "Turn on GA Live…") : live.error ? sdk.T("GA Live：录制失败（点击关闭）", "GA Live: failed (click to turn off)") : live.live && live.audio_mode === "unsupported" ? sdk.T("录制中 · 模型不接收音频", "Recording · model cannot receive audio") : live.live && live.continuous ? live.audio_mode === "off" ? sdk.T("GA Live：持续观察 · 仅画面", "GA Live: continuous · video only") : sdk.T("GA Live：持续观察 · 语音引导", "GA Live: continuous · voice guidance") : live.live && live.audio_mode === "off" ? sdk.T("GA Live：仅画面（未录音）", "GA Live: video only (mic off)") : live.live && live.audio_mode === "transcribe" ? sdk.T("GA Live：录制中 · 独立转写", "GA Live: recording · separate transcription") : live.live && live.audio_mode === "on" ? sdk.T("GA Live：音画录制中", "GA Live: recording audio and video") : live.live ? sdk.T("GA Live：录制中（点击关闭）", "GA Live: recording (click to stop)") : running ? sdk.T("GA Live：等待录制（点击关闭）", "GA Live: pending (click to turn off)") : sdk.T("GA Live：等待发送消息（点击关闭）", "GA Live: waiting for a message (click to turn off)");
+    const label = unavailable ? sdk.T("GA Live：状态暂不可用", "GA Live: status unavailable") : !known ? sdk.T("GA Live：读取状态中…", "GA Live: checking…") : !live.enabled && (live.live || live.control_run) ? sdk.T("GA Live：停止中…", "GA Live: stopping…") : !live.enabled && live.error ? sdk.T("GA Live：上次任务失败（点击重试）", "GA Live: previous task failed (retry)") : !live.enabled ? sdk.T("开启 GA Live…", "Turn on GA Live…") : live.error ? sdk.T("GA Live：录制失败（点击关闭）", "GA Live: failed (click to turn off)") : live.control_run && !live.live ? sdk.T("GA Live：启动电脑控制中（点击停止）", "GA Live: starting computer control (stop)") : live.control_run && live.audio_mode === "unsupported" ? sdk.T("GA Live：电脑控制 · 请打字（不支持语音）", "GA Live: computer control · type only (no audio support)") : live.control_run && live.audio_mode === "off" ? sdk.T("GA Live：电脑控制 · 仅文字（点击停止）", "GA Live: computer control · text only (stop)") : live.control_run ? sdk.T("GA Live：电脑控制（点击停止）", "GA Live: computer control (click to stop)") : live.live && live.audio_mode === "unsupported" ? sdk.T("GA Live：录制中 · 模型不接收音频", "GA Live: recording · model cannot receive audio") : live.live && live.continuous ? live.audio_mode === "off" ? sdk.T("GA Live：持续观察 · 仅画面", "GA Live: continuous · video only") : sdk.T("GA Live：持续观察 · 语音引导", "GA Live: continuous · voice guidance") : live.live && live.audio_mode === "off" ? sdk.T("GA Live：仅画面（未录音）", "GA Live: video only (mic off)") : live.live && live.audio_mode === "transcribe" ? sdk.T("GA Live：录制中 · 独立转写", "GA Live: recording · separate transcription") : live.live && live.audio_mode === "on" ? sdk.T("GA Live：音画录制中", "GA Live: recording audio and video") : live.live ? sdk.T("GA Live：录制中（点击关闭）", "GA Live: recording (click to stop)") : running ? sdk.T("GA Live：等待录制（点击关闭）", "GA Live: pending (click to turn off)") : sdk.T("GA Live：等待发送消息（点击关闭）", "GA Live: waiting for a message (click to turn off)");
     return /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
       /* @__PURE__ */ jsxRuntime.jsxs(
         "button",
@@ -225,7 +247,7 @@
           role: "menuitemcheckbox",
           "aria-checked": known && live.enabled,
           className: "gah-menu-item",
-          disabled: busy || !known || !live.enabled && (unavailable || live.live),
+          disabled: busy || !known || !live.enabled && (unavailable || live.live || !!live.control_run),
           onClick: () => live.enabled ? void toggle().catch((error) => api.notice(errText(error))) : setChoosing(true),
           title: known && live.error || (known && live.live ? live.audio_mode === "unsupported" ? sdk.T("录音保存在本地，当前模型只接收画面。点击关闭。", "Audio stays local. This model only receives frames. Click to stop.") : sdk.T("点击关闭 GA Live", "Click to stop GA Live") : sdk.T("选择麦克风、画面来源和模型", "Choose microphone, video source and models")),
           children: [
@@ -234,7 +256,7 @@
           ]
         }
       ),
-      choosing && /* @__PURE__ */ jsxRuntime.jsx(SourcePicker, { api, initial: live, busy, onClose: () => setChoosing(false), onStart: toggle })
+      choosing && /* @__PURE__ */ jsxRuntime.jsx(SourcePicker, { api, initial: live, running, busy, onClose: () => setChoosing(false), onStart: toggle })
     ] });
   }
   function GaLivePlugin({ api }) {

@@ -6,12 +6,15 @@ type Choices = Record<ModelKey, [string, string][]>;
 export type Sources = { audio: string; video: string; continuous?: boolean } & Partial<Record<ModelKey, string>>;
 type Inputs = { audio: string[]; video: string[] };
 type Props = {
-  api: PluginAPI; initial: Sources & { demo?: boolean }; busy: boolean;
-  onClose: () => void; onStart: (choice: Sources) => Promise<void>;
+  api: PluginAPI; initial: Sources & { demo?: boolean; control_supported?: boolean }; busy: boolean; running: boolean;
+  onClose: () => void; onStart: (choice: Sources, control: boolean) => Promise<void>;
 };
 
-export function SourcePicker({ api, initial, busy, onClose, onStart }: Props) {
+export function SourcePicker({ api, initial, busy, running, onClose, onStart }: Props) {
   const demo = initial.demo;
+  // Always require an explicit new choice, even after a previous control task.
+  const [control, setControl] = useState(false);
+  const canControl = !!initial.control_supported && !running && !demo;
   const [audio, setAudio] = useState(demo && initial.audio !== 'none' ? 'default' : initial.audio);
   const [video, setVideo] = useState(initial.video);
   const [vision, setVision] = useState(initial.vision_model || '');
@@ -61,7 +64,7 @@ export function SourcePicker({ api, initial, busy, onClose, onStart }: Props) {
   const missingVideo = !['screen', 'camera', ...inputs.video].includes(video);
   const [continuous, setContinuous] = useState(false);
   const needsSpeech = continuous && !noMic && !speech;
-  const blocked = busy || loading || modelsLoading || missingMic || missingVideo || missingModel || needsSpeech;
+  const blocked = (control && !canControl) || busy || loading || modelsLoading || missingMic || missingVideo || missingModel || needsSpeech;
   const title = T('GA Live · 选择来源', 'GA Live · Choose sources');
   const unavailable = T('不可用', 'Unavailable');
   const modelField = (kind: ModelKey, label: string, value: string, change: (key: string) => void) => (
@@ -84,8 +87,21 @@ export function SourcePicker({ api, initial, busy, onClose, onStart }: Props) {
     </div>
     <form className="dialog-content" onSubmit={event => {
       event.preventDefault();
-      if (!blocked) void onStart({ audio, video, vision_model: vision, speech_model: noMic ? '' : speech, continuous }).catch(reason => setError(reason instanceof Error ? reason.message : String(reason)));
+      if (!blocked) void onStart({ audio, video, vision_model: vision, speech_model: noMic ? '' : speech, continuous }, control).catch(reason => setError(reason instanceof Error ? reason.message : String(reason)));
     }}>
+      <label className="model-field">{T('工作模式', 'Mode')}
+        <select name="mode" value={control ? 'control' : 'guide'} disabled={busy}
+          onChange={event => { setControl(event.target.value === 'control'); setError(''); }}>
+          <option value="guide">{T('引导当前或下次任务', 'Guide the current or next task')}</option>
+          <option value="control" disabled={!canControl}>{T('电脑控制 · 立即启动新任务', 'Computer control · start a new task now')}</option>
+        </select>
+      </label>
+      <p className="model-help">{!initial.control_supported
+        ? T('当前后端不支持电脑控制。请更新 GA Live 至 0.8.0 或更高版本，待任务结束后重启 GAH。', 'Computer control needs GA Live 0.8.0 or newer. Update and restart GAH after your tasks finish.')
+        : demo ? T('演示模式不支持电脑控制。', 'Computer control is unavailable in demo mode.')
+        : running ? T('电脑控制需要空闲会话。请新建会话或等待当前任务结束。', 'Computer control needs an idle session. Open a new session or wait for this task to finish.')
+        : control ? T('点击启动后，主模型会用 GA 工具执行你说出或发送的指令。建议选「整个屏幕」。从「＋」关闭将停止本次控制任务。', 'The chat model will use GA tools to act on spoken or typed instructions. Choose Entire screen for desktop feedback. Turn off from + to stop this task.')
+        : T('此模式只为任务提供音画，不会自动启动任务。', 'This mode supplies audio and video without starting a task.')}</p>
       <label className="model-field">{T('麦克风', 'Microphone')}
         <select name="audio" value={audio} disabled={busy || loading} onChange={event => { setAudio(event.target.value); setError(''); }}>
           <option value="default">{demo ? T('测试音', 'Test tone') : T('自动选择麦克风', 'Automatic microphone')}</option>
@@ -123,12 +139,12 @@ export function SourcePicker({ api, initial, busy, onClose, onStart }: Props) {
           : T('主模型支持音频时才会收到新录音。', 'New audio goes to the chat model only if it accepts audio.')}
         {(vision || (!noMic && speech)) && T('独立处理的内容仅以文字交给主模型，失败不改为直送。', ' Only text from separate models goes to chat. Failures never switch to direct delivery.')}
         {' '}{T('任务运行或待命时，发送纯文字即可引导当前任务；带附件的消息仍会排队。', 'While the task is running or waiting, send plain text to guide it. Messages with attachments stay in the queue.')}
-        {' '}{T('当前或下次任务开始录制，文件保存在本机。续听和独立模型可能额外计费。', 'Recording starts with the current or next task and is saved locally. Extra turns and separate models may incur charges.')}
+        {' '}{T('录制文件保存在本机。续听和独立模型可能额外计费。', 'Recordings are saved locally. Extra turns and separate models may incur charges.')}
       </p>
       {error && <p role="alert" className="model-help">{error}</p>}
       <div className="model-actions">
         <button type="button" className="secondary" disabled={busy} onClick={onClose}>{T('取消', 'Cancel')}</button>
-        <button type="submit" disabled={blocked}>{busy ? T('开启中…', 'Starting…') : T('开启 GA Live', 'Turn on GA Live')}</button>
+        <button type="submit" disabled={blocked}>{busy ? T('开启中…', 'Starting…') : control ? T('启动电脑控制', 'Start computer control') : T('开启 GA Live', 'Turn on GA Live')}</button>
       </div>
     </form>
   </Modal>;

@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { useHost, T, defineReact, type PluginAPI } from '@gah/sdk';
 import { SourcePicker, type Sources } from './SourcePicker';
 
-type LiveState = Sources & { enabled: boolean; live: boolean; demo?: boolean; path?: string | null; error?: string | null;
+type LiveState = Sources & { control_supported?: boolean; control_run?: string | null; enabled: boolean; live: boolean; demo?: boolean; path?: string | null; error?: string | null;
   audio_mode?: 'off' | 'unsupported' | 'on' | 'transcribe' | null };
 const OFF: LiveState = { enabled: false, live: false, audio: 'default', video: 'screen' };
 const errText = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -39,7 +39,7 @@ function SessionMenu({ api, sid, running }: { api: PluginAPI; sid: string; runni
         setKnown(true);
         setUnavailable(false);
         if (data.enabled) setChoosing(false);
-        if ((data.enabled && running) || data.live) timer = window.setTimeout(refresh, 1500);
+        if (data.control_run || (data.enabled && running) || data.live) timer = window.setTimeout(refresh, 1500);
       } catch {
         if (!alive) return;
         setUnavailable(true);
@@ -49,21 +49,26 @@ function SessionMenu({ api, sid, running }: { api: PluginAPI; sid: string; runni
     void refresh();
     return () => { alive = false; window.clearTimeout(timer); };
   }, [api, sid, running, busy]);
-  const toggle = async (choice?: Sources) => {
+  const toggle = async (choice?: Sources, control = false) => {
     if (api.state().session_id !== sid || busy) return;
     setBusy(true);
     try {
-      const data = await api.post<LiveState>('toggle', { session_id: sid, enabled: !!choice, ...choice });
+      const data = await api.post<LiveState>(control ? 'control' : 'toggle', { session_id: sid, enabled: !!choice, ...choice });
       setLive({ ...OFF, ...data });
       setChoosing(false);
     } finally { setBusy(false); }
   };
   const label = unavailable ? T('GA Live：状态暂不可用', 'GA Live: status unavailable')
     : !known ? T('GA Live：读取状态中…', 'GA Live: checking…')
-    : !live.enabled && live.live ? T('GA Live：停止中…', 'GA Live: stopping…')
+    : !live.enabled && (live.live || live.control_run) ? T('GA Live：停止中…', 'GA Live: stopping…')
+    : !live.enabled && live.error ? T('GA Live：上次任务失败（点击重试）', 'GA Live: previous task failed (retry)')
     : !live.enabled ? T('开启 GA Live…', 'Turn on GA Live…')
     : live.error ? T('GA Live：录制失败（点击关闭）', 'GA Live: failed (click to turn off)')
-    : live.live && live.audio_mode === 'unsupported' ? T('录制中 · 模型不接收音频', 'Recording · model cannot receive audio')
+    : live.control_run && !live.live ? T('GA Live：启动电脑控制中（点击停止）', 'GA Live: starting computer control (stop)')
+    : live.control_run && live.audio_mode === 'unsupported' ? T('GA Live：电脑控制 · 请打字（不支持语音）', 'GA Live: computer control · type only (no audio support)')
+    : live.control_run && live.audio_mode === 'off' ? T('GA Live：电脑控制 · 仅文字（点击停止）', 'GA Live: computer control · text only (stop)')
+    : live.control_run ? T('GA Live：电脑控制（点击停止）', 'GA Live: computer control (click to stop)')
+    : live.live && live.audio_mode === 'unsupported' ? T('GA Live：录制中 · 模型不接收音频', 'GA Live: recording · model cannot receive audio')
     : live.live && live.continuous ? (live.audio_mode === 'off'
       ? T('GA Live：持续观察 · 仅画面', 'GA Live: continuous · video only')
       : T('GA Live：持续观察 · 语音引导', 'GA Live: continuous · voice guidance'))
@@ -75,7 +80,7 @@ function SessionMenu({ api, sid, running }: { api: PluginAPI; sid: string; runni
     : T('GA Live：等待发送消息（点击关闭）', 'GA Live: waiting for a message (click to turn off)');
   return <>
     <button type="button" role="menuitemcheckbox" aria-checked={known && live.enabled} className="gah-menu-item"
-      disabled={busy || !known || (!live.enabled && (unavailable || live.live))}
+      disabled={busy || !known || (!live.enabled && (unavailable || live.live || !!live.control_run))}
       onClick={() => live.enabled ? void toggle().catch(error => api.notice(errText(error))) : setChoosing(true)}
       title={(known && live.error) || (known && live.live
         ? live.audio_mode === 'unsupported'
@@ -84,7 +89,7 @@ function SessionMenu({ api, sid, running }: { api: PluginAPI; sid: string; runni
         : T('选择麦克风、画面来源和模型', 'Choose microphone, video source and models'))}>
       <Icon on={known && live.live} /><span>{label}</span>
     </button>
-    {choosing && <SourcePicker api={api} initial={live} busy={busy} onClose={() => setChoosing(false)} onStart={toggle} />}
+    {choosing && <SourcePicker api={api} initial={live} running={running} busy={busy} onClose={() => setChoosing(false)} onStart={toggle} />}
   </>;
 }
 

@@ -1,16 +1,17 @@
 """GA Live source selection in an isolated host. No capture worker or model."""
-from tests.test_ga_live_plugin import Ctx, Runs, load
+from tests.test_ga_live_plugin import Ctx, ControlRuns, load
 from tests.test_ui_web_output_browser import browser, output_app, pw, shot
 
 
 def test_live_source_picker(output_app, browser, monkeypatch):
     fe, _, base = output_app
-    mod, runs = load(), Runs()
+    mod, runs = load(), ControlRuns()
     devices = {"audio": ["Mic A", "USB Mic B"], "video": ["Camera A", "USB Camera B"]}
     monkeypatch.setattr(mod.capture, "available_inputs", lambda: devices)
     models = [("claude_vision", "Vision"), ("oai_audio", "Audio")]
     monkeypatch.setattr(mod, "_model_choices", lambda: models)
-    mod.mount_web(Ctx(**{"web.host": fe.web, "runs": runs}), {})
+    runs.ctx = Ctx(**{"web.host": fe.web, "runs": runs})
+    mod.mount_web(runs.ctx, {})
     sid = fe.sessions.current(light=True)["id"]
 
     def config():
@@ -87,6 +88,24 @@ def test_live_source_picker(output_app, browser, monkeypatch):
         submit.click()
         pw.expect(dialog).not_to_be_visible()
         assert config() == {"enabled": True, "audio": "none", "video": "USB Camera B", "demo": False}
+        assert not runs.starts
+        toggle(True)
+        toggle(False)
+        mode = dialog.locator('select[name="mode"]')
+        pw.expect(mode).to_have_value('guide')
+        mode.select_option('control')
+        video.select_option('screen')
+        pw.expect(submit).to_be_enabled()
+        shot(page, 'ga-live-control')
+        assert not runs.starts
+        submit.click()
+        pw.expect(dialog).not_to_be_visible()
+        assert runs.starts == [(mod.CONTROL_TASK, sid, 'ga-live')]
+        assert runs.ctx.get('ga-live.mode').enabled(sid)
+        with page.expect_response(lambda r: r.url.endswith('/toggle') and r.request.method == 'POST'):
+            toggle(True)
+        assert runs.cancelled == ['control-1']
+        assert not runs.ctx.get('ga-live.mode').enabled(sid)
         assert not errors
     finally:
         page.close()
