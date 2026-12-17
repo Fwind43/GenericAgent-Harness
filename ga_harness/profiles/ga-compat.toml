@@ -28,6 +28,12 @@ name = "ga-usage"
 [[plugins]]
 name = "ga-file-changes"
 
+# beta: adapts GA's history window and trim keep rate from measured token usage, with
+# optional per-model manual rules; off by default because it changes trimming
+[[plugins]]
+name = "ga-adaptive-context"
+disabled = true
+
 [[plugins]]
 name = "ga-core"
 

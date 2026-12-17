@@ -1,0 +1,51 @@
+name = "ga-adaptive-context"
+version = "0.4.0"
+category = "extension"
+entry = "main:apply"
+description = "Beta: adapt GA's history budget and trim keep rate from measured token usage, and show estimates in chat."
+description_zh = "内测：按实测 token 比值、历史压力与工具活动调节窗口和裁剪保留比例，在聊天框显示预算和估算占用。未列出的模型按 256K 容量。"
+inject = ["ga.hooks"]
+provides = []
+
+[settings.show_indicator]
+type = "boolean"
+default = true
+label = "Show context window in chat"
+label_zh = "在聊天框显示上下文窗口"
+description = "Show budget and estimated usage. Off stops new indicator events without changing the policy."
+description_zh = "显示窗口、估算占用与调节原因。关闭后新任务不再发送读数，不影响动态调节或调试日志。"
+
+[settings.base_percent]
+type = "integer"
+default = 60
+min = 20
+max = 100
+label = "Starting window (%)"
+label_zh = "起始窗口（原窗口的百分比）"
+description = "Start small; grow before a busy turn is trimmed."
+description_zh = "从较小预算起步，历史增长时提前扩窗。"
+
+[settings.model_limits]
+type = "string"
+multiline = true
+default = "{}"
+label = "Per-model capacity in tokens (JSON)"
+label_zh = "各模型的上下文容量（token，JSON）"
+description = "Exact GA-Harness model keys mapped to the model's context capacity in tokens. Unlisted models assume 256000."
+description_zh = '按模型配置名精确匹配，如 {"demo": 128000}，值为模型上下文容量（token）。未列出时按 256000。窗口最多用到容量的 75%，其余留给系统提示、工具定义和输出。'
+
+[settings.manual_rules]
+type = "string"
+default = "[]"
+label = "Manual rules (edit in Settings > Context rules)"
+label_zh = "手动规则（请在 设置 > 上下文手动规则 面板中编辑）"
+description = "Written by the Context rules panel: per-model fixed window and keep rate, wildcards allowed. Malformed content disables all manual rules."
+description_zh = "由“上下文手动规则”面板写入：按模型固定窗口与裁剪保留比例，模型名支持通配。内容无法解析时所有手动规则失效，回到自适应。"
+
+[settings.debug]
+type = "boolean"
+default = false
+label = "Log budget changes"
+label_zh = "记录窗口变化"
+description = "Worker stderr only. No prompts, model names or tool arguments."
+description_zh = "仅在 Worker 标准错误中记录预算数字与原因，不含正文、模型名或工具参数。"

@@ -1,0 +1,575 @@
+"""Offline tests for the built-in ga-adaptive-context plugin."""
+import importlib.util
+import os
+import re
+from pathlib import Path
+import shutil
+import socket
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+import ga_harness
+
+NAME = 'ga-adaptive-context'
+ROOT = Path(ga_harness.__file__).resolve().parent / 'plugins' / NAME
+
+
+def _load_policy():
+    # Plugin directories are not importable packages; load the module by path.
+    spec = importlib.util.spec_from_file_location('gac_policy_under_test', ROOT / 'policy.py')
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_policy = _load_policy()
+Budget, ceiling, check_rules, decide = _policy.Budget, _policy.ceiling, _policy.check_rules, _policy.decide
+keep_rate, learn, match_rule = _policy.keep_rate, _policy.learn, _policy.match_rule
+parse_limits, parse_rules = _policy.parse_limits, _policy.parse_rules
+
+
+@pytest.fixture(autouse=True)
+def isolated(tmp_path, monkeypatch):
+    for key in list(os.environ):
+        if key.upper().startswith('GAH_'):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv('GAH_HOME', str(tmp_path / 'home'))
+    monkeypatch.chdir(tmp_path)
+
+    def offline(*a, **kw):
+        pytest.fail('unexpected network call')
+
+    monkeypatch.setattr(socket.socket, 'connect', offline)
+    monkeypatch.setattr(socket.socket, 'connect_ex', offline)
+    monkeypatch.setattr(socket, 'getaddrinfo', offline)
+
+
+def test_limits():
+    for bad in ('', None, '[]', 'no', '{"x":8,"x":10}', '{"x":true}',
+                '{"x":0}', '{"x":2000001}', '{"x":"3"}', '{"*":200}'):
+        assert not parse_limits(bad)
+    assert parse_limits('{"A":40000,"b":3.0}') == {'A': 40000}
+
+
+def test_pressure_and_hysteresis():
+    def step(prev, cost, busy=False):
+        return decide(prev, 1000, 1800, 60, cost, busy)
+    start = step(None, 0)
+    assert start.window == 600
+    assert step(start, 1300).window == 600
+    busy = step(start, 1300, True)
+    assert busy.window == 800 and busy.reason == 'tools'
+    expanded = step(busy, 3100)
+    assert expanded.window == 1292
+    assert step(expanded, 8000).window == 1800
+    held = step(step(expanded, 10), 10)
+    assert held.window == expanded.window and held.quiet == 2
+    assert step(held, 10, True).quiet == 0
+    assert step(held, 10).window == 1092
+
+
+def test_ceiling_never_forces_an_early_cut():
+    for limit in (400, 1000, 1800):
+        for busy in (False, True):
+            for cost in range(0, limit * 3 + 1, 13):
+                result = decide(Budget(1000, 2), 1000, limit, 60, cost, busy)
+                assert 0 < result.window <= limit and result.window * 3 >= cost
+
+
+def test_rate_ceiling_and_keep_rate():
+    assert learn(500, 1000) == 0.5
+    assert learn(10, 1000) == 0.25 and learn(5000, 1000) == 1.5
+    for bad in (None, True, 0, -1, 1.0):
+        assert learn(bad, 1000) is None
+    assert learn(500, 0) is None
+    assert ceiling(256000, 1000, None, False) == 1000
+    assert ceiling(256000, 1000, 0.5, False) == 128000
+    assert ceiling(300, 1000, 0.5, False) == 1000
+    assert ceiling(300, 1000, 0.5, True) == 150
+    assert keep_rate(0.6, 3000, [150, 150]) == 0.6
+    assert keep_rate(0.6, 3000, [150, 150, 150]) == 0.4
+    assert keep_rate(0.6, 60000, [100, 100, 9000]) == 0.8
+    assert keep_rate(0.6, 3000, [900, 900, 900]) == 0.3
+
+
+def report(rt, core, sess, tokens, name=None, fresh=True):
+    """What GA records for a finished request, then the llm_after hook."""
+    core.STATS.update(session=name or sess.name, inp=tokens,
+                      t_start=core.STATS.get('t_start', 0) + int(fresh))
+    rt.ctx.waterfall('ga.llm_after', {'client': SimpleNamespace(backend=sess)})
+
+
+def entry(name, **cfg):
+    return {'name': name, 'disabled': False, 'config': cfg}
+
+
+@pytest.fixture
+def adapter(tmp_path, monkeypatch, request):
+    from ga_harness.kernel import Runtime
+    from ga_harness.kernel.loader import discover, mount
+
+    directory = tmp_path / NAME
+    directory.mkdir()
+    for fn in ('main.py', 'policy.py', 'plugin.toml'):
+        shutil.copyfile(ROOT / fn, directory / fn)
+    rt = Runtime()
+    seen = []
+    kept = []
+
+    class Session:
+        context_win = 1000
+        name = 'a'
+
+    class Mixin(Session):
+        pass
+
+    def trim(history, sess):
+        seen.append(sess.context_win)
+        kept.append(getattr(sess, 'trim_keep_rate', None))
+        if history == ['error']:
+            raise RuntimeError('native')
+        return 'native-result'
+
+    core = SimpleNamespace(BaseSession=Session, MixinSession=Mixin,
+                           trim_messages_history=trim, _message_cost=lambda msg: len(msg),
+                           STATS={}, kept=kept)
+    monkeypatch.setitem(sys.modules, 'llmcore', core)
+    rt.ctx.provide('ga.hooks', object())
+    rt.ctx.provide('run.context', {})
+    events = []
+    rt.ctx.provide('run.host', SimpleNamespace(events=events, emit=lambda *args: events.append(args)))
+    config = getattr(request, 'param', {})
+    mount(rt, [entry(NAME, model_limits='{"allowed":4000}', debug=True, **config)], discover([tmp_path]))
+    assert rt.handles[NAME].state == 'active'
+
+    def arm(sess, key='allowed', tools=False):
+        client = SimpleNamespace(backend=sess, _gah_key=key)
+        data = {'client': client, 'messages': [{'tool_results': ['private'] if tools else []}]}
+        assert rt.ctx.waterfall('ga.llm_before', data) is data
+    try:
+        yield rt, core, arm, seen
+    finally:
+        rt.dispose()
+        assert core.trim_messages_history is trim
+
+
+def test_one_shot_scope_and_no_body_logging(adapter, capsys):
+    rt, core, arm, seen = adapter
+    sess = core.BaseSession()
+    arm(sess, tools=True)
+    core.trim_messages_history([], core.BaseSession())
+    assert core.trim_messages_history(['private' * 200], sess) == 'native-result'
+    core.trim_messages_history([], sess)
+    assert seen == [1000, 800, 1000] and sess.context_win == 1000
+    err = capsys.readouterr().err
+    assert 'reason=tools' in err and 'private' not in err and 'allowed' not in err
+    arm(sess)
+    rt.ctx.waterfall('ga.llm_after', {})
+    core.trim_messages_history([], sess)
+    assert seen[-1] == 1000
+
+
+def test_budget_events_are_minimal_and_refresh_on_hold(adapter):
+    rt, core, arm, seen = adapter
+    sess = core.BaseSession()
+    for n in (200, 201):
+        arm(sess, tools=True)
+        core.trim_messages_history(['private' * n], sess)
+    event = 'plugin.ga-adaptive-context.budget'
+    assert rt.ctx.get('run.host').events == [
+        (event, dict(original=1000, window=800, limit=1000, cost=1400, reason='tools')),
+        (event, dict(original=1000, window=800, limit=1000, cost=1407, reason='hold')),
+    ]
+    assert seen == [800, 800] and sess.context_win == 1000
+
+
+@pytest.mark.parametrize('adapter', [{'show_indicator': False}, {}], indirect=True)
+def test_indicator_failure_or_disabled_does_not_affect_trim(adapter, capsys):
+    rt, core, arm, seen = adapter
+    host = rt.ctx.get('run.host')
+
+    def broken(*args):
+        host.events.append(args)
+        raise OSError('host unavailable')
+
+    host.emit = broken
+    sess = core.BaseSession()
+    arm(sess)
+    assert core.trim_messages_history(['private'], sess) == 'native-result'
+    assert seen == [600] and sess.context_win == 1000
+    assert 'window=600' in capsys.readouterr().err
+    assert len(host.events) == int(rt.handles[NAME].config.get('show_indicator', True))
+
+
+def test_model_match_and_mixin(adapter):
+    rt, core, arm, seen = adapter
+    sess = core.BaseSession()
+    arm(sess)
+    core.trim_messages_history(['x' * 1000], sess)
+    report(rt, core, sess, 500)  # 0.5 tokens per unit: 4000 tokens hold a 2000 window
+    for key in ('allowed', 'Allowed', None):
+        arm(sess, key)
+        core.trim_messages_history(['x' * 5000], sess)
+    mix = core.MixinSession()
+    arm(mix)
+    core.trim_messages_history([], mix)
+    assert seen == [600, 2000, 1000, 1000, 1000]
+
+
+def test_unlisted_model_grows_toward_default_capacity(adapter):
+    rt, core, arm, seen = adapter
+    sess = core.BaseSession()
+    arm(sess, 'other', tools=True)
+    core.trim_messages_history(['x' * 9000], sess)
+    assert seen == [1000]  # nothing measured yet: native ceiling
+    report(rt, core, sess, 4500)
+    arm(sess, 'other', tools=True)
+    core.trim_messages_history(['x' * 9000], sess)
+    assert seen[-1] * 3 >= 9000 and sess.context_win == 1000
+    assert rt.ctx.get('run.host').events[-1][1]['limit'] == 128000
+
+
+def test_foreign_or_stale_usage_is_ignored(adapter):
+    rt, core, arm, seen = adapter
+    sess, other = core.BaseSession(), core.BaseSession()
+    for kw in (dict(name='b'), dict(fresh=False)):
+        arm(sess, 'other')
+        core.trim_messages_history(['x' * 1000], sess)
+        report(rt, core, sess, 500, **kw)
+    arm(sess, 'other')
+    core.trim_messages_history(['x' * 1000], sess)
+    report(rt, core, other, 500)
+    report(rt, core, sess, 500)  # one trim pairs with at most one reading
+    arm(sess, 'other', tools=True)
+    core.trim_messages_history(['x' * 9000], sess)
+    assert seen[-1] == 1000
+    assert rt.ctx.get('run.host').events[-1][1]['limit'] == 1000
+
+
+def test_keep_rate_follows_growth_and_is_restored(adapter):
+    rt, core, arm, seen = adapter
+    sess, pinned = core.BaseSession(), core.BaseSession()
+    pinned.trim_keep_rate = 0.5
+    for target in (sess, pinned):
+        for cost in (1000, 1150, 1300, 1450):
+            arm(target)
+            core.trim_messages_history(['x' * cost], target)
+    # Growth of 150 a turn against a 600 window: 1 - 12 * 150 / 1800 -> floor 0.3.
+    assert core.kept == [0.6, 0.6, 0.6, 0.3, 0.5, 0.5, 0.5, 0.3]
+    assert 'trim_keep_rate' not in vars(sess) and pinned.trim_keep_rate == 0.5
+    sess.trim_keep_rate = 'bad'
+    arm(sess)
+    core.trim_messages_history(['x' * 1600], sess)
+    assert core.kept[-1] == 'bad' and sess.trim_keep_rate == 'bad'
+
+
+def test_failure_preserves_native_behavior(adapter):
+    rt, core, arm, seen = adapter
+    sess = core.BaseSession()
+    arm(sess)
+    with pytest.raises(RuntimeError, match='native'):
+        core.trim_messages_history(['error'], sess)
+    assert seen == [600] and sess.context_win == 1000
+    arm(sess)
+    core.trim_messages_history([None], sess)  # len(None) fails in the estimator
+    assert seen == [600, 1000]
+
+
+MANUAL = ('[{"pattern":"gpt-*","window":3000,"keep":80},'
+          '{"pattern":"gpt-exact","window":5000,"keep":100}]')
+
+
+def test_manual_rules_validation_and_matching():
+    rules = check_rules([{'pattern': ' gpt-* ', 'window': 3000, 'keep': 80},
+                         {'pattern': 'gpt-exact', 'window': 5000, 'keep': 100},
+                         {'pattern': 'a?c', 'window': 1000, 'keep': 10}])
+    assert rules[0] == {'pattern': 'gpt-*', 'window': 3000, 'keep': 80}
+    assert parse_rules(MANUAL) == rules[:2]
+    # An exact pattern wins over an earlier wildcard; matching ignores case.
+    assert match_rule(rules, 'GPT-Exact')['window'] == 5000
+    assert match_rule(rules, 'gpt-4o')['window'] == 3000
+    assert match_rule(rules, 'ABC')['window'] == 1000
+    # Only * and ? are wildcards, and the whole key must match.
+    assert match_rule(rules, 'my-gpt-4o') is None and match_rule(rules, 'abbc') is None
+    assert match_rule(check_rules([{'pattern': 'a.c[1]', 'window': 1000, 'keep': 50}]), 'abc1') is None
+    assert match_rule(rules, None) is None and match_rule(rules, '') is None
+    for bad in ({}, [1], [{'pattern': '', 'window': 3000, 'keep': 80}],
+                [{'pattern': 'x' * 121, 'window': 3000, 'keep': 80}],
+                [{'pattern': 'x', 'window': 999, 'keep': 80}],
+                [{'pattern': 'x', 'window': 2_000_001, 'keep': 80}],
+                [{'pattern': 'x', 'window': 3000.0, 'keep': 80}],
+                [{'pattern': 'x', 'window': True, 'keep': 80}],
+                [{'pattern': 'x', 'window': 3000, 'keep': 9}],
+                [{'pattern': 'x', 'window': 3000, 'keep': 101}],
+                [{'pattern': 'x', 'window': 3000, 'keep': 80}, {'pattern': 'X', 'window': 4000, 'keep': 80}],
+                [{'pattern': str(i), 'window': 3000, 'keep': 80} for i in range(41)]):
+        with pytest.raises(ValueError):
+            check_rules(bad)
+    for raw in ('nope', '{}', '[{"pattern":"x"}]', None, 7):
+        assert parse_rules(raw) == []
+
+
+@pytest.mark.parametrize('adapter', [{'manual_rules': MANUAL}], indirect=True)
+def test_manual_rule_pins_window_and_keep_rate(adapter):
+    rt, core, arm, seen = adapter
+    events = rt.ctx.get('run.host').events
+    sess, pinned, other = core.BaseSession(), core.BaseSession(), core.BaseSession()
+    pinned.trim_keep_rate = 0.5
+    arm(sess, 'gpt-exact')
+    core.trim_messages_history(['x' * 9000], sess)
+    assert (seen[-1], core.kept[-1]) == (5000, 1.0)
+    # Growth, tool turns and a usage report move nothing.
+    for cost in (1000, 1150, 1300, 1450):
+        arm(sess, 'GPT-4o')
+        core.trim_messages_history(['x' * cost], sess)
+        assert (seen[-1], core.kept[-1]) == (3000, 0.8)
+    report(rt, core, sess, 500)
+    arm(sess, 'gpt-4o', tools=True)
+    core.trim_messages_history(['x' * 9000], sess)
+    assert (seen[-1], core.kept[-1]) == (3000, 0.8)
+    assert events[-1][1] == {'original': 1000, 'window': 3000, 'limit': 3000,
+                             'cost': 9000, 'reason': 'manual'}
+    assert sess.context_win == 1000 and 'trim_keep_rate' not in vars(sess)
+    arm(pinned, 'gpt-4o')
+    core.trim_messages_history(['x' * 1000], pinned)
+    assert core.kept[-1] == 0.8 and pinned.trim_keep_rate == 0.5
+    # A model no rule matches stays adaptive.
+    arm(other)
+    core.trim_messages_history(['x' * 1000], other)
+    assert (seen[-1], core.kept[-1]) == (600, 0.6)
+    assert events[-1][1]['reason'] != 'manual'
+
+
+@pytest.mark.parametrize('adapter', [{'manual_rules': '[{"pattern":"*","window":5}]'}], indirect=True)
+def test_malformed_manual_rules_fall_back_to_adaptive(adapter):
+    rt, core, arm, seen = adapter
+    sess = core.BaseSession()
+    arm(sess)
+    core.trim_messages_history(['x' * 1000], sess)
+    assert seen == [600]
+
+
+def test_rules_routes_validate_save_and_apply_live(monkeypatch):
+    import importlib
+    import json
+    import types
+
+    package = types.ModuleType('gac_under_test')
+    package.__path__ = [str(ROOT)]
+    monkeypatch.setitem(sys.modules, 'gac_under_test', package)
+    for name in ('main', 'policy'):
+        monkeypatch.delitem(sys.modules, 'gac_under_test.' + name, raising=False)
+    main = importlib.import_module('gac_under_test.main')
+
+    registered, saved, fail = {}, [], []
+
+    def update_config(name, values):
+        if fail:
+            raise fail[0]
+        saved.append((name, values))
+
+    services = {
+        'web.host': SimpleNamespace(register=lambda name, **kw: registered.update(kw) or (lambda: None)),
+        'plugin.manager': SimpleNamespace(update_config=update_config),
+    }
+    ctx = SimpleNamespace(on=lambda *a: None, get=services.get,
+                          scope=SimpleNamespace(add=lambda dispose: None))
+    config = {'manual_rules': MANUAL}
+    main.mount_indicator(ctx, config)
+    get, post = registered['routes'][('GET', 'rules')], registered['routes'][('POST', 'rules')]
+
+    status, body = get({})
+    assert status == 200 and body['rules'] == parse_rules(MANUAL)
+    assert body['window'] == [1000, 2_000_000] and body['keep'] == [10, 100] and body['max'] == 40
+    assert body['models'] == []
+
+    rules = [{'pattern': 'claude-*', 'window': 200000, 'keep': 70}]
+    for request in ({'body': {'rules': rules}}, {'body': json.dumps({'rules': rules})}):
+        status, body = post(request)
+        assert status == 200 and body == {'ok': True, 'rules': rules, 'persisted': True}
+    assert saved[-1][0] == NAME and parse_rules(saved[-1][1]['manual_rules']) == rules
+    # The live settings dict changes in place, so the next run needs no remount.
+    assert parse_rules(config['manual_rules']) == rules
+    assert get({})[1]['rules'] == rules
+
+    before = config['manual_rules']
+    for bad in (None, {}, {'rules': 'x'}, {'rules': [{'pattern': 'x', 'window': 5, 'keep': 50}]}, '{'):
+        status, body = post({'body': bad})
+        assert status == 400 and body['error']
+    for error, expected in ((RuntimeError('busy'), 409), (ValueError('rejected'), 400)):
+        fail[:] = [error]
+        status, body = post({'body': {'rules': []}})
+        assert status == expected and body['error']
+    assert config['manual_rules'] == before and len(saved) == 2
+
+
+def test_builtin_is_opt_in(tmp_path):
+    from ga_harness.kernel import Plugin, Runtime
+    from ga_harness.kernel.loader import discover, mount
+    from ga_harness.plugin_manager import PluginPreferences, user_plugin_dir
+    from ga_harness.worker import HOST_PLUGINS, recipe_for
+    import ga_harness
+
+    plugins = Path(ga_harness.__file__).parent / 'plugins'
+    dirs = [plugins, user_plugin_dir()]
+    assert dirs[1].resolve().is_relative_to(tmp_path.resolve())
+    ms = discover(dirs)
+    tree = [entry(n) for n in ('ga-hooks', 'ga-core', 'plugin-manager')]
+    prefs = PluginPreferences(tmp_path / 'plugins.json', 'test', ms, tree)
+    prefs.plugin_dirs = dirs
+    rt = Runtime()
+    try:
+        for name in ('ga-hooks', 'ga-core'):
+            def provide(ctx, config, caps=ms[name].provides):
+                for cap in caps:
+                    ctx.provide(cap, object())
+            rt.add(Plugin(name, provide))
+        rt.ctx.provide('plugin.catalog', {'preferences': prefs, 'tree': tree})
+        mount(rt, [entry('plugin-manager')], ms)
+        manager = rt.ctx.get('plugin.manager')
+        assert ms[NAME].path.resolve() == ROOT and ms[NAME].version == '0.4.0'
+        registered = {}
+
+        def register(name, **assets):
+            assert name == NAME
+            assert assets['script'].is_file() and assets['style'].is_file()
+            assert set(assets['routes']) == {('GET', 'rules'), ('POST', 'rules')}
+            registered[name] = assets
+            return lambda: registered.pop(name)
+
+        rt.ctx.provide('web.host', SimpleNamespace(register=register))
+
+        def check(enabled, visible=True):
+            assert (NAME in registered) is (enabled and visible)
+            item = next(i for i in manager.catalog()['items'] if i['name'] == NAME)
+            assert item['enabled'] is enabled
+            assert item['state'] == ('active' if enabled else 'disabled')
+            recipe = recipe_for(rt.ctx, mode=(HOST_PLUGINS,))
+            assert any(m.name == NAME for m, cfg in recipe) is enabled
+
+        check(False)
+        for state, visible in ((True, True), (True, False), (True, True), (False, True)):
+            manager.change({'name': NAME, 'enabled': state, 'config': {'show_indicator': visible},
+                            'revision': manager.catalog()['revision']})
+            check(state, visible)
+            value = dict(original=1000, window=600, limit=1000, cost=90, reason='start')
+            event = dict(name=f'plugin.{NAME}.budget', data=dict(value, extra='private'),
+                         session_id='a', run_id='r', seq=2)
+            rt.ctx.emit('run.event', event)
+            rt.ctx.emit('run.event', dict(event, data=dict(value, window=False), seq=3))
+
+            def snapshot(sid='a', rid=None, messages=None):
+                return rt.ctx.waterfall('web.snapshot', dict(session_id=sid, run_id=rid,
+                                        messages=messages or [])).get(NAME)
+
+            assert not snapshot() and not snapshot('b', 'r') and not snapshot('a', 'other')
+            expected = dict(value, session_id='a', run_id='r', seq=2) if state and visible else None
+            assert snapshot('a', 'r') == snapshot(messages=[{'run_id': 'r'}]) == expected
+    finally:
+        rt.dispose()
+
+
+def test_native_history_with_real_hooks(tmp_path, monkeypatch, capsys):
+    """Only the current tool result pushes this history past GA's original cap."""
+    import importlib.util
+    import ga_harness
+    from ga_harness.kernel import Runtime
+    from ga_harness.kernel.loader import discover, mount
+
+    source = os.getenv('ADAPTIVE_TEST_GA')
+    if not source:
+        pytest.skip('set ADAPTIVE_TEST_GA to the GA source directory')
+
+    def load(name, relative):
+        path = tmp_path / relative
+        path.parent.mkdir(exist_ok=True)
+        shutil.copyfile(Path(source) / relative, path)
+        spec = importlib.util.spec_from_file_location(name, path)
+        mod = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, name, mod)
+        spec.loader.exec_module(mod)
+        return mod
+
+    # Never put a real GA root or its configuration on sys.path.
+    monkeypatch.setitem(sys.modules, 'legacy_llmcore', SimpleNamespace())
+    monkeypatch.setitem(sys.modules, 'ga_media', None)
+    hooks = load('plugins.hooks', 'plugins/hooks.py')
+    core = load('llmcore', 'llmcore.py')
+    original = core.trim_messages_history
+    directory = tmp_path / 'extensions' / NAME
+    directory.mkdir(parents=True)
+    for fn in ('plugin.toml', 'main.py', 'policy.py'):
+        shutil.copyfile(ROOT / fn, directory / fn)
+    manifests = discover([Path(ga_harness.__file__).parent / 'plugins', directory.parent])
+
+    def run(key):
+        sess = core.NativeOAISession({'model': 'offline', 'context_win': 1000,
+                                      'apibase': 'https://offline.invalid', 'apikey': ''})
+        client = core.NativeToolClient(sess)
+        client._gah_key = key
+        client.log_path = False
+        sent = []
+
+        def fake_transport(batch):
+            assert sess.context_win == 1000 and 'trim_keep_rate' not in vars(sess)
+            sent.append(batch)
+            # What GA's transport and usage parser record: half a token per cost unit.
+            core.STATS['session'] = sess.name
+            core.STATS.update(t_start=len(sent) + id(sess), t_ttft=None)
+            core.STATS.update(inp=sum(map(core._message_cost, batch)) // 2, cached=0, out=1)
+            yield 'ok'
+            return [{'type': 'text', 'text': 'ok'}]
+
+        sess.raw_ask = fake_transport
+
+        def turn(messages):
+            data = {'client': client, 'messages': messages}
+            hooks.trigger('llm_before', data)
+            list(client.chat(messages))
+            hooks.trigger('llm_after', data)
+
+        turn([{'role': 'user', 'content': 'w' * 400}])  # a first request to measure
+        sess.history = [{'role': role, 'content': [{'type': 'text', 'text': 'x' * 75}]}
+                        for _ in range(8) for role in ('user', 'assistant')]
+        assert sum(map(core._message_cost, sess.history)) < 3000
+        turn([{'role': 'user', 'content': 'next',
+               'tool_results': [{'content': 'y' * 1100}]}])
+        assert len(sent) == 2 and sess.context_win == 1000
+        return sent[1]
+
+    baseline = run('unlisted')
+    assert len(baseline) < 17
+    rt = Runtime()
+    try:
+        rt.ctx.provide('run.context', {})
+        mount(rt, [entry('ga-hooks'), entry(NAME, model_limits='{"tight":600}', debug=True)],
+              manifests)
+        assert rt.ctx.get('ga.hooks') is hooks
+        expanded = run('unlisted')  # 256K tokens by default
+        assert len(expanded) == 17 and sum(map(core._message_cost, expanded)) > 3000
+        def limit_of(err):  # the last logged ceiling, in context_win units
+            return int(re.findall(r'limit=(\d+) ', err)[-1])
+
+        err = capsys.readouterr().err
+        assert 'reason=tools' in err and 'rate=0.4' in err
+        assert 126000 < limit_of(err) < 130000  # 256000 * 0.75 / ~0.5 / 3
+        tight = run('tight')  # 600 tokens: 300 units, below the native 1000
+        # GA never cuts below its last nine messages, which the baseline already reached.
+        assert len(tight) == len(baseline) == 9
+        assert 295 < limit_of(capsys.readouterr().err) < 305
+    finally:
+        rt.dispose()
+    assert core.trim_messages_history is original and not hooks.has('llm_before')
+    assert run('unlisted') == baseline
+    print(f'Native messages: baseline={len(baseline)}, default={len(expanded)}, tight={len(tight)}')
+
+
+def test_default_profile_ships_it_disabled():
+    import tomllib
+
+    profile = Path(ga_harness.__file__).parent / 'profiles' / 'ga-compat.toml'
+    entries = [p for p in tomllib.loads(profile.read_text(encoding='utf-8'))['plugins'] if p['name'] == NAME]
+    assert entries == [{'name': NAME, 'disabled': True}]

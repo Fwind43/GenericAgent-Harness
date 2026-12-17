@@ -58,6 +58,7 @@ CLI 默认把配置、插件设置、上传文件和聊天记录放在 `~/.ga-ha
 | `ga-events` / `ga-usage` | 提供结构化执行事件，以及每步、每次任务的 token 用量 |
 | `ga-timing` | 通过 GA 钩子统计每次工具调用耗时（只记录，不改变 GA 行为） |
 | `ga-file-changes` | 记录每次任务中 Agent 通过 `file_write` / `file_patch` 成功修改的文件，任务结束时在对话中列出（`+` 新建、`~` 修改），每个文件可展开查看本次任务的改动差异（二进制或超过 1 MiB 的文件只列文件名；`max_diff_lines = 0` 关闭差异）；`code_run` 脚本间接改动的文件不计 |
+| `ga-adaptive-context` | 内测，默认关闭：按实测 token 用量调节 GA 的历史窗口与裁剪保留比例，在聊天框显示预算和估算占用；可在“设置 > 上下文手动规则”按模型（支持通配）固定窗口与保留比例。未配置容量的模型按 256K |
 | `session-store` | 独立的会话持久化插件；保存对话和 GA 上下文，供前端切换、恢复会话 |
 | `workspace-store` | 会话绑定的工作目录与项目（项目记忆复用 GA 官方 project_mode） |
 | `project-memory` | 分层项目记忆（共用 GA 全局 L0 规范，项目内维护 L1 索引 / L2 事实 / L3 专题）：与全局记忆一致，默认仅向系统提示注入 L1 索引与文件路径，L2/L3 与官方 `project_memory.md` 按需读取（官方 `project_memory.md` 保留为只读来源） |
@@ -175,6 +176,10 @@ name = "ga-usage"     # 每步/每次任务的 token 用量
 
 [[plugins]]
 name = "ga-file-changes"  # 每次任务修改的文件
+
+[[plugins]]
+name = "ga-adaptive-context"  # 内测：自适应历史窗口与裁剪保留比例
+disabled = true               # 默认关闭，在插件页开启
 
 [[plugins]]
 name = "ga-core"
