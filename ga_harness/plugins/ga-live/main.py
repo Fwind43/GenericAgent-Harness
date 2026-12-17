@@ -77,8 +77,6 @@ def start_live(handler, *, video="screen", audio="default", demo=False, on_end=N
     control = restore = None
     if continuous:
         from .continuous import Controller
-        if audio != "none" and not speech_model:
-            raise ValueError("Continuous voice guidance requires a transcription model")
         control = Controller()
     exe = capture.ffmpeg()
     audio = capture.resolve_audio(exe, audio, demo)
@@ -186,7 +184,7 @@ def start_live(handler, *, video="screen", audio="default", demo=False, on_end=N
             # Check EOF before consuming: a producer may still be transcribing
             # the last utterance after FFmpeg exits. Never block chat on it.
             ended = control.finished.is_set()
-            blocks = control.take()
+            blocks = control.take(listen=listen)
         else:
             ended = proc.poll() is not None
             blocks = read_now(ended)
@@ -234,7 +232,7 @@ def start_live(handler, *, video="screen", audio="default", demo=False, on_end=N
     try:
         if control:
             restore = control.guard(handler)
-            control.start(handler, reader, proc, done, vision_model, speech_model if listen else "")
+            control.start(handler, reader, proc, done, vision_model, speech_model, audio_enabled=listen)
         arm()
         threading.Thread(target=supervise, name="ga_live", daemon=True).start()
     except BaseException:
@@ -609,8 +607,6 @@ def mount_web(ctx, config):
             continuous = body.get("continuous", False)
             if not isinstance(continuous, bool):
                 return 400, {"error": "continuous must be boolean"}
-            if continuous and choice["audio"] != "none" and not models["speech_model"]:
-                return 400, {"error": "Continuous voice guidance requires a transcription model"}
             choice["continuous"] = continuous
             if any(models.values()):
                 code, options = get_models({})

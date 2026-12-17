@@ -440,7 +440,7 @@ def test_live_rules_follow_host_grant_even_without_media(fake_live, monkeypatch,
     monkeypatch.setattr(mod.media.Reader, "read", lambda self, audio: [])
     if continuous:
         controller = importlib.import_module("ga_harness.plugins.ga-live.continuous").Controller
-        monkeypatch.setattr(controller, "take", lambda self: [])
+        monkeypatch.setattr(controller, "take", lambda self, *, listen: [])
     mod._worker(ctx, wh, {"session_id": "s"})
     g = {"handler": h}
     ctx.handlers["ga.agent_before"](g, lambda c: None)
@@ -775,8 +775,13 @@ def test_live_model_consent_scoped_and_revalidated(monkeypatch):
     enable = {'session_id': 'a', 'enabled': True}
     both = dict(enable, vision_model='claude_v', speech_model='oai_a', continuous=True)
     for invalid in ({'vision_model': 'unknown'}, {'speech_model': 'claude_v'}, {'vision_model': []},
-                    {'continuous': 'false'}, {'continuous': True}):
+                    {'continuous': 'false'}, {'continuous': 1}):
         assert toggle({'body': {**enable, **invalid}})[0] == 400
+    direct = dict(enable, continuous=True)
+    assert toggle({'body': direct})[0] == 200
+    assert config({'op': 'config', 'session_id': 'a'}) == {
+        'enabled': True, 'audio': 'default', 'video': 'screen', 'demo': False, 'continuous': True}
+    assert toggle({'body': dict(enable, enabled=False)})[0] == 200
     assert toggle({'body': both})[0] == 200
     assert config({'op': 'config', 'session_id': 'a'})['continuous'] is True
     assert config({'op': 'config', 'session_id': 'a'})['speech_model'] == 'oai_a'
@@ -951,6 +956,74 @@ def test_continuous_steer_owns_delivery_across_request_boundary(fake_live, tmp_p
         live.stop()
         ctx.handlers["ga.agent_after"]({"handler": h}, lambda g: None)
     assert h.dispatch is original and not h._done_hooks
+
+
+@pytest.mark.parametrize("continuous", [False, True])
+@pytest.mark.parametrize("vision", ["", "eyes"])
+def test_live_direct_audio_with_optional_vision(fake_live, monkeypatch, tmp_path, continuous, vision):
+    mod, h = load(), handler(tmp_path)
+    h.dispatch = lambda *a: iter(())
+    routing = importlib.import_module("ga_harness.plugins.ga-live.routing")
+    audio = {"type": "input_audio", "input_audio": {"format": "opus", "data": "voice"}}
+    frame = {"type": "image", "source": {"data": "frame"}}
+    observed = []
+
+    def observe(key, block):
+        observed.append((key, block))
+        return "description"
+
+    def read(reader, listen):
+        assert not getattr(reader, "wav", False)
+        return ([audio] if listen else []) + [frame]
+
+    def speech(reader, *, final):
+        assert not getattr(reader, "wav", False)
+        return next(utterances, [])
+
+    utterances = iter([[audio]])
+    frames = iter([[frame]])
+    monkeypatch.setattr(routing, "_observe", observe)
+    monkeypatch.setattr(mod.media.Reader, "read", read)
+    monkeypatch.setattr(mod.media.Reader, "speech", speech, raising=False)
+    monkeypatch.setattr(mod.media.Reader, "_video", lambda self: next(frames, []), raising=False)
+    live = mod.start_live(h, continuous=continuous, vision_model=vision)
+    try:
+        if continuous:
+            control = h._gah_live_steer.__self__
+            Path(live.path).write_bytes(b"fake")
+            assert wait(lambda: control.speech and control.frame)
+        messages = [{"role": "user", "content": "hello"}]
+        live.attach(messages)
+        prompt, rules, sound, visual = messages[-1]["content"]
+        assert prompt["text"] == "hello" and "麦克风声音" in rules["text"]
+        assert sound == audio and not live.transcribe
+        assert observed == ([("eyes", frame)] if vision else [])
+        assert visual == ({"type": "text", "text": "[Live visual observation]\ndescription"} if vision else frame)
+    finally:
+        live.stop()
+
+
+def test_continuous_unsupported_audio_does_not_steer(fake_live, tmp_path):
+    mod, h = load(), handler(tmp_path)
+    h.dispatch = lambda *a: iter(())
+    live = mod.start_live(h, continuous=True)
+    try:
+        control = h._gah_live_steer.__self__
+        audio = {"type": "input_audio"}
+        control.publish("audio", [audio])
+        control.publish("video", [{"type": "image"}])
+        msgs = [{"role": "user", "content": "typed"}]
+        live.attach(msgs, accepts_audio=False)
+        assert [b["type"] for b in msgs[-1]["content"]] == ["text", "text", "image"]
+        assert "当前模型不接收音频" in msgs[-1]["content"][1]["text"]
+        control.publish("audio", [audio])
+        assert not control.ready.is_set() and not control.speech
+        live.attach(msgs, accepts_audio=True)
+        assert audio not in msgs[-1]["content"]
+        control.publish("audio", [audio])
+        assert control.ready.is_set() and control.take() == [audio]
+    finally:
+        live.stop()
 
 
 def test_continuous_slow_vision_does_not_block_speech_or_close(fake_live, monkeypatch, tmp_path):

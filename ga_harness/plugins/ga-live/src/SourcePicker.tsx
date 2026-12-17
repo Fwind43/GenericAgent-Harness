@@ -17,8 +17,9 @@ export function SourcePicker({ api, initial, busy, running, onClose, onStart }: 
   const canControl = !!initial.control_supported && !running && !demo;
   const [audio, setAudio] = useState(demo && initial.audio !== 'none' ? 'default' : initial.audio);
   const [video, setVideo] = useState(initial.video);
-  const [vision, setVision] = useState(initial.vision_model || '');
-  const [speech, setSpeech] = useState(initial.speech_model || '');
+  // A previous session choice is not permission to forward media again.
+  const [vision, setVision] = useState('');
+  const [speech, setSpeech] = useState('');
   const [models, setModels] = useState<Choices>({ vision_model: [], speech_model: [] });
   const [modelsLoading, setModelsLoading] = useState(true);
   const [modelsFailed, setModelsFailed] = useState(false);
@@ -60,19 +61,18 @@ export function SourcePicker({ api, initial, busy, running, onClose, onStart }: 
   const noMic = audio === 'none';
   const missing = (kind: ModelKey, key: string) => !!key && !models[kind].some(([id]) => id === key);
   const missingModel = missing('vision_model', vision) || (!noMic && missing('speech_model', speech));
+  const checkingSelection = modelsLoading && (!!vision || (!noMic && !!speech));
   const missingMic = !['default', 'none', ...inputs.audio].includes(audio);
   const missingVideo = !['screen', 'camera', ...inputs.video].includes(video);
   const [continuous, setContinuous] = useState(false);
-  const needsSpeech = continuous && !noMic && !speech;
-  const blocked = (control && !canControl) || busy || loading || modelsLoading || missingMic || missingVideo || missingModel || needsSpeech;
+  const blocked = (control && !canControl) || busy || loading || checkingSelection || missingMic || missingVideo || missingModel;
   const title = T('GA Live · 选择来源', 'GA Live · Choose sources');
   const unavailable = T('不可用', 'Unavailable');
   const modelField = (kind: ModelKey, label: string, value: string, change: (key: string) => void) => (
     <label className="model-field" style={{ marginTop: 12 }}>{label}
-      <select name={kind} value={value} disabled={busy || modelsLoading || (kind === 'speech_model' && noMic)}
+      <select name={kind} value={value} disabled={busy || modelsLoading}
         onChange={event => { change(event.target.value); setError(''); }}>
-        <option value="">{kind === 'speech_model' && noMic ? T('麦克风已关闭', 'Microphone off')
-          : T('直接发送给会话主模型', 'Send directly to the chat model')}</option>
+        <option value="">{T('直接发送给会话主模型', 'Send directly to the chat model')}</option>
         {missing(kind, value) && <option value={value} disabled>{value} ({unavailable})</option>}
         {models[kind].map(([id, name]) => <option key={id} value={id}>{name}</option>)}
       </select>
@@ -121,8 +121,11 @@ export function SourcePicker({ api, initial, busy, running, onClose, onStart }: 
       {!loading && (warning || missingMic || missingVideo) && <p role="status" className="model-help">
         {warning || T('上次选的设备不可用。请重新连接并刷新，或另选来源。', 'A previous device is unavailable. Reconnect and refresh, or choose another source.')}
       </p>}
-      {modelField('vision_model', T('视觉模型', 'Vision model'), vision, setVision)}
-      {modelField('speech_model', T('语音转写模型', 'Speech transcription model'), noMic ? '' : speech, setSpeech)}
+      {modelField('vision_model', T('视觉模型（可选）', 'Vision model (optional)'), vision, setVision)}
+      {!noMic && <details style={{ marginTop: 12 }}>
+        <summary>{speech ? T('已启用独立语音转写', 'Separate transcription enabled') : T('高级：可选语音转写', 'Advanced: optional transcription')}</summary>
+        {modelField('speech_model', T('语音转写模型', 'Speech transcription model'), speech, setSpeech)}
+      </details>}
       {modelsFailed && <p role="alert" className="model-help">{T('模型列表读取失败，请刷新或选择直送主模型。', 'Cannot list models. Refresh or choose direct delivery.')}</p>}
       {missingModel && !modelsLoading && <p role="alert" className="model-help">{T('所选模型已不可用，请重新选择。', 'A selected model is unavailable. Please choose again.')}</p>}
       <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 12 }}>
@@ -130,14 +133,15 @@ export function SourcePicker({ api, initial, busy, running, onClose, onStart }: 
           onChange={event => setContinuous(event.target.checked)} />
         {T('持续观察（异步）', 'Continuous observation (async)')}
       </label>
-      {needsSpeech && <p role="alert" className="model-help">{T('请选择语音转写模型，或关闭麦克风。', 'Choose a transcription model or turn off the microphone.')}</p>}
       <p className="model-help">
-        {continuous ? T('后台持续处理变化的画面和开启的音频，可能增加费用。新文字或转写会跳过尚未执行的工具，不中断正在运行的工具。', 'Changed frames and enabled audio are processed in the background and may cost more. New text or transcripts skip pending tools, not running tools.')
-          : T('每轮将变化的画面发送给视觉模型。', 'Changed frames go to the selected vision model each turn.')}
+        {continuous ? T('后台持续采集。新文字或语音会跳过尚未执行的工具，不中断正在运行的工具。', 'Capture in the background. New text or speech skips pending tools, not running tools.')
+          : T('按 GA Live 原版逐轮采集，不在后台推理。', 'Like GA Live, collect each turn without background inference.')}
+        {' '}{vision ? T('画面仅发给所选视觉模型，主模型接收文字描述。', 'Only the selected vision model receives frames. The chat model gets descriptions.')
+          : T('画面直送会话主模型。', 'Frames go directly to the chat model.')}
         {' '}{noMic ? T('麦克风已关闭。', 'Microphone off.') : speech
           ? T('新录音发送给转写模型，需支持 input_audio (WAV)。', 'New audio goes to the transcription model, which must accept input_audio (WAV).')
-          : T('主模型支持音频时才会收到新录音。', 'New audio goes to the chat model only if it accepts audio.')}
-        {(vision || (!noMic && speech)) && T('独立处理的内容仅以文字交给主模型，失败不改为直送。', ' Only text from separate models goes to chat. Failures never switch to direct delivery.')}
+          : T('新录音直送会话主模型，需主模型支持音频输入。', 'Audio goes directly to the chat model if it accepts audio.')}
+        {(vision || (!noMic && speech)) && T('独立模型失败时不改为直送。', ' Separate model failures never switch to direct delivery.')}
         {' '}{T('任务运行或待命时，发送纯文字即可引导当前任务；带附件的消息仍会排队。', 'While the task is running or waiting, send plain text to guide it. Messages with attachments stay in the queue.')}
         {' '}{T('录制文件保存在本机。续听和独立模型可能额外计费。', 'Recordings are saved locally. Extra turns and separate models may incur charges.')}
       </p>

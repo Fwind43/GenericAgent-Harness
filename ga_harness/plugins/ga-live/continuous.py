@@ -19,6 +19,7 @@ class Controller:
     def __init__(self):
         self.lock = threading.Lock()
         self.ready = threading.Event()
+        self.listening = True
         self.speech = deque(maxlen=8)
         self.dropped = False
         self.frame = None
@@ -29,7 +30,9 @@ class Controller:
 
     def publish(self, channel, blocks, *, failed=False):
         with self.lock:
-            if self.closed:
+            # A backend that cannot consume audio must not be woken by it or
+            # have pending tool calls invalidated by undeliverable speech.
+            if self.closed or (channel == 'audio' and not self.listening):
                 return
             if failed:
                 # Repeated decoder/provider failures must not spin idle turns.
@@ -54,10 +57,16 @@ class Controller:
                 if pending:
                     self.ready.set()
 
-    def take(self):
+    def take(self, *, listen=True):
         with self.lock:
             if self.closed:
                 return []
+            # Backend capabilities are known only at chat time, and can change.
+            self.listening = listen
+            if not listen:
+                self.speech.clear()
+                self.dropped = False
+                self.errors.pop('audio', None)
             if not self.text_pending and not self.finished.is_set():
                 self.ready.clear()
             blocks = [_text('older speech omitted: backlog')] if self.dropped else []
@@ -72,12 +81,13 @@ class Controller:
                 self.errors[channel] = []
             return blocks
 
-    def start(self, handler, reader, proc, done, vision_model, speech_model):
+    def start(self, handler, reader, proc, done, vision_model, speech_model, *, audio_enabled):
         """One producer per channel. A slow model never stalls the other channel or chat."""
         from .routing import _observe as observe
 
         channels = [('video', vision_model)]
-        if speech_model:
+        # As with video, an empty model means direct delivery, not a disabled source.
+        if audio_enabled:
             channels.append(('audio', speech_model))
         self.remaining = len(channels)
 
