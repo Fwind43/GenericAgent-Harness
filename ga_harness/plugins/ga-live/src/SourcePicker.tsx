@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react';
 import { Modal, T, type PluginAPI } from '@gah/sdk';
 
-export type Sources = { audio: string; video: string };
+type ModelKey = 'vision_model' | 'speech_model';
+type Choices = Record<ModelKey, [string, string][]>;
+export type Sources = { audio: string; video: string } & Partial<Record<ModelKey, string>>;
 type Inputs = { audio: string[]; video: string[] };
 type Props = {
   api: PluginAPI; initial: Sources & { demo?: boolean }; busy: boolean;
@@ -12,6 +14,11 @@ export function SourcePicker({ api, initial, busy, onClose, onStart }: Props) {
   const demo = initial.demo;
   const [audio, setAudio] = useState(demo && initial.audio !== 'none' ? 'default' : initial.audio);
   const [video, setVideo] = useState(initial.video);
+  const [vision, setVision] = useState(initial.vision_model || '');
+  const [speech, setSpeech] = useState(initial.speech_model || '');
+  const [models, setModels] = useState<Choices>({ vision_model: [], speech_model: [] });
+  const [modelsLoading, setModelsLoading] = useState(true);
+  const [modelsFailed, setModelsFailed] = useState(false);
   const [inputs, setInputs] = useState<Inputs>({ audio: [], video: [] });
   const [loading, setLoading] = useState(!demo);
   const [refresh, setRefresh] = useState(0);
@@ -33,21 +40,49 @@ export function SourcePicker({ api, initial, busy, onClose, onStart }: Props) {
     return () => { active = false; };
   }, [api, demo, refresh]);
 
+  useEffect(() => {
+    let active = true;
+    setModelsLoading(true);
+    setModelsFailed(false);
+    api.get<Choices>('models').then(data => {
+      if (active) setModels(data);
+    }).catch(() => {
+      if (!active) return;
+      setModels({ vision_model: [], speech_model: [] });
+      setModelsFailed(true);
+    }).finally(() => { if (active) setModelsLoading(false); });
+    return () => { active = false; };
+  }, [api, refresh]);
+
+  const noMic = audio === 'none';
+  const missing = (kind: ModelKey, key: string) => !!key && !models[kind].some(([id]) => id === key);
+  const missingModel = missing('vision_model', vision) || (!noMic && missing('speech_model', speech));
   const missingMic = !['default', 'none', ...inputs.audio].includes(audio);
   const missingVideo = !['screen', 'camera', ...inputs.video].includes(video);
-  const blocked = busy || loading || missingMic || missingVideo;
+  const blocked = busy || loading || modelsLoading || missingMic || missingVideo || missingModel;
   const title = T('GA Live · 选择来源', 'GA Live · Choose sources');
   const unavailable = T('不可用', 'Unavailable');
+  const modelField = (kind: ModelKey, label: string, value: string, change: (key: string) => void) => (
+    <label className="model-field" style={{ marginTop: 12 }}>{label}
+      <select name={kind} value={value} disabled={busy || modelsLoading || (kind === 'speech_model' && noMic)}
+        onChange={event => { change(event.target.value); setError(''); }}>
+        <option value="">{kind === 'speech_model' && noMic ? T('麦克风已关闭', 'Microphone off')
+          : T('直接发送给会话主模型', 'Send directly to the chat model')}</option>
+        {missing(kind, value) && <option value={value} disabled>{value} ({unavailable})</option>}
+        {models[kind].map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+      </select>
+    </label>
+  );
   return <Modal className="gah-ask ga-live-picker" label={title} busy={busy} onClose={onClose}>
     <div className="dialog-head">
       <h2>{title}</h2>
-      {!demo && <button className="secondary" type="button" disabled={loading || busy} onClick={() => setRefresh(n => n + 1)}>
-        {loading ? T('检测中…', 'Checking…') : T('刷新设备', 'Refresh devices')}
-      </button>}
+      <button className="secondary" type="button" disabled={loading || modelsLoading || busy} onClick={() => setRefresh(n => n + 1)}>
+        {loading || modelsLoading ? T('检测中…', 'Checking…') : T('刷新设备和模型', 'Refresh devices and models')}
+      </button>
     </div>
     <form className="dialog-content" onSubmit={event => {
       event.preventDefault();
-      if (!blocked) void onStart({ audio, video }).catch(reason => setError(reason instanceof Error ? reason.message : String(reason)));
+      if (!blocked) void onStart({ audio, video, vision_model: vision, speech_model: noMic ? '' : speech }).catch(reason => setError(reason instanceof Error ? reason.message : String(reason)));
     }}>
       <label className="model-field">{T('麦克风', 'Microphone')}
         <select name="audio" value={audio} disabled={busy || loading} onChange={event => { setAudio(event.target.value); setError(''); }}>
@@ -68,10 +103,18 @@ export function SourcePicker({ api, initial, busy, onClose, onStart }: Props) {
       {!loading && (warning || missingMic || missingVideo) && <p role="status" className="model-help">
         {warning || T('上次选的设备不可用。请重新连接并刷新，或另选来源。', 'A previous device is unavailable. Reconnect and refresh, or choose another source.')}
       </p>}
-      <p className="model-help">{audio === 'none'
-        ? T('仅录制画面，麦克风关闭。每轮会将最新画面发送给模型。', 'Microphone off. Only video is recorded. Each turn sends the latest frame to the model.')
-        : T('每轮会将新音频和最新画面发送给模型。不支持音频的模型只接收画面。', 'Each turn sends new audio and the latest frame to the model. Models without audio input receive frames only.')}
-        {' '}{T('录制从当前或下一次任务开始，文件保存在本机。自动续听可能产生额外费用。', 'Recording starts with the current or next task and is saved locally. Additional turns may incur charges.')}</p>
+      {modelField('vision_model', T('视觉模型', 'Vision model'), vision, setVision)}
+      {modelField('speech_model', T('语音转写模型', 'Speech transcription model'), noMic ? '' : speech, setSpeech)}
+      {modelsFailed && <p role="alert" className="model-help">{T('模型列表读取失败，请刷新或选择直送主模型。', 'Cannot list models. Refresh or choose direct delivery.')}</p>}
+      {missingModel && !modelsLoading && <p role="alert" className="model-help">{T('所选模型已不可用，请重新选择。', 'A selected model is unavailable. Please choose again.')}</p>}
+      <p className="model-help">
+        {T('每轮将变化的画面发送给视觉模型。', 'Changed frames go to the selected vision model each turn.')}
+        {' '}{noMic ? T('麦克风已关闭。', 'Microphone off.') : speech
+          ? T('新录音发送给转写模型，需支持 input_audio (WAV)。', 'New audio goes to the transcription model, which must accept input_audio (WAV).')
+          : T('主模型支持音频时才会收到新录音。', 'New audio goes to the chat model only if it accepts audio.')}
+        {(vision || (!noMic && speech)) && T('独立处理的内容仅以文字交给主模型，失败不改为直送。', ' Only text from separate models goes to chat. Failures never switch to direct delivery.')}
+        {' '}{T('当前或下次任务开始录制，文件保存在本机。续听和独立模型可能额外计费。', 'Recording starts with the current or next task and is saved locally. Extra turns and separate models may incur charges.')}
+      </p>
       {error && <p role="alert" className="model-help">{error}</p>}
       <div className="model-actions">
         <button type="button" className="secondary" disabled={busy} onClick={onClose}>{T('取消', 'Cancel')}</button>

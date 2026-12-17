@@ -4,6 +4,11 @@
     const demo = initial.demo;
     const [audio, setAudio] = react.useState(demo && initial.audio !== "none" ? "default" : initial.audio);
     const [video, setVideo] = react.useState(initial.video);
+    const [vision, setVision] = react.useState(initial.vision_model || "");
+    const [speech, setSpeech] = react.useState(initial.speech_model || "");
+    const [models, setModels] = react.useState({ vision_model: [], speech_model: [] });
+    const [modelsLoading, setModelsLoading] = react.useState(true);
+    const [modelsFailed, setModelsFailed] = react.useState(false);
     const [inputs, setInputs] = react.useState({ audio: [], video: [] });
     const [loading, setLoading] = react.useState(!demo);
     const [refresh, setRefresh] = react.useState(0);
@@ -28,19 +33,64 @@
         active = false;
       };
     }, [api, demo, refresh]);
+    react.useEffect(() => {
+      let active = true;
+      setModelsLoading(true);
+      setModelsFailed(false);
+      api.get("models").then((data) => {
+        if (active) setModels(data);
+      }).catch(() => {
+        if (!active) return;
+        setModels({ vision_model: [], speech_model: [] });
+        setModelsFailed(true);
+      }).finally(() => {
+        if (active) setModelsLoading(false);
+      });
+      return () => {
+        active = false;
+      };
+    }, [api, refresh]);
+    const noMic = audio === "none";
+    const missing = (kind, key) => !!key && !models[kind].some(([id]) => id === key);
+    const missingModel = missing("vision_model", vision) || !noMic && missing("speech_model", speech);
     const missingMic = !["default", "none", ...inputs.audio].includes(audio);
     const missingVideo = !["screen", "camera", ...inputs.video].includes(video);
-    const blocked = busy || loading || missingMic || missingVideo;
+    const blocked = busy || loading || modelsLoading || missingMic || missingVideo || missingModel;
     const title = sdk.T("GA Live · 选择来源", "GA Live · Choose sources");
     const unavailable = sdk.T("不可用", "Unavailable");
+    const modelField = (kind, label, value, change) => /* @__PURE__ */ jsxRuntime.jsxs("label", { className: "model-field", style: { marginTop: 12 }, children: [
+      label,
+      /* @__PURE__ */ jsxRuntime.jsxs(
+        "select",
+        {
+          name: kind,
+          value,
+          disabled: busy || modelsLoading || kind === "speech_model" && noMic,
+          onChange: (event) => {
+            change(event.target.value);
+            setError("");
+          },
+          children: [
+            /* @__PURE__ */ jsxRuntime.jsx("option", { value: "", children: kind === "speech_model" && noMic ? sdk.T("麦克风已关闭", "Microphone off") : sdk.T("直接发送给会话主模型", "Send directly to the chat model") }),
+            missing(kind, value) && /* @__PURE__ */ jsxRuntime.jsxs("option", { value, disabled: true, children: [
+              value,
+              " (",
+              unavailable,
+              ")"
+            ] }),
+            models[kind].map(([id, name]) => /* @__PURE__ */ jsxRuntime.jsx("option", { value: id, children: name }, id))
+          ]
+        }
+      )
+    ] });
     return /* @__PURE__ */ jsxRuntime.jsxs(sdk.Modal, { className: "gah-ask ga-live-picker", label: title, busy, onClose, children: [
       /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "dialog-head", children: [
         /* @__PURE__ */ jsxRuntime.jsx("h2", { children: title }),
-        !demo && /* @__PURE__ */ jsxRuntime.jsx("button", { className: "secondary", type: "button", disabled: loading || busy, onClick: () => setRefresh((n) => n + 1), children: loading ? sdk.T("检测中…", "Checking…") : sdk.T("刷新设备", "Refresh devices") })
+        /* @__PURE__ */ jsxRuntime.jsx("button", { className: "secondary", type: "button", disabled: loading || modelsLoading || busy, onClick: () => setRefresh((n) => n + 1), children: loading || modelsLoading ? sdk.T("检测中…", "Checking…") : sdk.T("刷新设备和模型", "Refresh devices and models") })
       ] }),
       /* @__PURE__ */ jsxRuntime.jsxs("form", { className: "dialog-content", onSubmit: (event) => {
         event.preventDefault();
-        if (!blocked) void onStart({ audio, video }).catch((reason) => setError(reason instanceof Error ? reason.message : String(reason)));
+        if (!blocked) void onStart({ audio, video, vision_model: vision, speech_model: noMic ? "" : speech }).catch((reason) => setError(reason instanceof Error ? reason.message : String(reason)));
       }, children: [
         /* @__PURE__ */ jsxRuntime.jsxs("label", { className: "model-field", children: [
           sdk.T("麦克风", "Microphone"),
@@ -75,10 +125,17 @@
           ] })
         ] }),
         !loading && (warning || missingMic || missingVideo) && /* @__PURE__ */ jsxRuntime.jsx("p", { role: "status", className: "model-help", children: warning || sdk.T("上次选的设备不可用。请重新连接并刷新，或另选来源。", "A previous device is unavailable. Reconnect and refresh, or choose another source.") }),
+        modelField("vision_model", sdk.T("视觉模型", "Vision model"), vision, setVision),
+        modelField("speech_model", sdk.T("语音转写模型", "Speech transcription model"), noMic ? "" : speech, setSpeech),
+        modelsFailed && /* @__PURE__ */ jsxRuntime.jsx("p", { role: "alert", className: "model-help", children: sdk.T("模型列表读取失败，请刷新或选择直送主模型。", "Cannot list models. Refresh or choose direct delivery.") }),
+        missingModel && !modelsLoading && /* @__PURE__ */ jsxRuntime.jsx("p", { role: "alert", className: "model-help", children: sdk.T("所选模型已不可用，请重新选择。", "A selected model is unavailable. Please choose again.") }),
         /* @__PURE__ */ jsxRuntime.jsxs("p", { className: "model-help", children: [
-          audio === "none" ? sdk.T("仅录制画面，麦克风关闭。每轮会将最新画面发送给模型。", "Microphone off. Only video is recorded. Each turn sends the latest frame to the model.") : sdk.T("每轮会将新音频和最新画面发送给模型。不支持音频的模型只接收画面。", "Each turn sends new audio and the latest frame to the model. Models without audio input receive frames only."),
+          sdk.T("每轮将变化的画面发送给视觉模型。", "Changed frames go to the selected vision model each turn."),
           " ",
-          sdk.T("录制从当前或下一次任务开始，文件保存在本机。自动续听可能产生额外费用。", "Recording starts with the current or next task and is saved locally. Additional turns may incur charges.")
+          noMic ? sdk.T("麦克风已关闭。", "Microphone off.") : speech ? sdk.T("新录音发送给转写模型，需支持 input_audio (WAV)。", "New audio goes to the transcription model, which must accept input_audio (WAV).") : sdk.T("主模型支持音频时才会收到新录音。", "New audio goes to the chat model only if it accepts audio."),
+          (vision || !noMic && speech) && sdk.T("独立处理的内容仅以文字交给主模型，失败不改为直送。", " Only text from separate models goes to chat. Failures never switch to direct delivery."),
+          " ",
+          sdk.T("当前或下次任务开始录制，文件保存在本机。续听和独立模型可能额外计费。", "Recording starts with the current or next task and is saved locally. Extra turns and separate models may incur charges.")
         ] }),
         error && /* @__PURE__ */ jsxRuntime.jsx("p", { role: "alert", className: "model-help", children: error }),
         /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "model-actions", children: [
@@ -141,7 +198,7 @@
         setBusy(false);
       }
     };
-    const label = unavailable ? sdk.T("GA Live：状态暂不可用", "GA Live: status unavailable") : !known ? sdk.T("GA Live：读取状态中…", "GA Live: checking…") : !live.enabled && live.live ? sdk.T("GA Live：停止中…", "GA Live: stopping…") : !live.enabled ? sdk.T("开启 GA Live…", "Turn on GA Live…") : live.error ? sdk.T("GA Live：录制失败（点击关闭）", "GA Live: failed (click to turn off)") : live.live && live.audio_mode === "unsupported" ? sdk.T("录制中 · 模型不接收音频", "Recording · model cannot receive audio") : live.live && live.audio_mode === "off" ? sdk.T("GA Live：仅画面（未录音）", "GA Live: video only (mic off)") : live.live && live.audio_mode === "on" ? sdk.T("GA Live：音画录制中", "GA Live: recording audio and video") : live.live ? sdk.T("GA Live：录制中（点击关闭）", "GA Live: recording (click to stop)") : running ? sdk.T("GA Live：等待录制（点击关闭）", "GA Live: pending (click to turn off)") : sdk.T("GA Live：等待发送消息（点击关闭）", "GA Live: waiting for a message (click to turn off)");
+    const label = unavailable ? sdk.T("GA Live：状态暂不可用", "GA Live: status unavailable") : !known ? sdk.T("GA Live：读取状态中…", "GA Live: checking…") : !live.enabled && live.live ? sdk.T("GA Live：停止中…", "GA Live: stopping…") : !live.enabled ? sdk.T("开启 GA Live…", "Turn on GA Live…") : live.error ? sdk.T("GA Live：录制失败（点击关闭）", "GA Live: failed (click to turn off)") : live.live && live.audio_mode === "unsupported" ? sdk.T("录制中 · 模型不接收音频", "Recording · model cannot receive audio") : live.live && live.audio_mode === "off" ? sdk.T("GA Live：仅画面（未录音）", "GA Live: video only (mic off)") : live.live && live.audio_mode === "transcribe" ? sdk.T("GA Live：录制中 · 独立转写", "GA Live: recording · separate transcription") : live.live && live.audio_mode === "on" ? sdk.T("GA Live：音画录制中", "GA Live: recording audio and video") : live.live ? sdk.T("GA Live：录制中（点击关闭）", "GA Live: recording (click to stop)") : running ? sdk.T("GA Live：等待录制（点击关闭）", "GA Live: pending (click to turn off)") : sdk.T("GA Live：等待发送消息（点击关闭）", "GA Live: waiting for a message (click to turn off)");
     return /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
       /* @__PURE__ */ jsxRuntime.jsxs(
         "button",
@@ -152,7 +209,7 @@
           className: "gah-menu-item",
           disabled: busy || !known || !live.enabled && (unavailable || live.live),
           onClick: () => live.enabled ? void toggle().catch((error) => api.notice(errText(error))) : setChoosing(true),
-          title: known && live.error || (known && live.live ? live.audio_mode === "unsupported" ? sdk.T("录音保存在本地，当前模型只接收画面。点击关闭。", "Audio stays local. This model only receives frames. Click to stop.") : sdk.T("点击关闭 GA Live", "Click to stop GA Live") : sdk.T("选择麦克风和画面来源", "Choose microphone and video source")),
+          title: known && live.error || (known && live.live ? live.audio_mode === "unsupported" ? sdk.T("录音保存在本地，当前模型只接收画面。点击关闭。", "Audio stays local. This model only receives frames. Click to stop.") : sdk.T("点击关闭 GA Live", "Click to stop GA Live") : sdk.T("选择麦克风、画面来源和模型", "Choose microphone, video source and models")),
           children: [
             /* @__PURE__ */ jsxRuntime.jsx(Icon, { on: known && live.live }),
             /* @__PURE__ */ jsxRuntime.jsx("span", { children: label })

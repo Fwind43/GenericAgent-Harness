@@ -8,6 +8,8 @@ def test_live_source_picker(output_app, browser, monkeypatch):
     mod, runs = load(), Runs()
     devices = {"audio": ["Mic A", "USB Mic B"], "video": ["Camera A", "USB Camera B"]}
     monkeypatch.setattr(mod.capture, "available_inputs", lambda: devices)
+    models = [("claude_vision", "Vision"), ("oai_audio", "Audio")]
+    monkeypatch.setattr(mod, "_model_choices", lambda: models)
     mod.mount_web(Ctx(**{"web.host": fe.web, "runs": runs}), {})
     sid = fe.sessions.current(light=True)["id"]
 
@@ -24,6 +26,8 @@ def test_live_source_picker(output_app, browser, monkeypatch):
         dialog = page.locator(".ga-live-picker")
         audio = dialog.locator('select[name="audio"]')
         video = dialog.locator('select[name="video"]')
+        vision = dialog.locator('select[name="vision_model"]')
+        speech = dialog.locator('select[name="speech_model"]')
         submit = dialog.locator('button[type="submit"]')
 
         def toggle(checked):
@@ -37,28 +41,47 @@ def test_live_source_picker(output_app, browser, monkeypatch):
         pw.expect(video).to_have_value("screen")
         audio.select_option("USB Mic B")
         video.select_option("USB Camera B")
+        pw.expect(vision).to_have_value("")
+        pw.expect(speech).to_have_value("")
+        vision.select_option("claude_vision")
+        pw.expect(speech.locator('option[value="claude_vision"]')).to_have_count(0)
+        speech.select_option("oai_audio")
         assert not config()["enabled"]
         shot(page, "ga-live-sources")
         submit.click()
         pw.expect(dialog).not_to_be_visible()
-        assert config() == {"enabled": True, "audio": "USB Mic B", "video": "USB Camera B", "demo": False}
+        assert config() == {"enabled": True, "audio": "USB Mic B", "video": "USB Camera B", "demo": False,
+                            "vision_model": "claude_vision", "speech_model": "oai_audio"}
 
         toggle(True)
         toggle(False)
         pw.expect(audio).to_be_enabled()
         pw.expect(audio).to_have_value("USB Mic B")
         pw.expect(video).to_have_value("USB Camera B")
+        pw.expect(vision).to_have_value("claude_vision")
+        pw.expect(speech).to_have_value("oai_audio")
+        models.pop()
         devices["audio"].pop()
         dialog.locator(".dialog-head button").click()
         pw.expect(dialog.locator('[role="status"]')).to_be_visible()
         pw.expect(submit).to_be_disabled()
         pw.expect(audio).to_have_value("USB Mic B")
+        pw.expect(dialog.locator('[role="alert"]')).to_be_visible()
         audio.select_option("none")
+        pw.expect(speech).to_be_disabled()
+        pw.expect(speech).to_have_value("")
         video.select_option("screen")
         pw.expect(submit).to_be_enabled()
         dialog.locator(".model-actions .secondary").click()
         pw.expect(dialog).not_to_be_visible()
         assert not config()["enabled"] and config()["audio"] == "USB Mic B"
+        assert config()["speech_model"] == "oai_audio"
+        toggle(False)
+        audio.select_option("none")
+        vision.select_option("")
+        submit.click()
+        pw.expect(dialog).not_to_be_visible()
+        assert config() == {"enabled": True, "audio": "none", "video": "USB Camera B", "demo": False}
         assert not errors
     finally:
         page.close()

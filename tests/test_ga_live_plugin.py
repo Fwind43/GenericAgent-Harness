@@ -450,3 +450,111 @@ def test_live_natural_end_delivers_last_frame_once(fake_live, tmp_path):
         assert msgs[-1]['content'] == 'after'
     finally:
         live.stop()
+
+
+def test_live_model_consent_scoped_and_revalidated(monkeypatch):
+    mod, runs, host = load(), Runs(), Host()
+    models = [('claude_v', 'Camera'), ('oai_a', 'Audio')]
+    monkeypatch.setattr(mod, '_model_choices', lambda: models)
+    mod.mount_web(Ctx(**{'web.host': host, 'runs': runs}), {})
+    assert host.routes['GET', 'models']({}) == (200, {'vision_model': models, 'speech_model': models[1:]})
+    toggle = host.routes['POST', 'toggle']
+    config = runs.rpc['ga-live']
+    enable = {'session_id': 'a', 'enabled': True}
+    both = dict(enable, vision_model='claude_v', speech_model='oai_a')
+    for invalid in ({'vision_model': 'unknown'}, {'speech_model': 'claude_v'}, {'vision_model': []}):
+        assert toggle({'body': {**enable, **invalid}})[0] == 400
+    assert toggle({'body': both})[0] == 200
+    assert config({'op': 'config', 'session_id': 'a'})['speech_model'] == 'oai_a'
+    assert 'vision_model' not in config({'op': 'config', 'session_id': 'b'})
+    assert toggle({'body': {**enable, 'vision_model': 'oai_a'}})[0] == 409
+    assert toggle({'body': {**enable, 'enabled': False}})[0] == 200
+    models.clear()
+    assert toggle({'body': both})[0] == 400
+    # Old clients must not silently reuse either destination.
+    assert toggle({'body': enable})[0] == 200
+    assert not {'speech_model', 'vision_model'}.intersection(config({'op': 'config', 'session_id': 'a'}))
+
+
+def test_live_split_worker_text_only_for_non_audio_chat(fake_live, monkeypatch, tmp_path):
+    from ga_harness import llmconfig
+    mod, ctx, wh = load(), Ctx(), WorkerHost(True)
+    original = wh.call
+    def call(svc, body, timeout=None):
+        reply = original(svc, body, timeout)
+        if body['op'] == 'config':
+            reply.update(vision_model='claude_v', speech_model='oai_a')
+        return reply
+    wh.call = call
+    image = {'type': 'image', 'source': {'data': 'jpeg'}}
+    sound = {'type': 'input_audio', 'input_audio': {'format': 'wav', 'data': 'sound'}}
+    def read(reader, audio):
+        assert reader.wav and audio
+        return [sound, {'type': 'text', 'text': 'timestamp'}, image]
+    monkeypatch.setattr(mod.media.Reader, 'read', read)
+    entries = {'claude_v': {'model': 'eyes'}, 'oai_a': {'model': 'ears'}}
+    monkeypatch.setattr(llmconfig, 'model_entries', lambda: entries)
+    calls = []
+    class Session:
+        accepts_audio = False
+        def __init__(self, cfg):
+            self.model = cfg['model']
+        def ask(self, message):
+            prompt, block = message['content']
+            calls.append((self.model, self.accepts_audio, message['role'], prompt['type'], block))
+            yield 'private reasoning'
+            return types.SimpleNamespace(content=self.model + ' result', tool_calls=[])
+    monkeypatch.setitem(sys.modules, 'llmcore', types.SimpleNamespace(NativeOAISession=Session,
+                                                                     NativeClaudeSession=Session))
+    mod._worker(ctx, wh, {'session_id': 's'})
+    client = types.SimpleNamespace(backend=types.SimpleNamespace(accepts_audio=False))
+    messages = [{'role': 'user', 'content': 'private question'}]
+    g = {'handler': handler(tmp_path), 'messages': messages, 'client': client}
+    ctx.handlers['ga.agent_before'](g, lambda g: None)
+    try:
+        ctx.handlers['ga.llm_before'](g, lambda g: None)
+        assert wh.emitted[-1][1]['audio_mode'] == 'transcribe'
+        assert calls == [('ears', True, 'user', 'text', sound), ('eyes', False, 'user', 'text', image)]
+        assert messages[0]['content'] == [{'type': 'text', 'text': t} for t in (
+            'private question', '[Live transcript]\nears result', 'timestamp', '[Live visual observation]\neyes result')]
+        assert entries == {'claude_v': {'model': 'eyes'}, 'oai_a': {'model': 'ears'}}
+    finally:
+        ctx.handlers['ga.agent_after'](g, lambda g: None)
+
+
+def test_live_split_channel_error_and_stop(monkeypatch):
+    routing = importlib.import_module('ga_harness.plugins.ga-live.routing')
+    image = {'type': 'image', 'source': {'data': 'jpeg'}}
+    sound = {'type': 'input_audio', 'input_audio': {'data': 'sound'}}
+    calls = []
+    def fail(key, block):
+        calls.append((key, block))
+        raise RuntimeError('private error')
+    monkeypatch.setattr(routing, '_observe', fail)
+    for vision, speech, direct in [('v', '', sound), ('', 's', image)]:
+        result = routing.route([image, sound], vision, speech, lambda: False)
+        assert direct in result
+        failure = next(b for b in result if b['type'] == 'text')
+        assert 'failed' in failure['text'] and 'private' not in failure['text']
+        assert len(result) == 2
+    assert calls == [('v', image), ('s', sound)]
+    calls.clear()
+    assert routing.route([image, sound], 'v', 's', lambda: bool(calls)) == []
+    assert calls == [('v', image)]
+
+
+def test_live_transcriber_wav_header_and_cursor(monkeypatch, tmp_path):
+    import base64, io, wave
+    media = load().media
+    reader = media.Reader('ffmpeg', tmp_path / 'dummy.ts')
+    reader.wav = True
+    pcm = b'\x10\x00' * 320
+    def samples(start, filters, *args):
+        assert start == 0 and 'pcm_s16le' in args
+        return types.SimpleNamespace(stdout=pcm, stderr=b'pts:16 n:0 nb_samples:320')
+    monkeypatch.setattr(reader, '_audio_from', samples)
+    _, block = reader._audio()
+    assert reader.cursor == 336 and block['input_audio']['format'] == 'wav'
+    with wave.open(io.BytesIO(base64.b64decode(block['input_audio']['data']))) as wav:
+        assert (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) == (1, 2, media.AUDIO_HZ)
+        assert wav.getnframes() == 320 and wav.readframes(320) == pcm

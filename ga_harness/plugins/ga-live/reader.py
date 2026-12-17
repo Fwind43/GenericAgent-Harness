@@ -1,6 +1,8 @@
 # Adapted from lsdefine/GenericAgent, plugins/ga_live (MIT, see LICENSE.GenericAgent).
 """Read only new audio and the latest changed frame from the growing MPEG-TS."""
 import base64
+import io
+import wave
 from pathlib import Path
 import re
 import subprocess
@@ -23,6 +25,7 @@ class Reader:
         self.cursor = 0  # first unconsumed audio sample, not wall time
         self.frame = -1
         self.last_sent = None
+        self.wav = False  # Direct GA audio is Opus; independent input_audio uses WAV.
 
     def _run(self, seek, *args):
         cmd = [self.exe, '-nostdin', '-hide_banner', '-nostats', '-y', '-copyts',
@@ -49,13 +52,24 @@ class Reader:
 
     def _audio(self):
         hz = AUDIO_HZ
-        result = self._audio_from(self.cursor, 'ashowinfo', '-ac', '1', '-c:a', 'libopus',
-                                  '-b:a', '32k', '-f', 'ogg', 'pipe:1')
+        codec = (['-c:a', 'pcm_s16le', '-f', 's16le'] if self.wav else
+                 ['-c:a', 'libopus', '-b:a', '32k', '-f', 'ogg'])
+        result = self._audio_from(self.cursor, 'ashowinfo', '-ac', '1', *codec, 'pipe:1')
         times = re.findall(rb'pts:(\d+) .*?nb_samples:(\d+)', result.stderr)
         if not times: return []
         first = int(times[0][0]); end = sum(map(int, times[-1]))
+        data = result.stdout
+        if self.wav:
+            # FFmpeg cannot finalize a WAV header on a non-seekable pipe.
+            buf = io.BytesIO()
+            with wave.open(buf, 'wb') as wav:
+                wav.setnchannels(1)
+                wav.setsampwidth(2)
+                wav.setframerate(hz)
+                wav.writeframes(data)
+            data = buf.getvalue()
         block = {'type': 'input_audio', 'input_audio': {
-            'format': 'opus', 'data': base64.b64encode(result.stdout).decode('ascii')}}
+            'format': 'wav' if self.wav else 'opus', 'data': base64.b64encode(data).decode('ascii')}}
         self.cursor = end
         return [_text(f'audio {first/hz:.3f}–{end/hz:.3f}s'), block]
 

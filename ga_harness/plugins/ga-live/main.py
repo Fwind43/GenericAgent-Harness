@@ -23,7 +23,8 @@ def _opts(config):
 
 # ---------------------------------------------------------------- worker side
 
-def start_live(handler, *, video="screen", audio="default", demo=False, on_end=None):
+def start_live(handler, *, video="screen", audio="default", demo=False, on_end=None,
+               vision_model="", speech_model=""):
     """Attach the plugin's recorder to this task until stopped or the task ends."""
     hooks = vars(handler.parent).setdefault("_turn_end_hooks", {})
     key = ("ga_live", id(handler))
@@ -33,6 +34,8 @@ def start_live(handler, *, video="screen", audio="default", demo=False, on_end=N
     audio = capture.resolve_audio(exe, audio, demo)
     path = Path(tempfile.mkdtemp(prefix="live_", dir=handler.cwd)).resolve() / "live.ts"
     reader = media.Reader(exe, path, video)
+    if speech_model:
+        reader.wav = True
     proc = capture.launch(exe, path, audio, demo, video)
     done = threading.Event()
     closed = threading.Event()
@@ -108,7 +111,7 @@ def start_live(handler, *, video="screen", audio="default", demo=False, on_end=N
         # GA hands this list to client.chat immediately after llm_before, including
         # on the first turn. Never queue a second copy in handler._media.
         nonlocal has_frame, listen
-        listen = audio != "none" and accepts_audio
+        listen = audio != "none" and (bool(speech_model) or accepts_audio)
         if not messages or messages[-1].get("role") != "user":
             return
         content = messages[-1].get("content", "")
@@ -133,6 +136,10 @@ def start_live(handler, *, video="screen", audio="default", demo=False, on_end=N
                     blocks.append(media._text("first frame unavailable"))
         except Exception as exc:
             blocks = [media._text(f"error: {type(exc).__name__}")]
+        if vision_model or speech_model:
+            # Keep the default capture path independent of model and host APIs.
+            from .routing import route
+            blocks = route(blocks, vision_model, speech_model, lambda: done.is_set() or handler.code_stop_signal)
         if ended:
             blocks.append(media._text("ended" if path.exists() and path.stat().st_size else f"failed; check {path.parent}"))
         with lifecycle:
@@ -157,7 +164,8 @@ def start_live(handler, *, video="screen", audio="default", demo=False, on_end=N
         pass
     h = Handle()
     h.path = str(path)
-    h.audio_mode = "off" if audio == "none" else None
+    h.transcribe = bool(speech_model)
+    h.audio_mode = "off" if audio == "none" else ("transcribe" if h.transcribe else None)
     h.stop = close
     h.attach = attach
     h.closed = closed
@@ -194,7 +202,8 @@ def _worker(ctx, host, run):
                 return
             try:
                 handle = start_live(handler, video=opts["video"], audio=opts["audio"], demo=opts["demo"],
-                                    on_end=lambda: _ended())
+                                    vision_model=opts.get("vision_model", ""),
+                                    speech_model=opts.get("speech_model", ""), on_end=_ended)
             except Exception as exc:
                 error = f"{type(exc).__name__}: {exc}"
             else:
@@ -235,7 +244,7 @@ def _worker(ctx, host, run):
         if handle is not None:
             backend = getattr(gactx.get("client"), "backend", None)
             accepts = getattr(backend, "accepts_audio", None)
-            if handle.audio_mode != "off":
+            if handle.audio_mode != "off" and not handle.transcribe:
                 mode = None if accepts is None else ("on" if accepts else "unsupported")
                 if mode != handle.audio_mode:
                     handle.audio_mode = mode
@@ -252,6 +261,11 @@ def _worker(ctx, host, run):
 
 
 # ------------------------------------------------------------------ host side
+
+def _model_choices():
+    from ga_harness import llmconfig
+    return llmconfig.model_choices()
+
 
 def mount_web(ctx, config):
     host, runs = ctx.get("web.host"), ctx.get("runs")
@@ -273,6 +287,15 @@ def mount_web(ctx, config):
             return 200, capture.available_inputs()
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             return 503, {"error": str(exc)}
+
+    def get_models(request):
+        try:
+            choices = _model_choices()
+        except Exception:
+            return 503, {"error": "Could not list models"}
+        # Messages API does not accept input_audio. Actual modality support
+        # depends on the provider; do not infer it from a model's display name.
+        return 200, {"vision_model": choices, "speech_model": [c for c in choices if "oai" in c[0]]}
 
     def validate_sources(choice):
         if defaults["demo"]:
@@ -307,7 +330,8 @@ def mount_web(ctx, config):
                 e = sessions.get(sid)
                 if not e:
                     return {"enabled": False, **defaults}
-                return {"enabled": e["enabled"], **_opts(e)}
+                models = {k: e[k] for k in ("vision_model", "speech_model") if e.get(k)}
+                return {"enabled": e["enabled"], **_opts(e), **models}
         if body.get("op") == "status" and sid:
             with lock:
                 e = entry(sid)
@@ -327,7 +351,7 @@ def mount_web(ctx, config):
         if not isinstance(enabled, bool):
             return 400, {"error": "enabled must be boolean"}
         choice = {}
-        if enabled and any(k in body for k in AUTO):
+        if enabled:
             current = public(sid)
             choice = {k: body.get(k, current[k]) for k in AUTO}
             if not all(isinstance(v, str) and v.strip() for v in choice.values()):
@@ -335,12 +359,27 @@ def mount_web(ctx, config):
             failure = validate_sources(choice)
             if failure:
                 return failure
+            # A legacy enable request always means direct delivery, never a
+            # previously selected third-party destination without confirmation.
+            models = {k: body.get(k, "") for k in ("vision_model", "speech_model")}
+            if not all(isinstance(v, str) for v in models.values()):
+                return 400, {"error": "Invalid model selection"}
+            if choice["audio"] == "none":
+                models["speech_model"] = ""
+            if any(models.values()):
+                code, options = get_models({})
+                if code != 200:
+                    return code, options
+                for kind, key in models.items():
+                    if key and key not in dict(options[kind]):
+                        return 400, {"error": f"Unavailable {kind}"}
+            choice.update(models)
         with lock:
             e = entry(sid)
             if enabled:
                 if e["live"] or e["enabled"]:
                     return 409, {"error": "Turn off GA Live before switching sources"}
-                e.update(choice, error=None)
+                e.update(choice, error=None, audio_mode=None)
             e["enabled"] = enabled
         run_id = active_run(sid)
         if run_id:
@@ -364,7 +403,7 @@ def mount_web(ctx, config):
     ctx.scope.add(host.register("ga-live", script=script if script.is_file() else None,
                                 style=style if style.is_file() else None, order=40,
                                 routes={("POST", "toggle"): toggle, ("GET", "state"): get_state,
-                                        ("GET", "inputs"): get_inputs}))
+                                        ("GET", "inputs"): get_inputs, ("GET", "models"): get_models}))
 
 
 def apply(ctx, config):

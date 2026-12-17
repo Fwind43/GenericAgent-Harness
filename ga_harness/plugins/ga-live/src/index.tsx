@@ -3,7 +3,7 @@ import { useHost, T, defineReact, type PluginAPI } from '@gah/sdk';
 import { SourcePicker, type Sources } from './SourcePicker';
 
 type LiveState = Sources & { enabled: boolean; live: boolean; demo?: boolean; path?: string | null; error?: string | null;
-  audio_mode?: 'off' | 'unsupported' | 'on' | null };
+  audio_mode?: 'off' | 'unsupported' | 'on' | 'transcribe' | null };
 const OFF: LiveState = { enabled: false, live: false, audio: 'default', video: 'screen' };
 const errText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
@@ -65,6 +65,7 @@ function SessionMenu({ api, sid, running }: { api: PluginAPI; sid: string; runni
     : live.error ? T('GA Live：录制失败（点击关闭）', 'GA Live: failed (click to turn off)')
     : live.live && live.audio_mode === 'unsupported' ? T('录制中 · 模型不接收音频', 'Recording · model cannot receive audio')
     : live.live && live.audio_mode === 'off' ? T('GA Live：仅画面（未录音）', 'GA Live: video only (mic off)')
+    : live.live && live.audio_mode === 'transcribe' ? T('GA Live：录制中 · 独立转写', 'GA Live: recording · separate transcription')
     : live.live && live.audio_mode === 'on' ? T('GA Live：音画录制中', 'GA Live: recording audio and video')
     : live.live ? T('GA Live：录制中（点击关闭）', 'GA Live: recording (click to stop)')
     : running ? T('GA Live：等待录制（点击关闭）', 'GA Live: pending (click to turn off)')
@@ -77,7 +78,7 @@ function SessionMenu({ api, sid, running }: { api: PluginAPI; sid: string; runni
         ? live.audio_mode === 'unsupported'
           ? T('录音保存在本地，当前模型只接收画面。点击关闭。', 'Audio stays local. This model only receives frames. Click to stop.')
           : T('点击关闭 GA Live', 'Click to stop GA Live')
-        : T('选择麦克风和画面来源', 'Choose microphone and video source'))}>
+        : T('选择麦克风、画面来源和模型', 'Choose microphone, video source and models'))}>
       <Icon on={known && live.live} /><span>{label}</span>
     </button>
     {choosing && <SourcePicker api={api} initial={live} busy={busy} onClose={() => setChoosing(false)} onStart={toggle} />}
