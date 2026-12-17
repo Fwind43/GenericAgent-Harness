@@ -1,0 +1,7 @@
+name = "ga-artifacts"
+category = "extension"
+entry = "main:apply"
+description = "Canonical file identity tool (artifact_stat returning size, mtime, md5_16, b2_8) with session overwrite change detection and size/mtime annotations on file writes."
+description_zh = "统一文件身份工具（artifact_stat 返回 size、mtime、md5_16、b2_8），支持会话内文件覆写变化检测及文件写入附加 size/mtime。"
+inject = ["ga.tools"]
+worker_only = true
