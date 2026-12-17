@@ -458,7 +458,9 @@ def test_live_rules_follow_host_grant_even_without_media(fake_live, monkeypatch,
             assert "无待办" in text and "不调用任何工具" in text and "<summary>" in text
             assert "麦克风已关闭" in text
             assert ("电脑控制" in text) is authorized
-            assert ("物理坐标" in text) is authorized
+            assert ("UIA 控件树" in text) is authorized
+            assert ("computer_use.md" in text) is authorized
+            assert "无需另读" not in text and "物理坐标" not in text
             assert ("下一帧核对" in text) is authorized
             assert ("toast.at(" in text) is authorized
             assert ("引导当前任务" in text) is not authorized
@@ -475,7 +477,7 @@ def test_live_control_does_not_treat_other_sources_as_desktop(video, demo, sourc
                                listen=False, transcribe=False, describe=True)
     text = rules["text"]
     assert source in text and "文字观察" in text and "当前模型不接收音频" in text
-    assert "不据此定位点击" in text and "物理坐标" not in text and "toast.at(" not in text
+    assert "不据此定位点击" in text and "UIA 控件树" not in text and "toast.at(" not in text
     assert "USB Camera" not in text and "USB Mic" not in text
 
 
@@ -903,8 +905,12 @@ def test_continuous_queue_and_dispatch_boundaries(tmp_path):
         control.publish("video", ["old"])
         control.publish("video", ["latest"])
         assert dispatch_result(h) == "code_run"  # frames alone never cancel
+        control.publish("audio", ["raw"])
+        assert control.ready.is_set() and dispatch_result(h) == "code_run"  # nor does untranscribed audio
+        assert control.take() == ["raw", "latest"]
+        control.publish("video", ["latest"])
         for n in range(10):
-            control.publish("audio", [n])
+            control.publish("audio", [n], spoken=True)
         with pytest.raises(StopIteration) as stop:
             next(running)
         assert stop.value.value == "running"

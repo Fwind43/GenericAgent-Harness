@@ -13,6 +13,9 @@ class Controller:
 
     The agent consumes a snapshot before chat. New user input after that point
     invalidates ALL remaining calls in that plan, not the tool already running.
+    Only typed text and transcribed speech count as input: a raw audio segment
+    may be room noise or the tail of the same sentence, and an open microphone
+    produces one almost every turn, so it wakes the agent but cancels nothing.
     ga-steer owns text delivery and history; never copy the user's text here.
     """
 
@@ -22,13 +25,14 @@ class Controller:
         self.listening = True
         self.speech = deque(maxlen=8)
         self.dropped = False
+        self.spoken = False  # undelivered transcribed speech
         self.frame = None
         self.errors = {}
         self.finished = threading.Event()
         self.text_pending = False
         self.closed = False
 
-    def publish(self, channel, blocks, *, failed=False):
+    def publish(self, channel, blocks, *, failed=False, spoken=False):
         with self.lock:
             # A backend that cannot consume audio must not be woken by it or
             # have pending tool calls invalidated by undeliverable speech.
@@ -43,6 +47,7 @@ class Controller:
                 self.errors.pop(channel, None)
                 self.dropped |= len(self.speech) == self.speech.maxlen
                 self.speech.append(blocks)
+                self.spoken |= spoken
             else:
                 self.errors.pop(channel, None)
                 self.frame = blocks
@@ -71,6 +76,7 @@ class Controller:
                 self.ready.clear()
             blocks = [_text('older speech omitted: backlog')] if self.dropped else []
             self.dropped = False
+            self.spoken = False
             while self.speech:
                 blocks.extend(self.speech.popleft())
             if self.frame:
@@ -115,7 +121,7 @@ class Controller:
                                 label = 'transcript' if audio else 'visual observation'
                                 blocks[-1] = {'type': 'text', 'text': f'[Live {label}]\n{text}'}
                             if not stopped():
-                                self.publish(channel, blocks)
+                                self.publish(channel, blocks, spoken=audio and bool(model))
                             # Drain complete utterances in order, including the last at EOF.
                             if audio:
                                 continue
@@ -143,7 +149,7 @@ class Controller:
 
         def dispatch(tool_name, *args, **kwargs):
             with self.lock:
-                skip = (self.text_pending or self.speech) and not self.closed and tool_name != 'no_tool'
+                skip = (self.text_pending or self.spoken) and not self.closed and tool_name != 'no_tool'
             if skip:
                 # GA consumes a generator's return value as a StepOutcome. Keep
                 # one result per call ID, even for a whole cancelled batch.
