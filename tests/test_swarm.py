@@ -249,14 +249,31 @@ def test_boss_hires_employees_and_direct_peer_collaboration_skips_boss(env):
     # Confirm boss was never woken during peer handoff
     assert all(r["session_id"] != boss_id for r in env.runs.started)
 
-    # Same thread follow-up reuses 剪辑师's exact session; new thread creates a fresh session
+    # Both same-thread follow-up and a new thread reuse 剪辑师's single persistent session
     env.runs.finish(env.ctx, dl_run["id"])
     env.runs.finish(env.ctx, ed_run["id"])
+    assert env.sessions.get(ed_sid, light=True)["title"] == "[Swarm] 剪辑师"
     sent_same = rpc({"op": "send", "session_id": dl_sid, "to": "剪辑师", "message": "补发封面图"})
     assert sent_same["to_session"] == ed_sid
+    assert _wait_until(lambda: len(env.runs.started) == 3)
+    env.runs.finish(env.ctx, env.runs.started[2]["id"])
     sent_new = rpc({"op": "send", "session_id": boss_id, "to": "剪辑师",
-                    "message": "开始 0615 直播", "thread": "0615-live"})
-    assert sent_new["to_session"] != ed_sid
+                    "message": "开始 0615 直播", "thread": "0615-live", "thread_title": "0615直播"})
+    assert sent_new["to_session"] == ed_sid
+    assert _wait_until(lambda: len(env.runs.started) == 4)
+    assert "0615-live" in env.runs.started[3]["text"]
+    snap = env.ctx.emit("web.snapshot", {"session_id": boss_id})
+    ed_row = next(m for m in snap["swarm"]["view"]["members"] if m["name"] == "剪辑师")
+    assert ed_row["session"] == ed_sid
+    assert ed_row["last_thread"] == "0615-live"
+    assert len(ed_row["threads"]) == 1
+    # Only the active thread shows 剪辑师 as running; the older thread stays idle
+    t_old = next(t for t in snap["swarm"]["view"]["threads"] if t["id"] == "0614-live")
+    t_new = next(t for t in snap["swarm"]["view"]["threads"] if t["id"] == "0615-live")
+    assert t_old["running_count"] == 0
+    assert t_new["running_count"] == 1
+    assert any(m["name"] == "剪辑师" and m["session"] == ed_sid for m in t_old["members"])
+    assert any(m["name"] == "剪辑师" and m["session"] == ed_sid and m["status"] == "running" for m in t_new["members"])
 
 
 def test_busy_member_drains_concurrent_inbox_in_order_after_history_rollover(env, monkeypatch):
@@ -278,7 +295,7 @@ def test_busy_member_drains_concurrent_inbox_in_order_after_history_rollover(env
     store = json.loads((env.tmp_path / "swarm.json").read_text(encoding="utf-8"))
     team = store["teams"][env.boss_id]
     assert len(team["messages"]) == 12
-    assert len(team["members"]["editor"]["threads"]["main"]["pending_inbox"]) == 25
+    assert len(team["members"]["editor"]["slot"]["pending_inbox"]) == 25
     for batch, count in enumerate((10, 10, 5), 1):
         env.runs.finish(env.ctx, env.runs.started[-1]["id"])
         assert _wait_until(lambda: len(env.runs.started) == batch + 1)
@@ -296,7 +313,7 @@ def test_failed_inbox_write_warns_all_senders_and_recovers(env, monkeypatch):
 
     def fail_save(store):
         store.persistence_error = "disk full"
-        slot = store.data["teams"][env.boss_id]["members"]["editor"]["threads"].get("main")
+        slot = store.data["teams"][env.boss_id]["members"]["editor"].get("slot")
         if slot and slot.get("assignment"):
             attempted.set()
 
@@ -857,3 +874,145 @@ def test_inbox_deduplication_and_authoritative_time_injection(env, monkeypatch):
     # Second call on already-stamped message must not duplicate the timestamp line
     wctx.emit("ga.llm_before", {"messages": msgs})
     assert msgs[0]["content"].count("[Authoritative Time] now =") == 1
+
+
+def test_legacy_multi_thread_slots_migrate_to_single_session_and_remap_jumps(tmp_path):
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    agent = SimpleNamespace(llmclient=None, history=[], raw=[])
+    sessions = Sessions(agent, tmp_path / "sessions.sqlite3")
+    sessions.parallel = True
+    boss = sessions.create(title="天才交易员", workspace=str(ws))
+    boss_id = boss["id"]
+
+    # Create legacy multi-thread sessions for two employees, plus an unrelated child chat
+    p_old = sessions.create(title="[Swarm] patrol · Sentinel 0.5H", workspace=str(ws), parent_id=boss_id)["id"]
+    p_hot = sessions.create(title="[Swarm] patrol · Sentinel 0.5H v2", workspace=str(ws), parent_id=boss_id)["id"]
+    p_rsi = sessions.create(title="[Swarm] patrol · Sentinel 2H", workspace=str(ws), parent_id=boss_id)["id"]
+    r_hot = sessions.create(title="[Swarm] rsi-lead · sentinel-rsi", workspace=str(ws), parent_id=boss_id)["id"]
+    r_v2 = sessions.create(title="[Swarm] rsi-lead · Sentinel 0.5H v2", workspace=str(ws), parent_id=boss_id)["id"]
+    other_child = sessions.create(title="unrelated child", workspace=str(ws), parent_id=boss_id)["id"]
+
+    # Seed legacy v2 swarm.json where last_thread was stuck on stale threads
+    legacy = {
+        "version": 2,
+        "reflections": {},
+        "teams": {
+            boss_id: {
+                "id": boss_id,
+                "enabled": True,
+                "paused": False,
+                "workspace": str(ws),
+                "boss": swarm_mod._new_slot(boss_id),
+                "threads": {
+                    "main": {"id": "main", "title": "默认事项", "created": 100, "updated": 100, "peer_hops": 0, "escalated": False},
+                    "sentinel-patrol": {"id": "sentinel-patrol", "title": "Sentinel 0.5H", "status": "in_progress", "created": 100, "updated": 200, "peer_hops": 0, "escalated": False},
+                    "sentinel-patrol-v2": {"id": "sentinel-patrol-v2", "title": "Sentinel 0.5H v2", "status": "in_progress", "created": 200, "updated": 500, "peer_hops": 0, "escalated": False},
+                    "sentinel-rsi": {"id": "sentinel-rsi", "title": "Sentinel 2H", "status": "in_progress", "created": 150, "updated": 450, "peer_hops": 0, "escalated": False},
+                },
+                "members": {
+                    "patrol": {
+                        "name": "patrol", "role": "巡检", "summary": "巡检",
+                        "removed": False, "created": 100, "last_thread": "sentinel-rsi",
+                        "threads": {
+                            "sentinel-patrol": {"session": p_old, "status": "idle", "runs": 16, "started": 150, "finished": 200, "pending_inbox": [], "delivered_ids": [1]},
+                            "sentinel-patrol-v2": {"session": p_hot, "status": "idle", "runs": 63, "started": 490, "finished": 500, "pending_inbox": [], "delivered_ids": [2]},
+                            "sentinel-rsi": {"session": p_rsi, "status": "idle", "runs": 1, "started": 300, "finished": 310, "pending_inbox": [4], "delivered_ids": []},
+                        },
+                    },
+                    "rsi-lead": {
+                        "name": "rsi-lead", "role": "RSI", "summary": "RSI",
+                        "removed": False, "created": 100, "last_thread": "sentinel-patrol-v2",
+                        "threads": {
+                            "sentinel-rsi": {"session": r_hot, "status": "idle", "runs": 19, "started": 440, "finished": 450, "pending_inbox": [], "delivered_ids": [3]},
+                            "sentinel-patrol-v2": {"session": r_v2, "status": "idle", "runs": 9, "started": 350, "finished": 360, "pending_inbox": [], "delivered_ids": []},
+                        },
+                    },
+                },
+                "messages": [
+                    {"id": 1, "thread": "sentinel-patrol", "from": "boss", "to": "patrol", "text": "old", "kind": "message", "created": 150, "from_session": boss_id, "to_session": p_old},
+                    {"id": 2, "thread": "sentinel-patrol-v2", "from": "boss", "to": "patrol", "text": "hot", "kind": "message", "created": 490, "from_session": boss_id, "to_session": p_hot},
+                    {"id": 3, "thread": "sentinel-patrol-v2", "from": "rsi-lead", "to": "patrol", "text": "handoff", "kind": "message", "created": 495, "from_session": r_v2, "to_session": p_rsi},
+                    {"id": 4, "thread": "sentinel-rsi", "from": "boss", "to": "patrol", "text": "queued-from-retired", "kind": "message", "created": 498, "from_session": boss_id, "to_session": p_rsi},
+                ],
+                "msg_seq": 4, "questions": [], "q_seq": 0, "schedules": [], "sched_seq": 0,
+            }
+        },
+    }
+    (tmp_path / "swarm.json").write_text(json.dumps(legacy, ensure_ascii=False), encoding="utf-8")
+
+    runs = FakeRuns()
+
+    class FakeWebHost:
+        frontend = SimpleNamespace(snapshot=lambda: {}, broadcast=lambda *a: None)
+
+        def register(self, *a, **kw):
+            return lambda: None
+
+    ctx = FakeCtx({"web.host": FakeWebHost(), "runs": runs, "sessions": sessions})
+    swarm_mod.apply(ctx, {"max_peer_hops": 3, "stall_warn": 10})
+    try:
+        # Queued message from retired p_rsi slot must be preserved and dispatched to surviving p_hot!
+        assert _wait_until(lambda: len(runs.started) == 1)
+        assert runs.started[0]["session_id"] == p_hot
+        assert "queued-from-retired" in runs.started[0]["text"]
+        runs.finish(ctx, runs.started[0]["id"])
+
+        # Surviving sessions were renamed cleanly and retired duplicates were purged
+        assert sessions.get(p_hot, light=True)["title"] == "[Swarm] patrol"
+        assert sessions.get(r_hot, light=True)["title"] == "[Swarm] rsi-lead"
+        assert _wait_until(lambda: {p_old, p_rsi, r_v2}.isdisjoint({r["id"] for r in sessions.listing()}))
+        assert {boss_id, p_hot, r_hot, other_child} <= {r["id"] for r in sessions.listing()}
+
+        # Historical messages & snapshot jumps all point to the single surviving session
+        snap = ctx.emit("web.snapshot", {"session_id": boss_id})
+        view = snap["swarm"]["view"]
+        by_name = {m["name"]: m for m in view["members"]}
+        assert by_name["patrol"]["session"] == p_hot
+        assert by_name["rsi-lead"]["session"] == r_hot
+        msg3 = next(m for m in view["messages"] if m["id"] == 3)
+        assert msg3["from_session"] == r_hot and msg3["to_session"] == p_hot
+
+        # swarm_inspect inspects the surviving session
+        insp = runs.rpcs["swarm"]({"op": "inspect", "session_id": boss_id, "member": "rsi-lead"}, None)
+        assert insp["session"] == r_hot
+    finally:
+        ctx.close()
+        sessions.close()
+
+
+def test_reset_employee_session_replaces_chat_and_rejects_while_running(env):
+    rpc = env.rpc
+    boss_id = env.boss_id
+    env.ctx.get("swarm.mode").toggle(boss_id, True)
+    rpc({"op": "hire", "session_id": boss_id, "name": "patrol", "role": "巡检", "sop": "SOP v1"})
+
+    s1 = rpc({"op": "send", "session_id": boss_id, "to": "patrol", "message": "first", "thread": "t1"})
+    old_sid = s1["to_session"]
+    assert _wait_until(lambda: len(env.runs.started) == 1)
+
+    # Cannot reset while employee is running
+    code, err = env.routes[("POST", "reset")]({"body": {"session_id": boss_id, "name": "patrol"}})
+    assert code == 409 and "running" in err["error"]
+
+    env.runs.finish(env.ctx, env.runs.started[0]["id"])
+
+    # Reset via web route replaces session, purges old chat, and remaps message jumps
+    code, res = env.routes[("POST", "reset")]({"body": {"session_id": boss_id, "name": "patrol"}})
+    assert code == 200 and res["ok"] is True
+    new_sid = res["session"]
+    assert new_sid and new_sid != old_sid
+    assert env.sessions.get(new_sid, light=True)["title"] == "[Swarm] patrol"
+    assert _wait_until(lambda: old_sid not in {r["id"] for r in env.sessions.listing()})
+
+    snap = env.ctx.emit("web.snapshot", {"session_id": boss_id})
+    assert snap["swarm"]["view"]["members"][0]["session"] == new_sid
+    first_msg = next(m for m in snap["swarm"]["view"]["messages"] if m["id"] == s1["id"])
+    assert first_msg["to_session"] == new_sid
+
+    # Boss can also reset via swarm_update_member(reset_session=True)
+    upd = rpc({"op": "update_member", "session_id": boss_id, "name": "patrol", "sop": "SOP v2", "reset_session": True})
+    assert upd["ok"] is True and "session_reset" in upd["updated"]
+    third_sid = upd["session"]
+    assert third_sid and third_sid != new_sid
+    assert _wait_until(lambda: new_sid not in {r["id"] for r in env.sessions.listing()})

@@ -32,6 +32,8 @@ def _mock_swarm_snapshot(sid: str) -> dict:
                     "model_key": None,
                     "effort": "high",
                     "status": "idle",
+                    "session": "s-dl",
+                    "runs": 1,
                     "running_threads": 0,
                     "pending": 0,
                     "threads": [
@@ -46,6 +48,8 @@ def _mock_swarm_snapshot(sid: str) -> dict:
                     "model_key": None,
                     "effort": None,
                     "status": "running",
+                    "session": "s-ed",
+                    "runs": 1,
                     "running_threads": 1,
                     "pending": 0,
                     "threads": [
@@ -132,6 +136,7 @@ def test_boss_chat_hides_bg_wakes_and_team_activity_shows_peer_feed(output_app, 
     model_updates = []
     reflect_ops = []
     thread_ops = []
+    reset_ops = []
 
     fe.web.register(
         "swarm",
@@ -153,6 +158,7 @@ def test_boss_chat_hides_bg_wakes_and_team_activity_shows_peer_feed(output_app, 
                 "messages": _mock_swarm_snapshot(sid)["view"]["messages"],
             }),
             ("POST", "answer"): lambda req: (answered.append(req.get("body") or {}), (200, {"ok": True}))[1],
+            ("POST", "reset"): lambda req: (reset_ops.append(req.get("body") or {}), (200, {"ok": True, "session": "s-dl-new"}))[1],
             ("POST", "pause"): lambda req: (200, {"paused": True}),
         },
     )
@@ -270,6 +276,12 @@ def test_boss_chat_hides_bg_wakes_and_team_activity_shows_peer_feed(output_app, 
         ed_effort.select_option("xhigh")
         page.wait_for_timeout(150)
         assert model_updates and model_updates[0]["name"] == "剪辑师" and model_updates[0]["effort"] == "xhigh"
+        # Idle employee shows reset-session button; running employee shows stop button instead
+        assert page.locator(".gah-sw-card[data-member='剪辑师'] button", has_text="重置会话").count() == 0
+        page.locator(".gah-sw-card[data-member='下载员'] button", has_text="重置会话").click()
+        page.locator(".gah-ask button", has_text="重置会话").click()
+        page.wait_for_timeout(150)
+        assert reset_ops and reset_ops[0]["name"] == "下载员"
 
         page.get_by_role("tab", name="定时与监听").click()
         sched_text = page.locator(".gah-sw-schedules").inner_text()

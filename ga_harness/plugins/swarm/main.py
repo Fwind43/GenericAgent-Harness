@@ -6,9 +6,9 @@ in the team workspace), assigns work, sets self-driving schedules, and reports o
 questions to the user without blocking ongoing work.
 
 Employees collaborate directly via ``swarm_send(to, message, thread)`` without relaying
-through the boss. Sessions are reused per ``(employee, thread)`` so back-and-forth
-revisions keep full context, while each new ``thread`` starts a fresh session injected
-with the latest team rules, role SOP and personal notes.
+through the boss. Each employee owns **one** persistent child session reused across all
+work threads (with live rules, role SOP, personal notes, and thread tags delivered per
+wake-up), and can be explicitly reset to a fresh session when needed.
 """
 from __future__ import annotations
 
@@ -156,9 +156,10 @@ def _host_now_iso():
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
-def _new_slot(session_id):
+def _new_slot(session_id, *, thread="main"):
     return {
         "session": session_id,
+        "thread": thread or "main",
         "status": "idle",
         "run_id": None,
         "runs": 0,
@@ -170,6 +171,21 @@ def _new_slot(session_id):
         "delivered_ids": [],
         "assignment": None,
     }
+
+
+def _member_slot(member):
+    if not isinstance(member, dict):
+        return None
+    slot = member.get("slot")
+    return slot if isinstance(slot, dict) and slot.get("session") else None
+
+
+def _slot_migration_rank(item):
+    _tid, slot = item
+    st = slot.get("status")
+    is_live = 1 if (st in ("running", "starting") and slot.get("run_id")) else 0
+    recency = max(slot.get("last_activity") or 0, slot.get("started") or 0, slot.get("finished") or 0)
+    return (is_live, recency, slot.get("runs") or 0)
 
 
 def _new_team(sid, workspace):
@@ -210,7 +226,9 @@ def apply(ctx, config):
     ReflectionsCls = ctx.get("conductor.reflect") if ctx.has("conductor.reflect") else None
     reflections = None
 
-    # Normalize persisted state on startup (clean up crashed starting states).
+    # Normalize persisted state on startup (migrate legacy per-thread slots to
+    # one session per employee, and clean up crashed starting states).
+    migrated_renames = []
     for team in teams.values():
         team.setdefault("enabled", True)
         team.setdefault("paused", False)
@@ -224,13 +242,79 @@ def apply(ctx, config):
         team.setdefault("q_seq", len(team["questions"]))
         team.setdefault("schedules", [])
         team.setdefault("sched_seq", len(team["schedules"]))
+        retired_sessions = {}
+        for m in team["members"].values():
+            m.setdefault("slot", None)
+            if "threads" in m:
+                old_threads = m.pop("threads")
+                valid = [
+                    (tid, s) for tid, s in (old_threads.items() if isinstance(old_threads, dict) else ())
+                    if isinstance(s, dict) and s.get("session")
+                ]
+                for tid, _s in valid:
+                    tinfo = team["threads"].get(tid)
+                    if isinstance(tinfo, dict):
+                        t_members = tinfo.setdefault("members", [])
+                        if m.get("name") and m["name"] not in t_members:
+                            t_members.append(m["name"])
+                if _member_slot(m) is None and valid:
+                    best_tid, best_slot = max(valid, key=_slot_migration_rank)
+                    best_slot.setdefault("pending_inbox", [])
+                    best_slot.setdefault("delivered_ids", [])
+                    best_slot["thread"] = best_tid
+                    delivered_set = set(best_slot["delivered_ids"])
+                    inbox_set = set(best_slot["pending_inbox"])
+                    others = [item for item in valid if item[0] != best_tid]
+                    others.sort(key=lambda item: (item[1].get("started") or 0, item[1].get("finished") or 0))
+                    for _otid, oslot in others:
+                        for mid in oslot.get("delivered_ids") or ():
+                            if mid not in delivered_set:
+                                best_slot["delivered_ids"].append(mid)
+                                delivered_set.add(mid)
+                        o_job = oslot.get("assignment") if isinstance(oslot.get("assignment"), dict) else None
+                        for mid in list((o_job.get("msg_ids") if o_job else None) or ()) + list(oslot.get("pending_inbox") or ()):
+                            if mid not in delivered_set and mid not in inbox_set:
+                                best_slot["pending_inbox"].append(mid)
+                                inbox_set.add(mid)
+                        if o_job and o_job.get("reflect_ids"):
+                            best_slot.setdefault("pending_reflects", []).extend(o_job["reflect_ids"])
+                        if oslot.get("pending_overflow"):
+                            best_slot.setdefault("pending_overflow", {}).update(oslot["pending_overflow"])
+                        if oslot.get("pending_reflects"):
+                            best_slot.setdefault("pending_reflects", []).extend(oslot["pending_reflects"])
+                        if not m.get("removed") and oslot["session"] != best_slot["session"]:
+                            retired_sessions[oslot["session"]] = best_slot["session"]
+                    if len(best_slot["delivered_ids"]) > MAX_DELIVERED_IDS:
+                        del best_slot["delivered_ids"][:-MAX_DELIVERED_IDS]
+                    m["slot"] = best_slot
+                    m["last_thread"] = best_tid
+                    if not m.get("removed") and m.get("name"):
+                        migrated_renames.append((best_slot["session"], f"[Swarm] {m['name']}"))
+            slot = _member_slot(m)
+            if slot is not None:
+                slot.setdefault("thread", m.get("last_thread") or "main")
+        if retired_sessions:
+            for msg in team["messages"]:
+                if msg.get("from_session") in retired_sessions:
+                    msg["from_session"] = retired_sessions[msg["from_session"]]
+                if msg.get("to_session") in retired_sessions:
+                    msg["to_session"] = retired_sessions[msg["to_session"]]
         for slot in _all_slots(team):
+            slot.setdefault("thread", "main")
             slot.setdefault("pending_inbox", [])
             slot.setdefault("delivered_ids", [])
             if not team.get("enabled"):
                 slot.pop("assignment", None)
             if slot.get("status") == "starting" or (slot.get("status") == "running" and not slot.get("run_id")):
                 slot.update(status="idle", run_id=None)
+    for sid, target_title in migrated_renames:
+        try:
+            rec = sessions.get(sid, light=True) or {}
+            cur_title = str(rec.get("title") or "")
+            if cur_title.startswith("[Swarm]") and cur_title != target_title:
+                sessions.change("rename", sid, title=target_title)
+        except Exception:
+            log.debug("swarm: rename migrated session %s failed", sid, exc_info=True)
 
     # ---- validation & lookup helpers -------------------------------------
     def _sid(body, key="session_id"):
@@ -299,9 +383,9 @@ def apply(ctx, config):
             for m in team["members"].values():
                 if m.get("removed"):
                     continue
-                for tid, slot in (m.get("threads") or {}).items():
-                    if slot.get("session") == sid:
-                        return team, m["name"], tid, slot
+                slot = _member_slot(m)
+                if slot is not None and slot.get("session") == sid:
+                    return team, m["name"], slot.get("thread") or m.get("last_thread") or "main", slot
         return None, None, None, None
 
     def _locate_any(sid):
@@ -311,9 +395,9 @@ def apply(ctx, config):
             return team, BOSS, None, team["boss"]
         for team in teams.values():
             for m in team["members"].values():
-                for tid, slot in (m.get("threads") or {}).items():
-                    if slot.get("session") == sid:
-                        return team, m["name"], tid, slot
+                slot = _member_slot(m)
+                if slot is not None and slot.get("session") == sid:
+                    return team, m["name"], slot.get("thread") or m.get("last_thread") or "main", slot
         return None, None, None, None
 
     def _busy(sid):
@@ -369,7 +453,8 @@ def apply(ctx, config):
             slot.get("status") in statuses
             for m in team["members"].values()
             if not m.get("removed")
-            for slot in (m.get("threads") or {}).values()
+            for slot in (_member_slot(m),)
+            if slot is not None
         )
 
     def _running_workers_total():
@@ -498,13 +583,15 @@ def apply(ctx, config):
         return model, model_key, effort
 
     def _sync_member_model_to_idle_sessions(team, member):
+        slot = _member_slot(member)
+        if slot is None:
+            return
         model, model_key, effort = _effective_member_model(team, member)
-        for slot in (member.get("threads") or {}).values():
-            if slot.get("status") not in ("running", "starting") and not _busy(slot["session"]):
-                try:
-                    _bind_session_model(slot["session"], model, model_key, effort)
-                except Exception:
-                    log.debug("swarm: deferred model sync for %s", slot["session"], exc_info=True)
+        if slot.get("status") not in ("running", "starting") and not _busy(slot["session"]):
+            try:
+                _bind_session_model(slot["session"], model, model_key, effort)
+            except Exception:
+                log.debug("swarm: deferred model sync for %s", slot["session"], exc_info=True)
 
     # ---- messages, threads & sessions ------------------------------------
     def _add_message(team, sender, recipient, text, *, thread="main", kind="message",
@@ -533,7 +620,7 @@ def apply(ctx, config):
                     slot = team["boss"]
                 else:
                     member = team["members"].get(old["to"]) or {}
-                    slot = (member.get("threads") or {}).get(old["thread"])
+                    slot = _member_slot(member)
                 if slot and old["id"] in slot["pending_inbox"]:
                     slot.setdefault("pending_overflow", {})[str(old["id"])] = old
             del history[:-MAX_MESSAGES]
@@ -573,25 +660,21 @@ def apply(ctx, config):
             t["note"] = clean[:MAX_THREAD_NOTE]
             t["auto_note"] = True
 
-    def _ensure_employee_slot(team, member, thread_id):
-        """Get or create the session slot for (member, thread_id)."""
-        slots = member.setdefault("threads", {})
-        slot = slots.get(thread_id)
-        if slot is not None:
-            try:
-                sessions.get(slot["session"], light=True)
-                return slot
-            except Exception:
-                # Session was deleted externally; recreate cleanly.
-                pass
+    def _record_thread_member(team, thread_id, name):
+        if not name or name in (BOSS, "user", "system"):
+            return
+        tinfo = _ensure_thread(team, thread_id)
+        members = tinfo.setdefault("members", [])
+        if name not in members:
+            members.append(name)
+
+    def _create_employee_session(team, member):
         boss_rec = {}
         try:
             boss_rec = sessions.get(team["id"], light=True) or {}
         except Exception:
             pass
-        tinfo = _ensure_thread(team, thread_id)
-        tlabel = tinfo.get("title") or thread_id
-        title = f"[Swarm] {member['name']} · {tlabel}"
+        title = f"[Swarm] {member['name']}"
         ws = team.get("workspace") or boss_rec.get("workspace") or ""
         created = sessions.create(
             title=title,
@@ -606,10 +689,28 @@ def apply(ctx, config):
             try:
                 _bind_session_model(sid, model, model_key, effort)
             except Exception as error:
-                log.warning("swarm: failed to bind model for %s/%s: %s", member["name"], thread_id, error)
-        slot = _new_slot(sid)
-        slots[thread_id] = slot
-        member["last_thread"] = thread_id
+                log.warning("swarm: failed to bind model for %s: %s", member["name"], error)
+        return sid
+
+    def _ensure_employee_slot(team, member, thread_id=None):
+        """Get or create the single persistent session slot for ``member``."""
+        tid = _clean_thread(thread_id) if thread_id else (member.get("last_thread") or "main")
+        _record_thread_member(team, tid, member["name"])
+        slot = _member_slot(member)
+        if slot is not None:
+            try:
+                sessions.get(slot["session"], light=True)
+                if slot.get("status") not in ("running", "starting") or not slot.get("thread"):
+                    slot["thread"] = tid
+                    member["last_thread"] = tid
+                return slot
+            except Exception:
+                # Session was deleted externally; recreate cleanly.
+                pass
+        sid = _create_employee_session(team, member)
+        slot = _new_slot(sid, thread=tid)
+        member["slot"] = slot
+        member["last_thread"] = tid
         return slot
 
     # ---- wake formatting, dispatch & recovery ----------------------------
@@ -665,19 +766,35 @@ def apply(ctx, config):
                 lines.append(f"#{m['id']} [System] {tag} {m['text']}")
             else:
                 lines.append(f"#{m['id']} From {m['from']} {tag}:\n{m['text']}")
+        picked_threads = list(dict.fromkeys(
+            (m.get("thread") or "main") for m in picked if isinstance(m, dict)
+        ))
+        multi_thread = actor != BOSS and len(picked_threads) > 1
         head = (
             f"[Swarm] {len(picked)} new message(s) for {actor}"
-            + (f" (thread: {thread_id})" if thread_id else "")
+            + (
+                f" (threads: {', '.join(picked_threads)})" if multi_thread
+                else (f" (thread: {thread_id})" if thread_id else "")
+            )
             + f"\n[Authoritative Time] now = {now_iso}"
         )
-        tail = (
-            "\nHandle this update now. Use swarm_send to assign/reply to teammates, "
-            "swarm_report to share important updates with the user, or swarm_ask_user if a user decision is needed. "
-            "Call swarm_end_turn when you are waiting on the team."
-            if actor == BOSS else
-            f"\nDo your part for thread '{thread_id}'. When ready, call swarm_send to hand off directly to the next "
-            "teammate (or to 'boss' if the whole task is complete or you are blocked), then call swarm_end_turn."
-        )
+        if actor == BOSS:
+            tail = (
+                "\nHandle this update now. Use swarm_send to assign/reply to teammates, "
+                "swarm_report to share important updates with the user, or swarm_ask_user if a user decision is needed. "
+                "Call swarm_end_turn when you are waiting on the team."
+            )
+        elif multi_thread:
+            tail = (
+                "\nHandle the updates above across their respective threads. When replying with swarm_send, "
+                f"pass the matching `thread` id for each message (e.g. thread='{thread_id}'), then call swarm_end_turn."
+            )
+        else:
+            tail = (
+                f"\nDo your part for thread '{thread_id}'. When ready, call swarm_send (keeping thread='{thread_id}') "
+                "to hand off directly to the next teammate (or to 'boss' if the whole task is complete or you are blocked), "
+                "then call swarm_end_turn."
+            )
         return head + "\n\n" + "\n\n".join(lines) + "\n" + tail
 
     def _last_reply(sid):
@@ -749,6 +866,8 @@ def apply(ctx, config):
         error = record.get("error") or ""
         finished_run_id = record.get("id") or slot.get("run_id")
         run_reflects = list(slot.pop("run_reflects", None) or [])
+        job = slot.get("assignment")
+        eff_tid = (job.get("thread") if isinstance(job, dict) else None) or thread_id or slot.get("thread") or "main"
         slot.update(
             status="idle",
             run_id=None,
@@ -761,7 +880,7 @@ def apply(ctx, config):
             and (error in WORKER_CRASH_ERRORS or error == EMPTY_REPLY or error.startswith(LLM_FAILED))
         )
         if retryable and slot.get("assignment") and team.get("enabled") and not team.get("paused"):
-            _retry(team, actor, thread_id, slot, new_request=True)
+            _retry(team, actor, eff_tid, slot, new_request=True)
         else:
             if status == "done" and slot.get("assignment"):
                 _mark_delivered(slot, slot["assignment"].get("msg_ids"))
@@ -770,11 +889,11 @@ def apply(ctx, config):
                 reply = _last_reply(slot["session"])
                 reflections.finished(team["id"], finished_run_id, {**record, "source": REFLECT_SOURCE}, reply)
             if status == "error" and actor != BOSS and error:
-                _mark_thread_blocked(team, thread_id, f"{actor}: {error[:200]}")
+                _mark_thread_blocked(team, eff_tid, f"{actor}: {error[:200]}")
                 note = _add_message(
                     team, "system", BOSS,
-                    f"Employee '{actor}' (thread '{thread_id}') stopped with error: {error[:240]}.",
-                    thread=thread_id or "main", kind="system", to_session=team["id"],
+                    f"Employee '{actor}' (thread '{eff_tid}') stopped with error: {error[:240]}.",
+                    thread=eff_tid or "main", kind="system", to_session=team["id"],
                 )
                 _enqueue_inbox(team["boss"], note["id"])
 
@@ -808,9 +927,17 @@ def apply(ctx, config):
             pending = slot.get("pending_reflects", [])
             reflect_ids = pending[:count]
             del pending[:count]
+            eff_tid = thread_id
+            if actor != BOSS:
+                eff_tid = picked[-1].get("thread") or thread_id or slot.get("thread") or "main"
+                slot["thread"] = eff_tid
+                member = team["members"].get(actor)
+                if member is not None:
+                    member["last_thread"] = eff_tid
             job = slot["assignment"] = {
                 "msg_ids": msg_ids,
-                "text": _wake_text(actor, thread_id, picked),
+                "thread": eff_tid,
+                "text": _wake_text(actor, eff_tid, picked),
                 "request_id": uuid.uuid4().hex,
                 "retries": 0,
                 "reflect_ids": reflect_ids,
@@ -823,6 +950,7 @@ def apply(ctx, config):
         return job
 
     def _dispatch(team, actor, thread_id, slot, job):
+        eff_tid = job.get("thread") or thread_id or slot.get("thread") or "main"
         text = job["text"]
         if job.get("retries"):
             text = (
@@ -854,7 +982,7 @@ def apply(ctx, config):
                 if not busy and slot.get("assignment") is job:
                     slot["error"] = str(error)[:300]
                     log.warning("swarm: wake of %s failed: %s", actor, error)
-                    _retry(team, actor, thread_id, slot, new_request=False)
+                    _retry(team, actor, eff_tid, slot, new_request=False)
             return
 
         with lock:
@@ -868,6 +996,11 @@ def apply(ctx, config):
                     if item is not None:
                         reflections.submitted(item, record["id"])
                 slot["run_reflects"] = reflect_ids
+            if actor != BOSS:
+                slot["thread"] = eff_tid
+                member = team["members"].get(actor)
+                if member is not None:
+                    member["last_thread"] = eff_tid
             slot.update(
                 status="running",
                 run_id=record["id"],
@@ -880,7 +1013,7 @@ def apply(ctx, config):
             if record.get("status") == "cancelling":
                 _discard_assignment(slot)
             elif record.get("status", "running") != "running":
-                _settle(team, actor, thread_id, slot, record)
+                _settle(team, actor, eff_tid, slot, record)
         if cancelled and record.get("status", "running") == "running":
             try:
                 runs.cancel(record["id"])
@@ -901,11 +1034,12 @@ def apply(ctx, config):
                 for m in team["members"].values():
                     if m.get("removed"):
                         continue
-                    for tid, slot in (m.get("threads") or {}).items():
-                        if slot.get("status") in ("running", "starting"):
-                            continue
-                        if slot.get("pending_inbox") or slot.get("assignment"):
-                            workers.append((team, m["name"], tid, slot))
+                    slot = _member_slot(m)
+                    if slot is None or slot.get("status") in ("running", "starting"):
+                        continue
+                    if slot.get("pending_inbox") or slot.get("assignment"):
+                        tid = slot.get("thread") or m.get("last_thread") or "main"
+                        workers.append((team, m["name"], tid, slot))
             # Boss sessions don't consume worker capacity. Give the next free
             # slot to a new or long-idle worker before repeating a busy inbox.
             workers.sort(key=lambda item: item[3].get("finished") or 0)
@@ -952,9 +1086,10 @@ def apply(ctx, config):
                 if team["boss"].get("status") == "running" and team["boss"].get("run_id"):
                     active.append((team["id"], BOSS, None, team["boss"]["run_id"]))
                 for m in team["members"].values():
-                    for tid, slot in (m.get("threads") or {}).items():
-                        if slot.get("status") == "running" and slot.get("run_id"):
-                            active.append((team["id"], m["name"], tid, slot["run_id"]))
+                    slot = _member_slot(m)
+                    if slot is not None and slot.get("status") == "running" and slot.get("run_id"):
+                        tid = slot.get("thread") or m.get("last_thread") or "main"
+                        active.append((team["id"], m["name"], tid, slot["run_id"]))
         for team_id, actor, tid, rid in active:
             try:
                 record = runs.get(rid)
@@ -966,7 +1101,7 @@ def apply(ctx, config):
                 team = teams.get(team_id)
                 if stop.is_set() or not team:
                     continue
-                slot = team["boss"] if actor == BOSS else (team["members"].get(actor) or {}).get("threads", {}).get(tid)
+                slot = team["boss"] if actor == BOSS else _member_slot(team["members"].get(actor))
                 if not slot or slot.get("run_id") != rid or slot.get("status") != "running":
                     continue
                 if record.get("status") == "cancelling":
@@ -1006,21 +1141,24 @@ def apply(ctx, config):
                 for m in team["members"].values():
                     if m.get("removed"):
                         continue
-                    for tid, slot in (m.get("threads") or {}).items():
-                        rid = slot.get("run_id")
-                        if slot.get("status") != "running" or not rid or slot.get("stall_warned_run") == rid:
-                            continue
-                        last_act = slot.get("last_activity") or slot.get("started") or now
-                        if now - last_act > settings["stall_warn"]:
-                            slot["stall_warned_run"] = rid
-                            note = _add_message(
-                                team, "system", BOSS,
-                                f"Possible stall: employee '{m['name']}' (thread '{tid}') has had no run activity "
-                                f"for {int(now - last_act)}s. Use swarm_inspect or swarm_cancel if needed.",
-                                thread=tid, kind="system", to_session=team["id"],
-                            )
-                            _enqueue_inbox(team["boss"], note["id"])
-                            dirty = True
+                    slot = _member_slot(m)
+                    if slot is None:
+                        continue
+                    rid = slot.get("run_id")
+                    if slot.get("status") != "running" or not rid or slot.get("stall_warned_run") == rid:
+                        continue
+                    last_act = slot.get("last_activity") or slot.get("started") or now
+                    if now - last_act > settings["stall_warn"]:
+                        tid = slot.get("thread") or m.get("last_thread") or "main"
+                        slot["stall_warned_run"] = rid
+                        note = _add_message(
+                            team, "system", BOSS,
+                            f"Possible stall: employee '{m['name']}' (thread '{tid}') has had no run activity "
+                            f"for {int(now - last_act)}s. Use swarm_inspect or swarm_cancel if needed.",
+                            thread=tid, kind="system", to_session=team["id"],
+                        )
+                        _enqueue_inbox(team["boss"], note["id"])
+                        dirty = True
         if dirty:
             _publish()
 
@@ -1043,6 +1181,14 @@ def apply(ctx, config):
                 if wanted != BOSS:
                     member = team["members"].get(wanted)
                     if member is not None and not member.get("removed"):
+                        existing = _member_slot(member)
+                        if existing is not None and (
+                            existing.get("status") in ("running", "starting")
+                            or existing.get("assignment") is not None
+                            or existing.get("pending_reflects")
+                            or _busy(existing["session"])
+                        ):
+                            continue
                         _ensure_thread(team, tid)
                         target_slot = _ensure_employee_slot(team, member, tid)
                         target = member["name"]
@@ -1101,17 +1247,17 @@ def apply(ctx, config):
         for m in team["members"].values():
             if m.get("removed"):
                 continue
+            slot = _member_slot(m)
+            st = (slot.get("status") or "idle") if slot is not None else "idle"
+            running = 1 if st == "running" else 0
+            pending = len(slot.get("pending_inbox") or []) if slot is not None else 0
+            cur_tid = (slot.get("thread") if slot is not None else None) or m.get("last_thread") or "main"
+            cur_title = (team["threads"].get(cur_tid) or {}).get("title") or cur_tid
             threads = []
-            running = 0
-            pending = 0
-            for tid, slot in (m.get("threads") or {}).items():
-                st = slot.get("status") or "idle"
-                if st == "running":
-                    running += 1
-                pending += len(slot.get("pending_inbox") or [])
+            if slot is not None:
                 threads.append({
-                    "thread": tid,
-                    "title": (team["threads"].get(tid) or {}).get("title") or tid,
+                    "thread": cur_tid,
+                    "title": cur_title,
                     "session": slot["session"],
                     "status": st,
                     "runs": slot.get("runs") or 0,
@@ -1128,11 +1274,16 @@ def apply(ctx, config):
                 "effort": m.get("effort"),
                 "sop_file": m.get("sop_file") or "",
                 "notes_file": m.get("notes_file") or "",
-                "status": "running" if running else ("queued" if pending else "idle"),
+                "session": slot["session"] if slot is not None else None,
+                "runs": (slot.get("runs") or 0) if slot is not None else 0,
+                "error": (slot.get("error") or "") if slot is not None else "",
+                "started": slot.get("started") if slot is not None else None,
+                "finished": slot.get("finished") if slot is not None else None,
+                "status": st if st != "idle" else ("queued" if pending else "idle"),
                 "running_threads": running,
                 "pending": pending,
                 "threads": threads,
-                "last_thread": m.get("last_thread"),
+                "last_thread": cur_tid if slot is not None else m.get("last_thread"),
             })
         return rows
 
@@ -1166,8 +1317,12 @@ def apply(ctx, config):
         counts = {}
         last_msg = {}
         pipelines = {}
+        participants = {}
+        msg_thread = {}
         for msg in team.get("messages") or []:
             tid = msg.get("thread") or "main"
+            if msg.get("id") is not None:
+                msg_thread[msg["id"]] = tid
             counts[tid] = counts.get(tid, 0) + 1
             kind = msg.get("kind") or "message"
             if kind != "system" or tid not in last_msg:
@@ -1184,19 +1339,56 @@ def apply(ctx, config):
                 for actor in (msg.get("from"), msg.get("to")):
                     if actor and actor not in (BOSS, "user", "system") and actor not in chain:
                         chain.append(actor)
+            if kind in ("message", "reflect"):
+                part = participants.setdefault(tid, [])
+                for actor in (msg.get("from"), msg.get("to")):
+                    if actor and actor not in (BOSS, "user", "system") and actor not in part:
+                        part.append(actor)
+        for tid, tinfo in team["threads"].items():
+            part = participants.setdefault(tid, [])
+            for name in tinfo.get("members") or ():
+                if name and name not in part:
+                    part.append(name)
+        active_members = {
+            m["name"]: m for m in team["members"].values()
+            if not m.get("removed") and _member_slot(m) is not None
+        }
+        pending_by_member_tid = {}
+        for name, m in active_members.items():
+            slot = _member_slot(m)
+            overflow = slot.get("pending_overflow") or {}
+            per_tid = {}
+            for mid in slot.get("pending_inbox") or ():
+                mtid = (overflow.get(str(mid)) or {}).get("thread") or msg_thread.get(mid) or slot.get("thread") or "main"
+                per_tid[mtid] = per_tid.get(mtid, 0) + 1
+                part = participants.setdefault(mtid, [])
+                if name not in part:
+                    part.append(name)
+            pending_by_member_tid[name] = per_tid
+            active_tid = slot.get("thread")
+            if active_tid and slot.get("status") in ("running", "starting", "recovering", "error"):
+                part = participants.setdefault(active_tid, [])
+                if name not in part:
+                    part.append(name)
         by_thread = {}
-        for m in team["members"].values():
-            if m.get("removed"):
-                continue
-            for tid, slot in (m.get("threads") or {}).items():
+        for tid, names in participants.items():
+            for name in names:
+                m = active_members.get(name)
+                if m is None:
+                    continue
+                slot = _member_slot(m)
+                on_this_thread = (slot.get("thread") or m.get("last_thread") or "main") == tid
+                slot_status = slot.get("status") or "idle"
+                pend = (pending_by_member_tid.get(name) or {}).get(tid, 0)
+                member_status = slot_status if on_this_thread else ("queued" if pend else "idle")
                 by_thread.setdefault(tid, []).append({
                     "name": m["name"],
                     "role": m.get("role") or "",
-                    "status": slot.get("status") or "idle",
+                    "status": member_status,
                     "session": slot["session"],
                     "runs": slot.get("runs") or 0,
-                    "error": slot.get("error") or "",
-                    "pending": len(slot.get("pending_inbox") or []),
+                    "error": (slot.get("error") or "") if on_this_thread else "",
+                    "pending": pend,
                 })
         rows = []
         for t in sorted(team["threads"].values(), key=lambda x: x.get("updated", 0), reverse=True):
@@ -1302,9 +1494,8 @@ def apply(ctx, config):
             rules_text = _read_text(rules_path, limit=6000)
             roster = [
                 {"name": m["name"], "role": m.get("role", ""), "summary": m.get("summary", ""),
-                 "model": m.get("model"), "status": "running" if any(
-                     s.get("status") == "running" for s in (m.get("threads") or {}).values()
-                 ) else "idle"}
+                 "model": m.get("model"),
+                 "status": "running" if (_member_slot(m) or {}).get("status") == "running" else "idle"}
                 for m in team["members"].values() if not m.get("removed")
             ]
             base = {
@@ -1388,7 +1579,7 @@ def apply(ctx, config):
                 "created": time.time(),
                 "sop_file": str(sop_path),
                 "notes_file": str(notes_path),
-                "threads": {},
+                "slot": None,
                 "last_thread": None,
             }
             _add_message(
@@ -1402,9 +1593,44 @@ def apply(ctx, config):
         return {"ok": True, "name": name, "role": role, "model": model_info["model"], "effort": effort,
                 "sop_file": str(sop_path), "notes_file": str(notes_path)}
 
+    def _reset_member_session_locked(team, member):
+        old_slot = _member_slot(member)
+        old_sid = None
+        if old_slot is not None:
+            if old_slot.get("status") in ("running", "starting") or _busy(old_slot["session"]):
+                raise RuntimeError(f"cannot reset session while employee {member['name']!r} is running")
+            old_sid = old_slot["session"]
+            _discard_assignment(old_slot, fail_reason="session reset")
+        tid = (old_slot.get("thread") if old_slot is not None else None) or member.get("last_thread") or "main"
+        new_sid = _create_employee_session(team, member)
+        new_slot = _new_slot(new_sid, thread=tid)
+        if old_slot is not None:
+            if old_slot.get("pending_inbox"):
+                new_slot["pending_inbox"] = list(old_slot["pending_inbox"])
+            if old_slot.get("pending_overflow"):
+                new_slot["pending_overflow"] = dict(old_slot["pending_overflow"])
+            if old_slot.get("pending_reflects"):
+                new_slot["pending_reflects"] = list(old_slot["pending_reflects"])
+            if old_slot.get("delivered_ids"):
+                new_slot["delivered_ids"] = list(old_slot["delivered_ids"])
+        member["slot"] = new_slot
+        if old_sid and old_sid != new_sid:
+            for msg in team["messages"]:
+                if msg.get("from_session") == old_sid:
+                    msg["from_session"] = new_sid
+                if msg.get("to_session") == old_sid:
+                    msg["to_session"] = new_sid
+        _add_message(
+            team, BOSS, "system",
+            f"Reset session for {member['name']} (fresh context)",
+            thread="main", kind="system", from_session=team["id"],
+        )
+        return old_sid, new_sid
+
     def update_member(body):
         sid = _sid(body)
         team, _, _, _ = _require_team(sid, boss_only=True)
+        doomed = []
         with lock:
             member = _resolve_member(team, body.get("name"))
             if member is None:
@@ -1434,13 +1660,45 @@ def apply(ctx, config):
                 member["effort"] = _resolve_effort(body.get("effort"))
                 model_changed = True
                 changed.append("effort")
-            if not changed:
-                raise ValueError("nothing to update: pass role, summary, sop, model or effort")
-            if model_changed:
+            reset_req = bool(body.get("reset_session"))
+            if not changed and not reset_req:
+                raise ValueError("nothing to update: pass role, summary, sop, model, effort or reset_session")
+            if reset_req:
+                old_sid, _ = _reset_member_session_locked(team, member)
+                if old_sid:
+                    doomed.append(old_sid)
+                changed.append("session_reset")
+            elif model_changed:
                 _sync_member_model_to_idle_sessions(team, member)
+            slot = _member_slot(member)
+            new_sid = slot["session"] if slot is not None else None
+        if doomed:
+            _purge_sessions(doomed)
         _publish()
+        if doomed:
+            wake.set()
         return {"ok": True, "name": member["name"], "updated": changed,
-                "model": member.get("model"), "effort": member.get("effort")}
+                "model": member.get("model"), "effort": member.get("effort"),
+                "session": new_sid}
+
+    def reset_session(body):
+        sid = _sid(body)
+        with lock:
+            team, actor, _, _ = _locate_any(sid)
+            if team is None:
+                raise ValueError("no swarm found for this session")
+            if body.get("_rpc") and (not team.get("enabled") or actor != BOSS):
+                raise RuntimeError("only the boss can reset an employee session")
+            member = _resolve_member(team, body.get("name") or body.get("member"))
+            if member is None:
+                raise ValueError(f"unknown employee {(body.get('name') or body.get('member'))!r}")
+            old_sid, new_sid = _reset_member_session_locked(team, member)
+            mname = member["name"]
+        if old_sid:
+            _purge_sessions([old_sid])
+        _publish()
+        wake.set()
+        return {"ok": True, "name": mname, "session": new_sid}
 
     def _purge_sessions(sids):
         """Delete the child chats of a dismissed employee once their runs have stopped."""
@@ -1474,8 +1732,9 @@ def apply(ctx, config):
             if member is None:
                 raise ValueError(f"unknown employee {body.get('name')!r}")
             member["removed"] = True
-            doomed = [slot["session"] for slot in (member.get("threads") or {}).values() if slot.get("session")]
-            for slot in (member.get("threads") or {}).values():
+            slot = _member_slot(member)
+            doomed = [slot["session"]] if slot is not None else []
+            if slot is not None:
                 _clear_inbox(slot)
                 if slot.get("status") == "running" and slot.get("run_id"):
                     to_cancel.append(slot["run_id"])
@@ -1511,6 +1770,8 @@ def apply(ctx, config):
             else:
                 tid = "main"
             tinfo = _ensure_thread(team, tid, title=thread_title)
+            if sender != BOSS:
+                _record_thread_member(team, tid, sender)
             if tinfo.get("status") in (None, "todo", "done") or (sender == BOSS and tinfo.get("status") == "blocked"):
                 tinfo["status"] = "in_progress"
                 tinfo["completed_at"] = None
@@ -1800,8 +2061,8 @@ def apply(ctx, config):
             member = _resolve_member(team, member_name)
             if member is None:
                 raise ValueError(f"unknown employee {member_name!r}")
-            tid = _clean_thread(body.get("thread")) if body.get("thread") else (member.get("last_thread") or "main")
-            slot = (member.get("threads") or {}).get(tid)
+            slot = _member_slot(member)
+            tid = (slot.get("thread") if slot is not None else None) or member.get("last_thread") or "main"
             if slot is None:
                 return {"member": member["name"], "thread": tid, "status": "no_session_yet", "messages": []}
             target_sid = slot["session"]
@@ -1832,9 +2093,8 @@ def apply(ctx, config):
                 raise ValueError(f"unknown employee {member_name!r}")
             tid = body.get("thread")
             rids = []
-            for t, slot in (member.get("threads") or {}).items():
-                if tid and t != tid:
-                    continue
+            slot = _member_slot(member)
+            if slot is not None and (not tid or slot.get("thread") == tid):
                 _clear_inbox(slot)
                 if slot.get("status") == "running" and slot.get("run_id"):
                     rids.append(slot["run_id"])
@@ -2062,30 +2322,32 @@ def apply(ctx, config):
                 for m in team["members"].values():
                     if m.get("removed"):
                         continue
-                    for mtid, mslot in (m.get("threads") or {}).items():
-                        st = mslot.get("status") or "idle"
-                        pend = len(mslot.get("pending_inbox") or [])
-                        if st in ("running", "starting", "recovering") or pend > 0:
-                            waiting.append({
-                                "member": m["name"],
-                                "thread": mtid,
-                                "status": st if st != "idle" else "queued",
-                                "pending": pend,
-                            })
-            else:
-                cur_tid = tid or "main"
-                for m in team["members"].values():
-                    if m.get("removed") or m["name"] == actor:
-                        continue
-                    mslot = (m.get("threads") or {}).get(cur_tid)
-                    if not mslot:
+                    mslot = _member_slot(m)
+                    if mslot is None:
                         continue
                     st = mslot.get("status") or "idle"
                     pend = len(mslot.get("pending_inbox") or [])
                     if st in ("running", "starting", "recovering") or pend > 0:
                         waiting.append({
                             "member": m["name"],
-                            "thread": cur_tid,
+                            "thread": mslot.get("thread") or m.get("last_thread") or "main",
+                            "status": st if st != "idle" else "queued",
+                            "pending": pend,
+                        })
+            else:
+                cur_tid = tid or "main"
+                for m in team["members"].values():
+                    if m.get("removed") or m["name"] == actor:
+                        continue
+                    mslot = _member_slot(m)
+                    if mslot is None:
+                        continue
+                    st = mslot.get("status") or "idle"
+                    pend = len(mslot.get("pending_inbox") or [])
+                    if st in ("running", "starting", "recovering") or pend > 0:
+                        waiting.append({
+                            "member": m["name"],
+                            "thread": mslot.get("thread") or cur_tid,
                             "status": st if st != "idle" else "queued",
                             "pending": pend,
                         })
@@ -2124,6 +2386,7 @@ def apply(ctx, config):
         "thread": lambda b: thread_op({**b, "_rpc": True}),
         "inspect": inspect_member,
         "cancel": lambda b: cancel_member({**b, "_rpc": True}),
+        "reset_session": lambda b: reset_session({**b, "_rpc": True}),
         "models": models_catalog,
         "end_turn": end_turn_op,
         "time": lambda _b: {"now": _host_now_iso(), "epoch": time.time()},
@@ -2246,11 +2509,12 @@ def apply(ctx, config):
                     for m in t["members"].values():
                         if m.get("removed"):
                             continue
-                        for tid, slot in (m.get("threads") or {}).items():
+                        slot = _member_slot(m)
+                        if slot is not None:
                             member_sessions[slot["session"]] = {
                                 "swarm": t["id"],
                                 "name": m["name"],
-                                "thread": tid,
+                                "thread": slot.get("thread") or m.get("last_thread") or "main",
                             }
                 data["swarm"] = {
                     "enabled": sorted(k for k, t in teams.items() if t.get("enabled")),
@@ -2274,8 +2538,8 @@ def apply(ctx, config):
             return [
                 slot["session"]
                 for m in team["members"].values()
-                for slot in (m.get("threads") or {}).values()
-                if slot.get("session")
+                for slot in (_member_slot(m),)
+                if slot is not None
             ]
 
     if hasattr(sessions, "cascades") and isinstance(sessions.cascades, list):
@@ -2302,8 +2566,8 @@ def apply(ctx, config):
                 slot["session"]
                 for team in teams.values()
                 for m in team["members"].values() if not m.get("removed")
-                for slot in (m.get("threads") or {}).values()
-                if slot.get("session")
+                for slot in (_member_slot(m),)
+                if slot is not None
             }
         try:
             rows = listing()
@@ -2378,6 +2642,7 @@ def apply(ctx, config):
             ("POST", "model"): _route(web_set_model),
             ("POST", "models"): _route(models_catalog),
             ("POST", "cancel"): _route(cancel_member),
+            ("POST", "reset"): _route(reset_session),
             ("POST", "remove"): _route(web_remove),
             ("POST", "thread"): _route(thread_op),
             ("POST", "thread_messages"): _route(thread_messages_op),
@@ -2404,5 +2669,7 @@ def apply(ctx, config):
 def _all_slots(team):
     slots = [team["boss"]]
     for m in (team.get("members") or {}).values():
-        slots.extend((m.get("threads") or {}).values())
+        slot = _member_slot(m)
+        if slot is not None:
+            slots.append(slot)
     return slots

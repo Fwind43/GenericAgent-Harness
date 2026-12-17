@@ -1,5 +1,29 @@
 (function(jsxRuntime, react, sdk) {
   "use strict";
+  function memberSession(m) {
+    const slots = m.threads || [];
+    if (m.session) {
+      const slot = slots.find((t) => t.session === m.session) || slots[0];
+      return {
+        session: m.session,
+        thread: (slot == null ? void 0 : slot.thread) || m.last_thread || "main",
+        title: (slot == null ? void 0 : slot.title) || m.last_thread || "",
+        status: m.status,
+        runs: m.runs ?? (slot == null ? void 0 : slot.runs) ?? 0,
+        error: m.error || (slot == null ? void 0 : slot.error) || ""
+      };
+    }
+    const picked = slots.find((t) => t.status === "running" || t.status === "starting") || slots.find((t) => t.thread === m.last_thread) || slots[slots.length - 1];
+    if (!(picked == null ? void 0 : picked.session)) return null;
+    return {
+      session: picked.session,
+      thread: picked.thread,
+      title: picked.title || picked.thread,
+      status: picked.status,
+      runs: picked.runs,
+      error: picked.error || ""
+    };
+  }
   function groupModels(rows) {
     const groups = /* @__PURE__ */ new Map();
     const seen = /* @__PURE__ */ new Set();
@@ -67,6 +91,10 @@
     /* @__PURE__ */ jsxRuntime.jsx("path", { d: "M8 5.5v2.6l1.7 1.1" })
   ] });
   const TrashIcon = () => /* @__PURE__ */ jsxRuntime.jsx("svg", { className: "gah-sw-btn-ico", viewBox: "0 0 16 16", width: "13", height: "13", "aria-hidden": "true", fill: "none", stroke: "currentColor", strokeWidth: "1.4", strokeLinecap: "round", strokeLinejoin: "round", children: /* @__PURE__ */ jsxRuntime.jsx("path", { d: "M2.5 4.2h11M6 4.2V2.8a.8.8 0 0 1 .8-.8h2.4a.8.8 0 0 1 .8.8v1.4M12 4.2l-.6 8.6a1.2 1.2 0 0 1-1.2 1.1H5.8a1.2 1.2 0 0 1-1.2-1.1L4 4.2" }) });
+  const ResetIcon = () => /* @__PURE__ */ jsxRuntime.jsxs("svg", { className: "gah-sw-btn-ico", viewBox: "0 0 16 16", width: "13", height: "13", "aria-hidden": "true", fill: "none", stroke: "currentColor", strokeWidth: "1.45", strokeLinecap: "round", strokeLinejoin: "round", children: [
+    /* @__PURE__ */ jsxRuntime.jsx("path", { d: "M13 8a5 5 0 1 1-1.46-3.54" }),
+    /* @__PURE__ */ jsxRuntime.jsx("path", { d: "M13 3.2v2.9h-2.9" })
+  ] });
   const StopIcon = () => /* @__PURE__ */ jsxRuntime.jsx("svg", { className: "gah-sw-btn-ico", viewBox: "0 0 16 16", width: "11", height: "11", "aria-hidden": "true", fill: "currentColor", children: /* @__PURE__ */ jsxRuntime.jsx("rect", { x: "3.5", y: "3.5", width: "9", height: "9", rx: "1.5" }) });
   const CaretIcon = () => /* @__PURE__ */ jsxRuntime.jsx("svg", { className: "gah-sw-caret", viewBox: "0 0 10 10", width: "9", height: "9", "aria-hidden": "true", children: /* @__PURE__ */ jsxRuntime.jsx("path", { d: "M2 3.5l3 3 3-3", stroke: "currentColor", strokeWidth: "1.4", fill: "none", strokeLinecap: "round" }) });
   const CollapsePaneIcon = () => /* @__PURE__ */ jsxRuntime.jsxs("svg", { className: "gah-sw-btn-ico", viewBox: "0 0 16 16", width: "14", height: "14", "aria-hidden": "true", fill: "none", stroke: "currentColor", strokeWidth: "1.4", strokeLinecap: "round", strokeLinejoin: "round", children: [
@@ -442,13 +470,13 @@
           latest.text.replace(/\s+/g, " ").slice(0, 120)
         ] }) : null,
         view.members.length ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-pop-list", children: view.members.map((m) => {
-          const slot = m.threads.find((t) => t.thread === m.last_thread) || m.threads[m.threads.length - 1];
+          const info = memberSession(m);
           return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-pop-member", "data-member": m.name, children: [
             /* @__PURE__ */ jsxRuntime.jsx("span", { className: `gah-sw-dot ${m.status}` }),
             /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-pop-mname", children: m.name }),
             m.role ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-pop-mrole", children: m.role }) : null,
             m.status !== "idle" ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-pop-mst", children: statusText(m.status) }) : null,
-            slot ? /* @__PURE__ */ jsxRuntime.jsx(
+            info ? /* @__PURE__ */ jsxRuntime.jsx(
               "button",
               {
                 type: "button",
@@ -457,7 +485,7 @@
                 "aria-label": sdk.T(`进入 ${m.name} 的会话`, `Open ${m.name}'s session`),
                 onClick: () => {
                   setOpen(false);
-                  void openSession(slot.session, `${m.name} · ${slot.title}`);
+                  void openSession(info.session, m.name);
                 },
                 children: /* @__PURE__ */ jsxRuntime.jsx(JumpIcon, {})
               }
@@ -1544,7 +1572,9 @@
         const memberBaseEfforts = acpEfforts.length ? acpEfforts : baseEfforts;
         const effortOptions = m.effort && !memberBaseEfforts.includes(m.effort) ? [...memberBaseEfforts, m.effort] : memberBaseEfforts;
         const showSummary = Boolean(m.summary && m.summary !== m.role);
-        const showSub = showSummary || m.threads.length > 0;
+        const sess = memberSession(m);
+        const showSub = showSummary || Boolean(sess);
+        const sessLabel = sess && sess.title && sess.thread !== "main" ? sdk.T(`员工会话 · ${sess.title}`, `Session · ${sess.title}`) : sdk.T("员工会话", "Employee session");
         return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: `gah-sw-card gah-sw-member-row state-${m.status}`, "data-member": m.name, children: [
           /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-member-top", children: [
             /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-member-id", children: [
@@ -1648,6 +1678,26 @@
                     /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("停止", "Stop") })
                   ]
                 }
+              ) : sess ? /* @__PURE__ */ jsxRuntime.jsxs(
+                "button",
+                {
+                  type: "button",
+                  className: "gah-sw-row-btn",
+                  disabled: busy,
+                  title: sdk.T(`重置 ${m.name} 的会话上下文（保留岗位 SOP 与笔记）`, `Reset ${m.name}'s session context (keeps SOP & notes)`),
+                  onClick: () => void (async () => {
+                    const ok = await sdk.confirmDialog({
+                      title: sdk.T(`重置 ${m.name} 的会话？`, `Reset ${m.name}'s session?`),
+                      message: sdk.T("将清空该员工当前会话上下文并开一个干净会话；其岗位 SOP、团队规则和个人笔记都会保留。", "This replaces the employee session with a fresh empty context. Their role SOP, team rules, and personal notes are preserved."),
+                      confirm: sdk.T("重置会话", "Reset session")
+                    });
+                    if (ok) await post("reset", { name: m.name });
+                  })(),
+                  children: [
+                    /* @__PURE__ */ jsxRuntime.jsx(ResetIcon, {}),
+                    /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("重置会话", "Reset") })
+                  ]
+                }
               ) : null,
               /* @__PURE__ */ jsxRuntime.jsx(
                 "button",
@@ -1665,22 +1715,21 @@
           ] }),
           showSub ? /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-member-sub", children: [
             showSummary ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-member-summary", title: m.summary, children: m.summary }) : null,
-            m.threads.length ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-member-threads", children: m.threads.map((slot) => /* @__PURE__ */ jsxRuntime.jsxs(
+            sess ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-member-threads", children: /* @__PURE__ */ jsxRuntime.jsxs(
               "button",
               {
                 type: "button",
-                className: `gah-sw-slot ${slot.status}`,
-                onClick: () => void openSession(slot.session, `${m.name} · ${slot.title}`),
-                title: slot.error || sdk.T("点击进入该员工在这个事项中的完整会话", "Open this employee session"),
+                className: `gah-sw-slot ${sess.status}`,
+                onClick: () => void openSession(sess.session, m.name),
+                title: sess.error || sdk.T(`点击进入 ${m.name} 的完整会话`, `Open ${m.name}'s session`),
                 children: [
-                  /* @__PURE__ */ jsxRuntime.jsx("span", { className: `gah-sw-dot ${slot.status}` }),
-                  /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-slot-title", children: slot.title || slot.thread }),
-                  /* @__PURE__ */ jsxRuntime.jsx("small", { children: slot.runs }),
+                  /* @__PURE__ */ jsxRuntime.jsx("span", { className: `gah-sw-dot ${sess.status}` }),
+                  /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-slot-title", children: sessLabel }),
+                  /* @__PURE__ */ jsxRuntime.jsx("small", { children: sess.runs }),
                   /* @__PURE__ */ jsxRuntime.jsx(JumpIcon, {})
                 ]
-              },
-              slot.thread
-            )) }) : null
+              }
+            ) }) : null
           ] }) : null
         ] }, m.name);
       }) })

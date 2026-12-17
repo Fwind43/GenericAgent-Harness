@@ -158,6 +158,21 @@ def test_swarm_worker_keeps_system_prompt_static_across_board_changes():
     # ACP bridge keeps full dynamic context.
     assert "Task 1" in bridge1.prompt(full=True)
 
+    # Member role: switching active threads across wake-ups keeps system_prompt identical.
+    m_base = {
+        "role": "member", "name": "patrol", "member_role": "巡检员",
+        "team_dir": ".swarm", "rules_path": ".swarm/RULES.md", "rules": "Rule v1",
+        "sop_path": ".swarm/roles/patrol.md", "sop": "SOP v1",
+        "notes_path": ".swarm/notes/patrol.md", "notes": "Note v1",
+        "members": [{"name": "patrol", "role": "巡检员"}],
+    }
+    msys1, mu1_t1, _, _ = run_once({**m_base, "thread": "sentinel-patrol-v2"})
+    msys2, mu2_t1, _, _ = run_once({**m_base, "thread": "sentinel-rsi", "sop": "SOP v2"})
+    assert msys1 == msys2
+    assert "sentinel-patrol-v2" not in msys1 and "sentinel-rsi" not in msys2
+    assert "Current active thread: sentinel-patrol-v2" in mu1_t1
+    assert "Current active thread: sentinel-rsi" in mu2_t1 and "SOP v2" in mu2_t1
+
 
 def test_conductor_worker_keeps_system_prompt_static_across_state_changes():
     cw = _load_plugin("conductor-worker/main.py", "gah_test_conductor_worker_cache")

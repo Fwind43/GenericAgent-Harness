@@ -1,6 +1,6 @@
 import { createRef, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import {
-  CHAT_VIEW, ProcessLog, T, ViewPanel, defineReact, errorText, pages, useHost, useMessageWindow, useViews, views,
+  CHAT_VIEW, ProcessLog, T, ViewPanel, confirmDialog, defineReact, errorText, pages, useHost, useMessageWindow, useViews, views,
   type HostState, type Message, type MessageWindowPosition, type PluginAPI,
 } from '@gah/sdk';
 
@@ -11,8 +11,36 @@ type ThreadSlot = {
 type Member = {
   name: string; role: string; summary: string; model?: string | null; model_key?: string | null;
   effort?: string | null; sop_file?: string; notes_file?: string;
+  session?: string | null; runs?: number; error?: string;
   status: string; running_threads: number; pending: number; threads: ThreadSlot[]; last_thread?: string | null;
 };
+
+function memberSession(m: Member): { session: string; title: string; thread: string; status: string; runs: number; error: string } | null {
+  const slots = m.threads || [];
+  if (m.session) {
+    const slot = slots.find(t => t.session === m.session) || slots[0];
+    return {
+      session: m.session,
+      thread: slot?.thread || m.last_thread || 'main',
+      title: slot?.title || m.last_thread || '',
+      status: m.status,
+      runs: m.runs ?? slot?.runs ?? 0,
+      error: m.error || slot?.error || '',
+    };
+  }
+  const picked = slots.find(t => t.status === 'running' || t.status === 'starting')
+    || slots.find(t => t.thread === m.last_thread)
+    || slots[slots.length - 1];
+  if (!picked?.session) return null;
+  return {
+    session: picked.session,
+    thread: picked.thread,
+    title: picked.title || picked.thread,
+    status: picked.status,
+    runs: picked.runs,
+    error: picked.error || '',
+  };
+}
 type ThreadStatus = 'todo' | 'in_progress' | 'blocked' | 'done';
 type ChecklistItem = { id: string; text: string; done: boolean };
 type ThreadMember = {
@@ -161,6 +189,12 @@ const SystemDotIcon = () => (
 const TrashIcon = () => (
   <svg className="gah-sw-btn-ico" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
     <path d="M2.5 4.2h11M6 4.2V2.8a.8.8 0 0 1 .8-.8h2.4a.8.8 0 0 1 .8.8v1.4M12 4.2l-.6 8.6a1.2 1.2 0 0 1-1.2 1.1H5.8a1.2 1.2 0 0 1-1.2-1.1L4 4.2" />
+  </svg>
+);
+const ResetIcon = () => (
+  <svg className="gah-sw-btn-ico" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M13 8a5 5 0 1 1-1.46-3.54" />
+    <path d="M13 3.2v2.9h-2.9" />
   </svg>
 );
 const StopIcon = () => (
@@ -576,20 +610,20 @@ function HeaderPanel({ api }: { api: PluginAPI }) {
             {view.members.length ? (
               <div className="gah-sw-pop-list">
                 {view.members.map(m => {
-                  const slot = m.threads.find(t => t.thread === m.last_thread) || m.threads[m.threads.length - 1];
+                  const info = memberSession(m);
                   return (
                     <div key={m.name} className="gah-sw-pop-member" data-member={m.name}>
                       <span className={`gah-sw-dot ${m.status}`} />
                       <span className="gah-sw-pop-mname">{m.name}</span>
                       {m.role ? <span className="gah-sw-pop-mrole">{m.role}</span> : null}
                       {m.status !== 'idle' ? <span className="gah-sw-pop-mst">{statusText(m.status)}</span> : null}
-                      {slot ? (
+                      {info ? (
                         <button
                           type="button"
                           className="gah-sw-pop-jump"
                           title={T(`进入 ${m.name} 的会话`, `Open ${m.name}'s session`)}
                           aria-label={T(`进入 ${m.name} 的会话`, `Open ${m.name}'s session`)}
-                          onClick={() => { setOpen(false); void openSession(slot.session, `${m.name} · ${slot.title}`); }}
+                          onClick={() => { setOpen(false); void openSession(info.session, m.name); }}
                         >
                           <JumpIcon />
                         </button>
@@ -1778,7 +1812,11 @@ function RosterPanel({ view, state, busy, api, post, openSession }: {
                 ? [...memberBaseEfforts, m.effort]
                 : memberBaseEfforts;
               const showSummary = Boolean(m.summary && m.summary !== m.role);
-              const showSub = showSummary || m.threads.length > 0;
+              const sess = memberSession(m);
+              const showSub = showSummary || Boolean(sess);
+              const sessLabel = sess && sess.title && sess.thread !== 'main'
+                ? T(`员工会话 · ${sess.title}`, `Session · ${sess.title}`)
+                : T('员工会话', 'Employee session');
               return (
                 <div key={m.name} className={`gah-sw-card gah-sw-member-row state-${m.status}`} data-member={m.name}>
                   <div className="gah-sw-member-top">
@@ -1892,6 +1930,24 @@ function RosterPanel({ view, state, busy, api, post, openSession }: {
                           <StopIcon />
                           <span>{T('停止', 'Stop')}</span>
                         </button>
+                      ) : sess ? (
+                        <button
+                          type="button"
+                          className="gah-sw-row-btn"
+                          disabled={busy}
+                          title={T(`重置 ${m.name} 的会话上下文（保留岗位 SOP 与笔记）`, `Reset ${m.name}'s session context (keeps SOP & notes)`)}
+                          onClick={() => void (async () => {
+                            const ok = await confirmDialog({
+                              title: T(`重置 ${m.name} 的会话？`, `Reset ${m.name}'s session?`),
+                              message: T('将清空该员工当前会话上下文并开一个干净会话；其岗位 SOP、团队规则和个人笔记都会保留。', 'This replaces the employee session with a fresh empty context. Their role SOP, team rules, and personal notes are preserved.'),
+                              confirm: T('重置会话', 'Reset session'),
+                            });
+                            if (ok) await post('reset', { name: m.name });
+                          })()}
+                        >
+                          <ResetIcon />
+                          <span>{T('重置会话', 'Reset')}</span>
+                        </button>
                       ) : null}
                       <button
                         type="button"
@@ -1910,22 +1966,19 @@ function RosterPanel({ view, state, busy, api, post, openSession }: {
                       {showSummary ? (
                         <div className="gah-sw-member-summary" title={m.summary}>{m.summary}</div>
                       ) : null}
-                      {m.threads.length ? (
+                      {sess ? (
                         <div className="gah-sw-member-threads">
-                          {m.threads.map(slot => (
-                            <button
-                              key={slot.thread}
-                              type="button"
-                              className={`gah-sw-slot ${slot.status}`}
-                              onClick={() => void openSession(slot.session, `${m.name} · ${slot.title}`)}
-                              title={slot.error || T('点击进入该员工在这个事项中的完整会话', 'Open this employee session')}
-                            >
-                              <span className={`gah-sw-dot ${slot.status}`} />
-                              <span className="gah-sw-slot-title">{slot.title || slot.thread}</span>
-                              <small>{slot.runs}</small>
-                              <JumpIcon />
-                            </button>
-                          ))}
+                          <button
+                            type="button"
+                            className={`gah-sw-slot ${sess.status}`}
+                            onClick={() => void openSession(sess.session, m.name)}
+                            title={sess.error || T(`点击进入 ${m.name} 的完整会话`, `Open ${m.name}'s session`)}
+                          >
+                            <span className={`gah-sw-dot ${sess.status}`} />
+                            <span className="gah-sw-slot-title">{sessLabel}</span>
+                            <small>{sess.runs}</small>
+                            <JumpIcon />
+                          </button>
                         </div>
                       ) : null}
                     </div>
