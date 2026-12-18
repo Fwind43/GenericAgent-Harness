@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import tempfile
 import threading
 import time
@@ -108,6 +109,30 @@ def _write_text(path, text):
     target.write_text(text, encoding="utf-8")
 
 
+def _copy_if_missing(src, dst):
+    src_path, dst_path = Path(src), Path(dst)
+    if not src_path.is_file() or dst_path.exists():
+        return False
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src_path, dst_path)
+    return True
+
+
+def _team_created(team):
+    times = []
+    threads = team.get("threads")
+    if isinstance(threads, dict):
+        for t in threads.values():
+            if isinstance(t, dict) and isinstance(t.get("created"), (int, float)):
+                times.append(float(t["created"]))
+    members = team.get("members")
+    if isinstance(members, dict):
+        for m in members.values():
+            if isinstance(m, dict) and isinstance(m.get("created"), (int, float)):
+                times.append(float(m["created"]))
+    return min(times) if times else float("inf")
+
+
 class Store:
     """Atomic JSON store; preserves legacy v1 data untouched and inactive."""
 
@@ -188,13 +213,14 @@ def _slot_migration_rank(item):
     return (is_live, recency, slot.get("runs") or 0)
 
 
-def _new_team(sid, workspace):
+def _new_team(sid, workspace, team_dir=""):
     now = time.time()
     return {
         "id": sid,
         "enabled": True,
         "paused": False,
         "workspace": workspace or "",
+        "team_dir": team_dir or "",
         "boss": _new_slot(sid),
         "members": {},
         "threads": {
@@ -212,6 +238,7 @@ def _new_team(sid, workspace):
 
 def apply(ctx, config):
     host, runs, sessions = ctx.get("web.host"), ctx.get("runs"), ctx.get("sessions")
+    workspaces = ctx.get("workspaces") if ctx.has("workspaces") else None
     frontend = host.frontend
     lock = threading.RLock()
     stop = threading.Event()
@@ -344,11 +371,113 @@ def apply(ctx, config):
             )
         return name
 
+    def _project_root(sid):
+        """Return GA's per-project folder (temp/projects/<name>) when the session belongs to a project."""
+        if workspaces is None:
+            return None
+        projects_root = getattr(workspaces, "projects_root", None)
+        if projects_root is None:
+            return None
+        try:
+            ctx_info = workspaces.context(sid)
+        except Exception:
+            return None
+        project = (ctx_info or {}).get("project") if isinstance(ctx_info, dict) else None
+        name = (project or {}).get("name") if isinstance(project, dict) else None
+        if not name:
+            return None
+        return Path(projects_root) / name
+
+    def _default_team_dir(team):
+        """Compute an isolated knowledge directory for ``team`` (never shared across teams)."""
+        tid = _safe_slug(team["id"])
+        proj = _project_root(team["id"])
+        if proj is not None:
+            return proj / ".swarm" / tid
+        ws = (team.get("workspace") or "").strip()
+        if ws and Path(ws).is_dir():
+            return Path(ws) / ".swarm" / tid
+        return fallback_root / tid
+
     def _team_dir(team):
+        saved = (team.get("team_dir") or "").strip()
+        if saved:
+            p = Path(saved)
+            if p.exists():
+                return p
+            # If a GA project was renamed, its memory folder moved along with .swarm/<tid>.
+            candidate = _default_team_dir(team)
+            if candidate != p and candidate.exists():
+                team["team_dir"] = str(candidate)
+                return candidate
+            return p
+        root = _default_team_dir(team)
+        team["team_dir"] = str(root)
+        return root
+
+    def _legacy_shared_dir(team):
         ws = (team.get("workspace") or "").strip()
         if ws and Path(ws).is_dir():
             return Path(ws) / ".swarm"
-        return fallback_root / team["id"]
+        return fallback_root / _safe_slug(team["id"])
+
+    def _migrate_legacy_team_dirs():
+        """Isolate pre-existing teams that previously shared a single <workspace>/.swarm dir."""
+        legacy_groups = {}
+        for team in teams.values():
+            if (team.get("team_dir") or "").strip():
+                continue
+            legacy = _legacy_shared_dir(team)
+            try:
+                key = os.path.normcase(str(legacy.resolve()))
+            except OSError:
+                key = os.path.normcase(str(legacy))
+            legacy_groups.setdefault(key, []).append((team, legacy))
+
+        for group in legacy_groups.values():
+            # Oldest team first: when multiple legacy teams collided on one shared
+            # <workspace>/.swarm directory, only the oldest inherits the shared RULES.md.
+            group.sort(key=lambda item: (_team_created(item[0]), item[0]["id"]))
+            all_active_slugs = {}
+            for team, _ in group:
+                for m in (team.get("members") or {}).values():
+                    if isinstance(m, dict) and m.get("name") and not m.get("removed"):
+                        all_active_slugs.setdefault(_safe_slug(m["name"]), set()).add(team["id"])
+
+            for idx, (team, legacy) in enumerate(group):
+                target = _default_team_dir(team)
+                team["team_dir"] = str(target)
+                if not legacy.is_dir():
+                    continue
+                try:
+                    if os.path.normcase(str(legacy.resolve())) == os.path.normcase(str(target.resolve())):
+                        continue
+                except OSError:
+                    pass
+                if idx == 0:
+                    try:
+                        _copy_if_missing(legacy / "RULES.md", target / "RULES.md")
+                    except OSError:
+                        log.warning("swarm: failed copying legacy RULES.md for team %s", team["id"], exc_info=True)
+                for m in (team.get("members") or {}).values():
+                    if not isinstance(m, dict) or not m.get("name"):
+                        continue
+                    slug = _safe_slug(m["name"])
+                    # If a removed member's slug is now owned by another colliding team's
+                    # active member, do not copy that other team's files into this team.
+                    if m.get("removed") and (all_active_slugs.get(slug, set()) - {team["id"]}):
+                        continue
+                    new_sop = target / "roles" / f"{slug}.md"
+                    new_notes = target / "notes" / f"{slug}.md"
+                    try:
+                        _copy_if_missing(legacy / "roles" / f"{slug}.md", new_sop)
+                        _copy_if_missing(legacy / "notes" / f"{slug}.md", new_notes)
+                    except OSError:
+                        log.warning("swarm: failed copying legacy member files for %s/%s", team["id"], m["name"], exc_info=True)
+                    if m.get("sop_file") or new_sop.exists():
+                        m["sop_file"] = str(new_sop)
+                    if m.get("notes_file") or new_notes.exists():
+                        m["notes_file"] = str(new_notes)
 
     def _ensure_team_files(team):
         root = _team_dir(team)
@@ -1460,6 +1589,8 @@ def apply(ctx, config):
                         try:
                             rec = sessions.get(sid, light=True) or {}
                             team["workspace"] = rec.get("workspace") or ""
+                            if team["workspace"] and team.get("team_dir") and not Path(team["team_dir"]).exists():
+                                team["team_dir"] = ""
                         except Exception:
                             pass
                     _ensure_team_files(team)
@@ -2581,6 +2712,7 @@ def apply(ctx, config):
             and row["id"] not in keep
         ])
 
+    _migrate_legacy_team_dirs()
     store.save()
     _sweep_orphans()
     ctx.scope.add(runs.register_rpc("swarm", rpc))

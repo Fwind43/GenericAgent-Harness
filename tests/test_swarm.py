@@ -218,7 +218,8 @@ def test_boss_hires_employees_and_direct_peer_collaboration_skips_boss(env):
               "sop": "剪辑完成后直接 swarm_send 给 boss。", "model": "acp:agy:gemini-4-neon"})
     assert r1["ok"] and r2["ok"]
     assert Path(r1["sop_file"]).is_file()
-    assert (env.ws / ".swarm" / "RULES.md").is_file()
+    assert (env.ws / ".swarm" / boss_id / "RULES.md").is_file()
+    assert Path(r1["sop_file"]).parent.parent == env.ws / ".swarm" / boss_id
 
     # Boss assigns work on thread "0614-live" to 下载员
     sent1 = rpc({"op": "send", "session_id": boss_id, "to": "下载员",
@@ -1016,3 +1017,221 @@ def test_reset_employee_session_replaces_chat_and_rejects_while_running(env):
     third_sid = upd["session"]
     assert third_sid and third_sid != new_sid
     assert _wait_until(lambda: new_sid not in {r["id"] for r in env.sessions.listing()})
+
+
+def test_multiple_teams_same_workspace_isolated_directories(env):
+    """Two teams sharing the same workspace must never share RULES.md, roles, or notes."""
+    boss1 = env.boss_id
+    boss2 = env.sessions.create(title="Second Boss", workspace=str(env.ws))["id"]
+    assert env.ctx.get("swarm.mode").toggle(boss1, True) is True
+    assert env.ctx.get("swarm.mode").toggle(boss2, True) is True
+
+    r1 = env.rpc({"op": "hire", "session_id": boss1, "name": "qa", "role": "视频质检", "sop": "只检查抖音规则"})
+    r2 = env.rpc({"op": "hire", "session_id": boss2, "name": "qa", "role": "交易风控", "sop": "只检查合约风控"})
+
+    dir1 = Path(env.rpc({"op": "role", "session_id": boss1})["team_dir"])
+    dir2 = Path(env.rpc({"op": "role", "session_id": boss2})["team_dir"])
+    assert dir1 == env.ws / ".swarm" / boss1
+    assert dir2 == env.ws / ".swarm" / boss2
+    assert dir1 != dir2
+
+    (dir1 / "RULES.md").write_text("# Team 1 Douyin Rules\n", encoding="utf-8")
+    (dir2 / "RULES.md").write_text("# Team 2 Trading Rules\n", encoding="utf-8")
+    Path(r1["notes_file"]).write_text("Team 1 QA notes\n", encoding="utf-8")
+    Path(r2["notes_file"]).write_text("Team 2 QA notes\n", encoding="utf-8")
+
+    assert "Douyin" in env.rpc({"op": "role", "session_id": boss1})["rules"]
+    assert "Douyin" not in env.rpc({"op": "role", "session_id": boss2})["rules"]
+    assert "Trading" in env.rpc({"op": "role", "session_id": boss2})["rules"]
+    assert "只检查抖音规则" in Path(r1["sop_file"]).read_text(encoding="utf-8")
+    assert "只检查合约风控" in Path(r2["sop_file"]).read_text(encoding="utf-8")
+    assert "Team 1 QA notes" in Path(r1["notes_file"]).read_text(encoding="utf-8")
+    assert "Team 2 QA notes" in Path(r2["notes_file"]).read_text(encoding="utf-8")
+
+
+def test_project_teams_isolated_under_project_folder_and_survive_rename(tmp_path):
+    """Teams in GA projects store memory under projects/<name>/.swarm/<team_id> even when sharing default cwd."""
+    from ga_harness.workspaces import Workspaces
+
+    default_ws = tmp_path / "temp"
+    projects_root = default_ws / "projects"
+    projects_root.mkdir(parents=True)
+    agent = SimpleNamespace(llmclient=None, history=[], raw=[])
+    sessions = Sessions(agent, tmp_path / "sessions.sqlite3")
+    sessions.parallel = True
+    workspaces = Workspaces(sessions, default_ws, projects_root=projects_root)
+    p_alpha = workspaces.project_for_name("alpha")
+    p_beta = workspaces.project_for_name("beta")
+    boss_a1 = sessions.create(title="Alpha Boss 1", workspace=str(default_ws), project_id=p_alpha["id"])["id"]
+    boss_a2 = sessions.create(title="Alpha Boss 2", workspace=str(default_ws), project_id=p_alpha["id"])["id"]
+    boss_b1 = sessions.create(title="Beta Boss 1", workspace=str(default_ws), project_id=p_beta["id"])["id"]
+
+    runs = FakeRuns()
+
+    class FakeFrontend:
+        def snapshot(self): return {}
+        def broadcast(self, kind, payload): pass
+
+    class FakeWebHost:
+        frontend = FakeFrontend()
+        def register(self, name, *, script=None, style=None, order=0, routes=None):
+            return lambda: None
+
+    ctx = FakeCtx({"web.host": FakeWebHost(), "runs": runs, "sessions": sessions, "workspaces": workspaces})
+    swarm_mod.apply(ctx, {"max_peer_hops": 3, "stall_warn": 10})
+    try:
+        rpc = lambda body: runs.rpcs["swarm"](body, None)
+        mode = ctx.get("swarm.mode")
+        for sid in (boss_a1, boss_a2, boss_b1):
+            assert mode.toggle(sid, True) is True
+
+        d_a1 = Path(rpc({"op": "role", "session_id": boss_a1})["team_dir"])
+        d_a2 = Path(rpc({"op": "role", "session_id": boss_a2})["team_dir"])
+        d_b1 = Path(rpc({"op": "role", "session_id": boss_b1})["team_dir"])
+
+        assert d_a1 == projects_root / "alpha" / ".swarm" / boss_a1
+        assert d_a2 == projects_root / "alpha" / ".swarm" / boss_a2
+        assert d_b1 == projects_root / "beta" / ".swarm" / boss_b1
+        assert len({d_a1, d_a2, d_b1}) == 3
+        assert not (default_ws / ".swarm").exists()
+
+        # Renaming a project moves temp/projects/alpha -> temp/projects/alpha-v2; team_dir follows seamlessly.
+        (d_a1 / "RULES.md").write_text("# Alpha Rules\n", encoding="utf-8")
+        workspaces.change({"action": "update", "id": p_alpha["id"], "name": "alpha-v2", "updated": p_alpha["updated"]})
+        info_after = rpc({"op": "role", "session_id": boss_a1})
+        assert Path(info_after["team_dir"]) == projects_root / "alpha-v2" / ".swarm" / boss_a1
+        assert "Alpha Rules" in info_after["rules"]
+    finally:
+        ctx.close()
+        sessions.close()
+
+
+def test_legacy_shared_swarm_dir_migrates_per_team_without_cross_contamination(tmp_path):
+    """Legacy teams colliding on <temp>/.swarm split into isolated project dirs on startup."""
+    from ga_harness.workspaces import Workspaces
+
+    default_ws = tmp_path / "temp"
+    projects_root = default_ws / "projects"
+    projects_root.mkdir(parents=True)
+    legacy = default_ws / ".swarm"
+    (legacy / "roles").mkdir(parents=True)
+    (legacy / "notes").mkdir(parents=True)
+    (legacy / "RULES.md").write_text("# Douyin Rules\n", encoding="utf-8")
+    (legacy / "roles" / "editor.md").write_text("# editor SOP\n", encoding="utf-8")
+    (legacy / "notes" / "editor.md").write_text("editor notes\n", encoding="utf-8")
+    (legacy / "roles" / "patrol.md").write_text("# patrol SOP\n", encoding="utf-8")
+    (legacy / "notes" / "patrol.md").write_text("patrol notes\n", encoding="utf-8")
+    # Colliding slug: removed in team 1, active in team 2
+    (legacy / "roles" / "rsi-lead.md").write_text("# bybit rsi-lead SOP\n", encoding="utf-8")
+    (legacy / "notes" / "rsi-lead.md").write_text("bybit rsi-lead notes\n", encoding="utf-8")
+    (legacy / "roles" / "pilot.md").write_text("# wcu pilot SOP\n", encoding="utf-8")
+    (legacy / "notes" / "pilot.md").write_text("wcu pilot notes\n", encoding="utf-8")
+
+    agent = SimpleNamespace(llmclient=None, history=[], raw=[])
+    sessions = Sessions(agent, tmp_path / "sessions.sqlite3")
+    sessions.parallel = True
+    workspaces = Workspaces(sessions, default_ws, projects_root=projects_root)
+    p1 = workspaces.project_for_name("clip")
+    p2 = workspaces.project_for_name("bybit")
+    p3 = workspaces.project_for_name("wcu")
+    b1 = sessions.create(title="Clip Boss", workspace=str(default_ws), project_id=p1["id"])["id"]
+    b2 = sessions.create(title="Bybit Boss", workspace=str(default_ws), project_id=p2["id"])["id"]
+    b3 = sessions.create(title="WCU Boss", workspace=str(default_ws), project_id=p3["id"])["id"]
+
+    # Seed pre-isolation swarm.json (no team_dir field, all pointing to default_ws)
+    swarm_json = tmp_path / "swarm.json"
+    swarm_json.write_text(json.dumps({
+        "version": 2,
+        "teams": {
+            b1: {
+                "id": b1, "enabled": True, "paused": False, "workspace": str(default_ws),
+                "boss": {"session": b1, "status": "idle", "pending_inbox": [], "delivered_ids": []},
+                "members": {
+                    "editor": {"name": "editor", "role": "剪辑", "removed": False, "created": 100.0,
+                               "sop_file": str(legacy / "roles" / "editor.md"),
+                               "notes_file": str(legacy / "notes" / "editor.md"), "slot": None},
+                    "rsi-lead": {"name": "rsi-lead", "role": "旧角色", "removed": True, "created": 101.0,
+                                 "sop_file": str(legacy / "roles" / "rsi-lead.md"),
+                                 "notes_file": str(legacy / "notes" / "rsi-lead.md"), "slot": None},
+                },
+                "threads": {"main": {"id": "main", "title": "默认事项", "created": 100.0, "updated": 100.0}},
+                "messages": [], "msg_seq": 0, "questions": [], "q_seq": 0, "schedules": [], "sched_seq": 0,
+            },
+            b2: {
+                "id": b2, "enabled": True, "paused": False, "workspace": str(default_ws),
+                "boss": {"session": b2, "status": "idle", "pending_inbox": [], "delivered_ids": []},
+                "members": {
+                    "patrol": {"name": "patrol", "role": "巡检", "removed": False, "created": 200.0,
+                               "sop_file": str(legacy / "roles" / "patrol.md"),
+                               "notes_file": str(legacy / "notes" / "patrol.md"), "slot": None},
+                    "rsi-lead": {"name": "rsi-lead", "role": "量化复盘", "removed": False, "created": 201.0,
+                                 "sop_file": str(legacy / "roles" / "rsi-lead.md"),
+                                 "notes_file": str(legacy / "notes" / "rsi-lead.md"), "slot": None},
+                },
+                "threads": {"main": {"id": "main", "title": "默认事项", "created": 200.0, "updated": 200.0}},
+                "messages": [], "msg_seq": 0, "questions": [], "q_seq": 0, "schedules": [], "sched_seq": 0,
+            },
+            b3: {
+                "id": b3, "enabled": True, "paused": False, "workspace": str(default_ws),
+                "boss": {"session": b3, "status": "idle", "pending_inbox": [], "delivered_ids": []},
+                "members": {
+                    "pilot": {"name": "pilot", "role": "操控员", "removed": False, "created": 300.0,
+                              "sop_file": str(legacy / "roles" / "pilot.md"),
+                              "notes_file": str(legacy / "notes" / "pilot.md"), "slot": None},
+                },
+                "threads": {"main": {"id": "main", "title": "默认事项", "created": 300.0, "updated": 300.0}},
+                "messages": [], "msg_seq": 0, "questions": [], "q_seq": 0, "schedules": [], "sched_seq": 0,
+            },
+        },
+        "reflections": {},
+    }), encoding="utf-8")
+
+    runs = FakeRuns()
+
+    class FakeFrontend:
+        def snapshot(self): return {}
+        def broadcast(self, kind, payload): pass
+
+    class FakeWebHost:
+        frontend = FakeFrontend()
+        def register(self, name, *, script=None, style=None, order=0, routes=None):
+            return lambda: None
+
+    ctx = FakeCtx({"web.host": FakeWebHost(), "runs": runs, "sessions": sessions, "workspaces": workspaces})
+    swarm_mod.apply(ctx, {"max_peer_hops": 3, "stall_warn": 10})
+    try:
+        rpc = lambda body: runs.rpcs["swarm"](body, None)
+        i1 = rpc({"op": "role", "session_id": b1})
+        i2 = rpc({"op": "role", "session_id": b2})
+        i3 = rpc({"op": "role", "session_id": b3})
+
+        d1 = projects_root / "clip" / ".swarm" / b1
+        d2 = projects_root / "bybit" / ".swarm" / b2
+        d3 = projects_root / "wcu" / ".swarm" / b3
+        assert Path(i1["team_dir"]) == d1
+        assert Path(i2["team_dir"]) == d2
+        assert Path(i3["team_dir"]) == d3
+
+        # Oldest team inherits shared RULES.md; secondary teams get fresh clean RULES.md
+        assert "Douyin Rules" in i1["rules"]
+        assert "Douyin Rules" not in i2["rules"]
+        assert "Douyin Rules" not in i3["rules"]
+
+        # Active member files migrated to each team's own isolated dir
+        assert "editor SOP" in (d1 / "roles" / "editor.md").read_text(encoding="utf-8")
+        assert not (d1 / "roles" / "rsi-lead.md").exists()  # removed in b1, active in b2
+        assert "patrol SOP" in (d2 / "roles" / "patrol.md").read_text(encoding="utf-8")
+        assert "bybit rsi-lead SOP" in (d2 / "roles" / "rsi-lead.md").read_text(encoding="utf-8")
+        assert "wcu pilot SOP" in (d3 / "roles" / "pilot.md").read_text(encoding="utf-8")
+
+        # Legacy files remain intact on disk as non-destructive backup
+        assert (legacy / "RULES.md").is_file()
+        assert (legacy / "roles" / "editor.md").is_file()
+
+        # Persisted swarm.json records isolated team_dir and updated member paths
+        saved = json.loads(swarm_json.read_text(encoding="utf-8"))
+        assert Path(saved["teams"][b2]["team_dir"]) == d2
+        assert Path(saved["teams"][b2]["members"]["rsi-lead"]["sop_file"]) == d2 / "roles" / "rsi-lead.md"
+    finally:
+        ctx.close()
+        sessions.close()
