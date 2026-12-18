@@ -308,44 +308,83 @@
       }
     );
   }
-  function QuestionCard({ q, busy, onAnswer }) {
+  function questionPreview(text) {
+    return text.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").replace(/[`*_~#>]/g, "").replace(/\s+/g, " ").trim();
+  }
+  function escapeRegExp(s) {
+    return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+  function applyOptionToDraft(currentDraft, qid, option, prevPicked, multi) {
+    const clean = currentDraft.trim();
+    if (!multi) {
+      if (!clean || prevPicked && clean === prevPicked.trim()) return option;
+      if (prevPicked && clean.startsWith(prevPicked.trim())) {
+        return option + clean.slice(prevPicked.trim().length);
+      }
+      return `${option}
+${clean}`;
+    }
+    const line = `#${qid}: ${option}`;
+    const re = new RegExp(`^#${escapeRegExp(qid)}\\s*[:：].*$`, "mi");
+    if (!clean) return line;
+    if (re.test(currentDraft)) return currentDraft.replace(re, line);
+    return `${currentDraft.replace(/\s+$/, "")}
+${line}`;
+  }
+  function QuestionItem({
+    q,
+    multi,
+    selected,
+    picked,
+    busy,
+    onToggleSelect,
+    onPickOption,
+    onDismiss
+  }) {
     var _a;
-    const [draft, setDraft] = react.useState("");
-    const submit = async (text) => {
-      const clean = text.trim();
-      if (!clean) return;
-      await onAnswer(q.id, clean);
-      setDraft("");
-    };
-    return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-qcard", "data-question": q.id, children: [
-      /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-qhead", children: [
-        /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-badge warn", children: sdk.T("老板请示", "Boss asks") }),
-        /* @__PURE__ */ jsxRuntime.jsxs("span", { className: "gah-sw-qid", children: [
-          "#",
-          q.id
-        ] })
-      ] }),
-      /* @__PURE__ */ jsxRuntime.jsx(SwarmMarkdown, { text: q.question, className: "gah-sw-qtext" }),
-      ((_a = q.options) == null ? void 0 : _a.length) ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-qopts", children: q.options.map((opt, idx) => /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "gah-sw-opt", disabled: busy, onClick: () => void submit(opt), children: opt }, idx)) }) : null,
-      /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-qform", children: [
+    return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: `gah-sw-qcard${selected ? " is-selected" : ""}`, "data-question": q.id, children: [
+      multi ? /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-qhead", children: [
+        /* @__PURE__ */ jsxRuntime.jsxs("label", { className: "gah-sw-qcheck", title: sdk.T("勾选后随下方输入框消息一并答复结单", "Include this question when sending from the composer below"), children: [
+          /* @__PURE__ */ jsxRuntime.jsx("input", { type: "checkbox", checked: selected, disabled: busy, onChange: onToggleSelect }),
+          /* @__PURE__ */ jsxRuntime.jsxs("span", { className: "gah-sw-qid", children: [
+            "#",
+            q.id
+          ] })
+        ] }),
+        /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-qhead-spacer" }),
         /* @__PURE__ */ jsxRuntime.jsx(
-          "input",
+          "button",
           {
-            type: "text",
-            value: draft,
+            type: "button",
+            className: "gah-sw-qdismiss",
             disabled: busy,
-            onChange: (e) => setDraft(e.target.value),
-            onKeyDown: (e) => {
-              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                e.preventDefault();
-                void submit(draft);
-              }
-            },
-            placeholder: sdk.T("输入你的答复，回车发送给老板（不会打断其他员工）…", "Reply to boss (teammates keep working)…")
+            title: sdk.T("已在别处处理或无需回复，直接关闭（不唤醒老板）", "Dismiss without waking the boss (already handled elsewhere)"),
+            "aria-label": sdk.T(`忽略请示 #${q.id}`, `Dismiss question #${q.id}`),
+            onClick: onDismiss,
+            children: sdk.T("忽略", "Dismiss")
           }
-        ),
-        /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "primary", disabled: busy || !draft.trim(), onClick: () => void submit(draft), children: sdk.T("回复", "Reply") })
-      ] })
+        )
+      ] }) : null,
+      /* @__PURE__ */ jsxRuntime.jsx(SwarmMarkdown, { text: q.question, className: "gah-sw-qtext" }),
+      ((_a = q.options) == null ? void 0 : _a.length) ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-qopts", children: q.options.map((opt, idx) => {
+        const active = picked === opt;
+        return /* @__PURE__ */ jsxRuntime.jsxs(
+          "button",
+          {
+            type: "button",
+            className: `gah-sw-opt${active ? " is-picked" : ""}`,
+            "aria-pressed": active,
+            disabled: busy,
+            title: multi ? sdk.T(`点击写入下方输入框（#${q.id}），可继续选其他问题合并回复`, `Insert into composer for #${q.id}; pick more to reply together`) : sdk.T("点击填入下方输入框，可补充说明后发送", "Insert into composer below; edit or press Enter to send"),
+            onClick: () => onPickOption(opt),
+            children: [
+              active ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-opt-mark", "aria-hidden": "true", children: "✓" }) : null,
+              /* @__PURE__ */ jsxRuntime.jsx("span", { children: opt })
+            ]
+          },
+          idx
+        );
+      }) }) : null
     ] });
   }
   function HeaderPanel({ api }) {
@@ -506,20 +545,203 @@
     const { data, sid, busy, post } = useSwarm(api);
     const activeView = sdk.useViews().active;
     const view = data == null ? void 0 : data.view;
-    if (!sid || !view || view.me !== "boss" || !view.enabled || activeView !== sdk.CHAT_VIEW) return null;
-    const pendingQuestions = (view.questions || []).filter((q) => q.status === "pending");
-    if (!pendingQuestions.length) return null;
-    return /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-top", children: pendingQuestions.map((q) => /* @__PURE__ */ jsxRuntime.jsx(
-      QuestionCard,
-      {
-        q,
-        busy,
-        onAnswer: async (qid, ans) => {
-          await post("answer", { question_id: qid, answer: ans });
-        }
-      },
-      q.id
-    )) });
+    const [collapsed, setCollapsed] = react.useState(false);
+    const [unchecked, setUnchecked] = react.useState(() => /* @__PURE__ */ new Set());
+    const [hidden, setHidden] = react.useState(() => /* @__PURE__ */ new Set());
+    const [picked, setPicked] = react.useState({});
+    const draftRef = react.useRef("");
+    react.useEffect(() => api.onHost("composer-draft", (value) => {
+      const next = typeof value === "string" ? value : "";
+      draftRef.current = next;
+      if (!next.trim()) setPicked({});
+    }), [api]);
+    react.useEffect(() => {
+      setCollapsed(false);
+      setUnchecked(/* @__PURE__ */ new Set());
+      setHidden(/* @__PURE__ */ new Set());
+      setPicked({});
+    }, [sid]);
+    const rawPending = react.useMemo(
+      () => sid && view && view.me === "boss" && view.enabled && activeView === sdk.CHAT_VIEW ? (view.questions || []).filter((q) => q.status === "pending") : [],
+      [sid, view, activeView]
+    );
+    const pendingQuestions = react.useMemo(
+      () => rawPending.filter((q) => !hidden.has(`${sid}:${q.id}`)),
+      [rawPending, hidden, sid]
+    );
+    const selectedIds = react.useMemo(
+      () => pendingQuestions.filter((q) => !unchecked.has(`${sid}:${q.id}`)).map((q) => q.id),
+      [pendingQuestions, unchecked, sid]
+    );
+    react.useEffect(() => {
+      if (!sid || !hidden.size) return;
+      const stillPending = new Set(rawPending.map((q) => `${sid}:${q.id}`));
+      let changed = false;
+      const next = /* @__PURE__ */ new Set();
+      for (const k of hidden) {
+        if (stillPending.has(k)) next.add(k);
+        else changed = true;
+      }
+      if (changed) setHidden(next);
+    }, [sid, rawPending, hidden]);
+    const selectedRef = react.useRef([]);
+    selectedRef.current = selectedIds;
+    const sidRef = react.useRef(sid);
+    sidRef.current = sid;
+    react.useEffect(() => api.onHost("composer-sent", (payload) => {
+      const curSid = sidRef.current;
+      const ids = selectedRef.current;
+      if (!curSid || !ids.length || (payload == null ? void 0 : payload.session_id) !== curSid) return;
+      const keys = ids.map((id) => `${curSid}:${id}`);
+      setHidden((prev) => {
+        const next = new Set(prev);
+        for (const k of keys) next.add(k);
+        return next;
+      });
+      const text = ((payload == null ? void 0 : payload.text) || "").trim();
+      void api.post("answer", {
+        session_id: curSid,
+        question_ids: ids,
+        answer: text || sdk.T("(附带附件回复)", "(replied with attachments)"),
+        silent: true
+      }).catch((error) => {
+        setHidden((prev) => {
+          const next = new Set(prev);
+          for (const k of keys) next.delete(k);
+          return next;
+        });
+        api.notice(sdk.errorText(error));
+      });
+    }), [api]);
+    if (!sid || !pendingQuestions.length) return null;
+    const multi = pendingQuestions.length > 1;
+    const allSelected = selectedIds.length === pendingQuestions.length;
+    const toggleOne = (qid) => {
+      const k = `${sid}:${qid}`;
+      setUnchecked((prev) => {
+        const next = new Set(prev);
+        if (next.has(k)) next.delete(k);
+        else next.add(k);
+        return next;
+      });
+    };
+    const toggleAll = () => {
+      if (allSelected) {
+        setUnchecked(new Set(pendingQuestions.map((q) => `${sid}:${q.id}`)));
+      } else {
+        setUnchecked(/* @__PURE__ */ new Set());
+      }
+    };
+    const pickOption = (q, opt) => {
+      const k = `${sid}:${q.id}`;
+      setUnchecked((prev) => {
+        if (!prev.has(k)) return prev;
+        const next = new Set(prev);
+        next.delete(k);
+        return next;
+      });
+      const nextDraft = applyOptionToDraft(draftRef.current, q.id, opt, picked[k], multi);
+      setPicked((prev) => ({ ...prev, [k]: opt }));
+      draftRef.current = nextDraft;
+      sdk.host.emit("draft", nextDraft);
+    };
+    const dismissIds = async (ids) => {
+      if (!ids.length) return;
+      const keys = ids.map((id) => `${sid}:${id}`);
+      setHidden((prev) => {
+        const next = new Set(prev);
+        for (const k of keys) next.add(k);
+        return next;
+      });
+      const res = await post("dismiss", { question_ids: ids });
+      if (!res) {
+        setHidden((prev) => {
+          const next = new Set(prev);
+          for (const k of keys) next.delete(k);
+          return next;
+        });
+      }
+    };
+    const firstPreview = questionPreview(pendingQuestions[0].question);
+    return /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-top", children: /* @__PURE__ */ jsxRuntime.jsxs("div", { className: `gah-sw-qtray${collapsed ? " is-collapsed" : ""}`, children: [
+      /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-qtray-bar", children: [
+        /* @__PURE__ */ jsxRuntime.jsxs(
+          "button",
+          {
+            type: "button",
+            className: "gah-sw-qtray-title",
+            "aria-expanded": !collapsed,
+            onClick: () => setCollapsed((v) => !v),
+            children: [
+              /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-badge warn", children: sdk.T("老板请示", "Boss asks") }),
+              multi ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-qcount", children: sdk.T(`${pendingQuestions.length} 条待确认`, `${pendingQuestions.length} pending`) }) : /* @__PURE__ */ jsxRuntime.jsxs("span", { className: "gah-sw-qid", children: [
+                "#",
+                pendingQuestions[0].id
+              ] }),
+              collapsed && firstPreview ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-qpreview", children: firstPreview }) : null
+            ]
+          }
+        ),
+        /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-qtray-actions", children: [
+          /* @__PURE__ */ jsxRuntime.jsx(
+            "button",
+            {
+              type: "button",
+              className: `gah-sw-qtray-btn${selectedIds.length ? " is-active" : ""}`,
+              disabled: busy,
+              "aria-pressed": selectedIds.length > 0,
+              title: sdk.T("切换是否在下方发送消息时自动结单这些请示", "Toggle auto-closing selected questions when sending below"),
+              onClick: toggleAll,
+              children: multi ? sdk.T(`合并答复 ${selectedIds.length}/${pendingQuestions.length}`, `Reply ${selectedIds.length}/${pendingQuestions.length}`) : selectedIds.length ? sdk.T("随发送结单", "Close on send") : sdk.T("暂不结单", "Keep open")
+            }
+          ),
+          /* @__PURE__ */ jsxRuntime.jsx(
+            "button",
+            {
+              type: "button",
+              className: "gah-sw-qtray-btn",
+              disabled: busy,
+              title: sdk.T("已在别处处理或无需回复，全部关闭（不唤醒老板）", "Dismiss all pending questions without waking the boss"),
+              onClick: () => void dismissIds(pendingQuestions.map((q) => q.id)),
+              children: multi ? sdk.T("全部忽略", "Dismiss all") : sdk.T("忽略", "Dismiss")
+            }
+          ),
+          /* @__PURE__ */ jsxRuntime.jsx(
+            "button",
+            {
+              type: "button",
+              className: "gah-sw-qtray-btn gah-sw-qtray-fold",
+              "aria-expanded": !collapsed,
+              onClick: () => setCollapsed((v) => !v),
+              children: collapsed ? sdk.T("展开", "Expand") : sdk.T("收起", "Collapse")
+            }
+          )
+        ] })
+      ] }),
+      !collapsed ? /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
+        /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-qlist", children: pendingQuestions.map((q) => /* @__PURE__ */ jsxRuntime.jsx(
+          QuestionItem,
+          {
+            q,
+            multi,
+            selected: !unchecked.has(`${sid}:${q.id}`),
+            picked: picked[`${sid}:${q.id}`],
+            busy,
+            onToggleSelect: () => toggleOne(q.id),
+            onPickOption: (opt) => pickOption(q, opt),
+            onDismiss: () => void dismissIds([q.id])
+          },
+          `${sid}:${q.id}`
+        )) }),
+        /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-qtray-foot", children: selectedIds.length ? /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T(
+          `点选项填入下方输入框，或直接回复并发送（将同时结单：${selectedIds.map((id) => `#${id}`).join("、")}）`,
+          `Click an option to fill the composer, or reply below (will close: ${selectedIds.map((id) => `#${id}`).join(", ")})`
+        ) }) : /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T(
+          "未勾选请示：下方发送为普通消息，请示会保持打开",
+          "No question selected: sending below will keep questions open"
+        ) }) })
+      ] }) : null
+    ] }) });
   }
   function BossProcessLog({ sid, messages, position }) {
     var _a, _b, _c;

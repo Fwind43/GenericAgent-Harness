@@ -36,6 +36,7 @@ REFLECT_SOURCE = "conductor-reflect"
 BOSS = "boss"
 RESERVED = {BOSS, "coordinator", "all", "user", "system", "here", "everyone"}
 FORBIDDEN_NAME = re.compile(r'[\s/\\:*?"<>|@]')
+QUESTION_REF = re.compile(r"(?i)(?:^|[^a-z0-9_])#?(q\d+)\b")
 MAX_NAME = 32
 MAX_TEXT = 20000
 MAX_THREAD_NOTE = 500
@@ -2006,30 +2007,163 @@ def apply(ctx, config):
             "note": "Question posted to the user without pausing teammates. You will be woken when the user replies.",
         }
 
+    def _question_ids(body):
+        ids = []
+        raw_many = body.get("question_ids")
+        if isinstance(raw_many, list):
+            for item in raw_many:
+                s = str(item or "").strip()
+                if s and s not in ids:
+                    ids.append(s[:40])
+        raw_one = str(body.get("question_id") or "").strip()
+        if raw_one and raw_one not in ids:
+            ids.append(raw_one[:40])
+        return ids
+
+    def _mark_questions(team, targets, *, status, answer, kind="answer", actor="user", wake_boss=False):
+        now = time.time()
+        ids = []
+        summaries = []
+        for q in targets:
+            q["status"] = status
+            q["answer"] = answer
+            q["answered_at"] = now
+            ids.append(q["id"])
+            summaries.append((q["id"], q.get("question") or ""))
+        if not ids:
+            return []
+        if kind == "answer":
+            if len(summaries) == 1:
+                qid, qtext = summaries[0]
+                body_text = f"Answer to {qid} ({qtext[:160]}):\n{answer}"
+            else:
+                header = ", ".join(ids)
+                lines = [f"- {qid}: {qtext[:120]}" for qid, qtext in summaries]
+                body_text = f"Answer to {header}:\n" + "\n".join(lines) + f"\n\n{answer}"
+            note = _add_message(
+                team, actor, BOSS, body_text,
+                thread="main", kind="answer", to_session=team["id"],
+            )
+            if wake_boss:
+                _enqueue_inbox(team["boss"], note["id"])
+        else:
+            label = "Resolved" if status == "resolved" else "Dismissed"
+            suffix = f" ({answer[:160]})" if answer else ""
+            _add_message(
+                team, actor, "system",
+                f"{label} question(s): {', '.join(ids)}{suffix}",
+                thread="main", kind="system",
+                from_session=team["id"] if actor == BOSS else None,
+            )
+        return ids
+
+    def _auto_resolve_from_user_text(team, text, *, source=""):
+        clean = str(text or "").strip()
+        if not clean or clean.startswith("[Swarm]"):
+            return []
+        pending = [q for q in team.get("questions") or [] if q.get("status") == "pending"]
+        if not pending:
+            return []
+        refs = {m.lower() for m in QUESTION_REF.findall(clean)}
+        matched = [q for q in pending if str(q.get("id") or "").lower() in refs]
+        if not matched and str(source or "").startswith("channel:") and len(pending) == 1:
+            matched = pending
+        if not matched:
+            return []
+        return _mark_questions(team, matched, status="answered", answer=clean[:4000], kind="answer", actor="user", wake_boss=False)
+
     def answer_question(body):
         sid = _sid(body)
-        qid = _text(body, "question_id", required=True, limit=40)
-        answer = _text(body, "answer", required=True, limit=4000)
+        ids = _question_ids(body)
+        resolve_all = bool(body.get("all"))
+        silent = bool(body.get("silent"))
+        if not ids and not resolve_all:
+            raise ValueError("question_id is required")
+        answer = _text(body, "answer", required=not silent, limit=4000) or "(answered in chat)"
         with lock:
             team, _, _, _ = _locate_any(sid)
             if team is None:
                 raise ValueError("no swarm found for this session")
-            target = next((q for q in team.get("questions") or [] if q["id"] == qid), None)
-            if target is None:
-                raise ValueError(f"unknown question {qid!r}")
-            if target.get("status") != "pending":
-                raise ValueError(f"question {qid!r} is already {target.get('status')}")
-            target["status"] = "answered"
-            target["answer"] = answer
-            target["answered_at"] = time.time()
-            note = _add_message(
-                team, "user", BOSS,
-                f"Answer to {qid} ({target['question'][:160]}):\n{answer}",
-                thread="main", kind="answer", to_session=team["id"],
+            questions = team.get("questions") or []
+            if resolve_all:
+                targets = [q for q in questions if q.get("status") == "pending"]
+                if not targets and not silent:
+                    raise ValueError("no pending questions to answer")
+            else:
+                by_id = {q["id"]: q for q in questions}
+                targets = []
+                for qid in ids:
+                    q = by_id.get(qid)
+                    if q is None:
+                        if silent:
+                            continue
+                        raise ValueError(f"unknown question {qid!r}")
+                    if q.get("status") != "pending":
+                        if silent:
+                            continue
+                        raise ValueError(f"question {qid!r} is already {q.get('status')}")
+                    targets.append(q)
+            answered_ids = _mark_questions(
+                team, targets, status="answered", answer=answer,
+                kind="answer", actor="user", wake_boss=not silent,
             )
-            _enqueue_inbox(team["boss"], note["id"])
-        _publish_inbox()
-        return {"ok": True, "question_id": qid}
+        if silent:
+            if answered_ids:
+                _publish()
+        else:
+            _publish_inbox()
+        res = {"ok": True, "question_id": answered_ids[0] if answered_ids else (ids[0] if ids else "")}
+        if len(answered_ids) > 1 or "question_ids" in body or resolve_all or silent:
+            res["question_ids"] = answered_ids
+        return res
+
+    def dismiss_question(body):
+        sid = _sid(body)
+        ids = _question_ids(body)
+        dismiss_all = bool(body.get("all"))
+        if not ids and not dismiss_all:
+            raise ValueError("question_id or all=true is required")
+        reason = _text(body, "reason", required=False, limit=400) or "Dismissed by user"
+        with lock:
+            team, _, _, _ = _locate_any(sid)
+            if team is None:
+                raise ValueError("no swarm found for this session")
+            questions = team.get("questions") or []
+            if dismiss_all:
+                targets = [q for q in questions if q.get("status") == "pending"]
+            else:
+                want = set(ids)
+                targets = [q for q in questions if q.get("id") in want and q.get("status") == "pending"]
+            dismissed = _mark_questions(
+                team, targets, status="dismissed", answer=reason,
+                kind="system", actor="user", wake_boss=False,
+            )
+        if dismissed:
+            _publish()
+        return {"ok": True, "dismissed": dismissed}
+
+    def resolve_question(body):
+        sid = _sid(body)
+        team, _, _, _ = _require_team(sid, boss_only=True)
+        ids = _question_ids(body)
+        resolve_all = bool(body.get("all"))
+        if not ids and not resolve_all:
+            raise ValueError("question_id, question_ids, or all=true is required")
+        resolution = _text(body, "resolution", required=False, limit=400) or "Resolved by boss"
+        with lock:
+            questions = team.get("questions") or []
+            if resolve_all:
+                targets = [q for q in questions if q.get("status") == "pending"]
+            else:
+                want = set(ids)
+                targets = [q for q in questions if q.get("id") in want and q.get("status") == "pending"]
+            resolved = _mark_questions(
+                team, targets, status="resolved", answer=resolution,
+                kind="system", actor=BOSS, wake_boss=False,
+            )
+        if resolved:
+            _publish()
+        return {"ok": True, "resolved": resolved}
 
     def schedule_op(body):
         sid = _sid(body)
@@ -2512,6 +2646,7 @@ def apply(ctx, config):
         "roster": roster_op,
         "report": report_to_user,
         "ask_user": ask_user,
+        "resolve_question": resolve_question,
         "schedule": lambda b: schedule_op({**b, "_rpc": True}),
         "reflect": lambda b: reflect_op({**b, "_rpc": True}),
         "thread": lambda b: thread_op({**b, "_rpc": True}),
@@ -2559,11 +2694,23 @@ def apply(ctx, config):
             rid = payload.get("run_id") or rec.get("id")
             if sid and rid:
                 with lock:
-                    team, _, _, slot = _locate(sid)
+                    team, actor, _, slot = _locate(sid)
                     if team is not None and slot is not None:
                         now = time.time()
                         slot.update(status="running", run_id=rid, started=rec.get("created") or now,
                                     last_activity=now, finished=None)
+                        source = str(rec.get("source") or "")
+                        if actor == BOSS and source not in (SOURCE, REFLECT_SOURCE):
+                            user_text = ""
+                            msgs = payload.get("messages")
+                            if isinstance(msgs, list):
+                                for msg in reversed(msgs):
+                                    if isinstance(msg, dict) and msg.get("role") == "user":
+                                        user_text = str(msg.get("text") or "")
+                                        break
+                            if not user_text:
+                                user_text = str(rec.get("task") or payload.get("task") or "")
+                            _auto_resolve_from_user_text(team, user_text, source=source)
                         store.save()
                         snapshot_dirty.set()
         except Exception:
@@ -2597,9 +2744,21 @@ def apply(ctx, config):
                 sid = data.get("session_id")
                 if sid:
                     with lock:
-                        team, _, _, slot = _locate(sid)
-                        if team is not None and slot is not None and slot.get("status") == "running":
-                            slot["last_activity"] = time.time()
+                        team, actor, _, slot = _locate(sid)
+                        if team is not None and slot is not None:
+                            if slot.get("status") == "running":
+                                slot["last_activity"] = time.time()
+                            if actor == BOSS and data.get("name") == "plugin.steer.applied":
+                                notes = (data.get("data") or {}).get("notes")
+                                if isinstance(notes, list):
+                                    texts = [
+                                        str(n.get("text") or "").strip()
+                                        for n in notes
+                                        if isinstance(n, dict) and str(n.get("text") or "").strip()
+                                    ]
+                                    if texts and _auto_resolve_from_user_text(team, "\n".join(texts), source="steer"):
+                                        store.save()
+                                        snapshot_dirty.set()
         except Exception:
             pass
         return nxt(data) if nxt else None
@@ -2769,6 +2928,7 @@ def apply(ctx, config):
             ("POST", "toggle"): _route(toggle),
             ("POST", "pause"): _route(pause),
             ("POST", "answer"): _route(answer_question),
+            ("POST", "dismiss"): _route(dismiss_question),
             ("POST", "schedule"): _route(schedule_op),
             ("POST", "reflect"): _route(reflect_op),
             ("POST", "model"): _route(web_set_model),

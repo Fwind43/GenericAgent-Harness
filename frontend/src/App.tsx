@@ -285,6 +285,7 @@ export function App() {
         sessionDrafts.sent(sid, raw);
         attachmentDrafts.remove(sid, keys);
         stick.current = true;
+        host.emit('composer-sent', { session_id: sid, text: task, attachments });
         return;
       }
       if (host.getSnapshot().state.running) { host.notice(T('任务运行中，请稍候', 'A task is running; please wait')); return; }
@@ -298,10 +299,12 @@ export function App() {
       if (!host.getSnapshot().connected) void host.refresh().catch(() => {});
       attachmentDrafts.remove(sid, keys);
       stick.current = true;
+      host.emit('composer-sent', { session_id: sid, text: task, attachments });
     } catch (error) {
       if (flight?.confirmed) {
         attachmentDrafts.remove(sid, keys);
         stick.current = true;
+        host.emit('composer-sent', { session_id: sid, text: task, attachments });
         return;
       }
       const restore = () => {
@@ -330,6 +333,7 @@ export function App() {
       if (confirmedSent) {
         attachmentDrafts.remove(sid, keys);
         stick.current = true;
+        host.emit('composer-sent', { session_id: sid, text: task, attachments });
       } else if (confirmedMissing) {
         restore();
         host.report(error);

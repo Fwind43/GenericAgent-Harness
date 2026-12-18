@@ -400,7 +400,13 @@ function talkItems(m: Message, turns: Turn[], running: boolean, fate: AskFate, h
       if (text) items.push({ at, order: 1, key: `say-${at}-${i}`, node: <Markdown text={spokenText(text)} className="body talk-say" /> });
       if (tool.name === SWARM_ASK_TOOL && (tool.status !== 'done' || tool.ok)) {
         const q = swarmAskText(tool);
-        if (q) items.push({ at, order: 1, key: `swask-${at}-${i}`, node: <div className="body talk-say"><p><strong>{T('需要你确认：', 'Needs your input: ')}</strong>{q}</p></div> });
+        if (q) items.push({
+          at, order: 1, key: `swask-${at}-${i}`,
+          node: <div className="body talk-say talk-ask">
+            <div className="talk-ask-label">{T('老板请示', 'Boss asks')}</div>
+            <Markdown text={q} />
+          </div>,
+        });
       }
       if (isQuestion(tool)) asks.push({ at, turn, tool, i });
     });

@@ -560,4 +560,7 @@ html[data-gah-theme-picker="on"] body.app .gah-head-slot span[data-gah-plugin="w
 .talk-user small{font-size:11px;color:var(--muted);text-align:end}
 .talk-user .body{max-width:86%;padding:8px 14px;border-radius:18px 18px 6px 18px;background:var(--user-bg,var(--panel,rgba(127,127,127,.12)));white-space:pre-wrap;word-break:break-word}
 .talk-say{margin:8px 0}
+.talk-ask{padding:10px 14px;border-radius:12px;border:1px solid color-mix(in srgb,#d97706 28%,var(--border));background:color-mix(in srgb,#d97706 5%,var(--surface))}
+.talk-ask-label{font-size:11.5px;font-weight:600;color:#b45309;margin-bottom:4px}
+html[data-theme="dark"] .talk-ask-label{color:#fbbf24}
 .talk-steps{margin-top:10px}

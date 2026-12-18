@@ -1,6 +1,6 @@
 import { createRef, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import {
-  CHAT_VIEW, ProcessLog, T, ViewPanel, confirmDialog, defineReact, errorText, pages, useHost, useMessageWindow, useViews, views,
+  CHAT_VIEW, ProcessLog, T, ViewPanel, confirmDialog, defineReact, errorText, host, pages, useHost, useMessageWindow, useViews, views,
   type HostState, type Message, type MessageWindowPosition, type PluginAPI,
 } from '@gah/sdk';
 
@@ -63,7 +63,7 @@ type FeedMessage = {
   created: number; from_session?: string; to_session?: string;
 };
 type Question = {
-  id: string; question: string; options: string[]; status: 'pending' | 'answered';
+  id: string; question: string; options: string[]; status: 'pending' | 'answered' | 'dismissed' | 'resolved';
   answer?: string | null; created: number; answered_at?: number | null;
 };
 type Schedule = {
@@ -439,48 +439,91 @@ function Toggle({ api }: { api: PluginAPI }) {
   );
 }
 
-function QuestionCard({ q, busy, onAnswer }: { q: Question; busy: boolean; onAnswer: (id: string, answer: string) => Promise<void> }) {
-  const [draft, setDraft] = useState('');
-  const submit = async (text: string) => {
-    const clean = text.trim();
-    if (!clean) return;
-    await onAnswer(q.id, clean);
-    setDraft('');
-  };
+function questionPreview(text: string): string {
+  return text
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/[`*_~#>]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function applyOptionToDraft(currentDraft: string, qid: string, option: string, prevPicked: string | undefined, multi: boolean): string {
+  const clean = currentDraft.trim();
+  if (!multi) {
+    if (!clean || (prevPicked && clean === prevPicked.trim())) return option;
+    if (prevPicked && clean.startsWith(prevPicked.trim())) {
+      return option + clean.slice(prevPicked.trim().length);
+    }
+    return `${option}\n${clean}`;
+  }
+  const line = `#${qid}: ${option}`;
+  const re = new RegExp(`^#${escapeRegExp(qid)}\\s*[:：].*$`, 'mi');
+  if (!clean) return line;
+  if (re.test(currentDraft)) return currentDraft.replace(re, line);
+  return `${currentDraft.replace(/\s+$/, '')}\n${line}`;
+}
+
+function QuestionItem({
+  q, multi, selected, picked, busy, onToggleSelect, onPickOption, onDismiss,
+}: {
+  q: Question;
+  multi: boolean;
+  selected: boolean;
+  picked?: string;
+  busy: boolean;
+  onToggleSelect: () => void;
+  onPickOption: (opt: string) => void;
+  onDismiss: () => void;
+}) {
   return (
-    <div className="gah-sw-qcard" data-question={q.id}>
-      <div className="gah-sw-qhead">
-        <span className="gah-sw-badge warn">{T('老板请示', 'Boss asks')}</span>
-        <span className="gah-sw-qid">#{q.id}</span>
-      </div>
+    <div className={`gah-sw-qcard${selected ? ' is-selected' : ''}`} data-question={q.id}>
+      {multi ? (
+        <div className="gah-sw-qhead">
+          <label className="gah-sw-qcheck" title={T('勾选后随下方输入框消息一并答复结单', 'Include this question when sending from the composer below')}>
+            <input type="checkbox" checked={selected} disabled={busy} onChange={onToggleSelect} />
+            <span className="gah-sw-qid">#{q.id}</span>
+          </label>
+          <span className="gah-sw-qhead-spacer" />
+          <button
+            type="button"
+            className="gah-sw-qdismiss"
+            disabled={busy}
+            title={T('已在别处处理或无需回复，直接关闭（不唤醒老板）', 'Dismiss without waking the boss (already handled elsewhere)')}
+            aria-label={T(`忽略请示 #${q.id}`, `Dismiss question #${q.id}`)}
+            onClick={onDismiss}
+          >
+            {T('忽略', 'Dismiss')}
+          </button>
+        </div>
+      ) : null}
       <SwarmMarkdown text={q.question} className="gah-sw-qtext" />
       {q.options?.length ? (
         <div className="gah-sw-qopts">
-          {q.options.map((opt, idx) => (
-            <button key={idx} type="button" className="gah-sw-opt" disabled={busy} onClick={() => void submit(opt)}>
-              {opt}
-            </button>
-          ))}
+          {q.options.map((opt, idx) => {
+            const active = picked === opt;
+            return (
+              <button
+                key={idx}
+                type="button"
+                className={`gah-sw-opt${active ? ' is-picked' : ''}`}
+                aria-pressed={active}
+                disabled={busy}
+                title={multi
+                  ? T(`点击写入下方输入框（#${q.id}），可继续选其他问题合并回复`, `Insert into composer for #${q.id}; pick more to reply together`)
+                  : T('点击填入下方输入框，可补充说明后发送', 'Insert into composer below; edit or press Enter to send')}
+                onClick={() => onPickOption(opt)}
+              >
+                {active ? <span className="gah-sw-opt-mark" aria-hidden="true">✓</span> : null}
+                <span>{opt}</span>
+              </button>
+            );
+          })}
         </div>
       ) : null}
-      <div className="gah-sw-qform">
-        <input
-          type="text"
-          value={draft}
-          disabled={busy}
-          onChange={e => setDraft(e.target.value)}
-          onKeyDown={e => {
-            if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-              e.preventDefault();
-              void submit(draft);
-            }
-          }}
-          placeholder={T('输入你的答复，回车发送给老板（不会打断其他员工）…', 'Reply to boss (teammates keep working)…')}
-        />
-        <button type="button" className="primary" disabled={busy || !draft.trim()} onClick={() => void submit(draft)}>
-          {T('回复', 'Reply')}
-        </button>
-      </div>
     </div>
   );
 }
@@ -654,21 +697,235 @@ function ComposerTop({ api }: { api: PluginAPI }) {
   const { data, sid, busy, post } = useSwarm(api);
   const activeView = useViews().active;
   const view = data?.view;
-  if (!sid || !view || view.me !== 'boss' || !view.enabled || activeView !== CHAT_VIEW) return null;
+  const [collapsed, setCollapsed] = useState(false);
+  const [unchecked, setUnchecked] = useState<Set<string>>(() => new Set());
+  const [hidden, setHidden] = useState<Set<string>>(() => new Set());
+  const [picked, setPicked] = useState<Record<string, string>>({});
+  const draftRef = useRef('');
 
-  const pendingQuestions = (view.questions || []).filter(q => q.status === 'pending');
-  if (!pendingQuestions.length) return null;
+  useEffect(() => api.onHost<string>('composer-draft', value => {
+    const next = typeof value === 'string' ? value : '';
+    draftRef.current = next;
+    if (!next.trim()) setPicked({});
+  }), [api]);
+
+  // Reset per-session UI state when switching sessions.
+  useEffect(() => {
+    setCollapsed(false);
+    setUnchecked(new Set());
+    setHidden(new Set());
+    setPicked({});
+  }, [sid]);
+
+  const rawPending = useMemo(
+    () => (sid && view && view.me === 'boss' && view.enabled && activeView === CHAT_VIEW
+      ? (view.questions || []).filter(q => q.status === 'pending')
+      : []),
+    [sid, view, activeView],
+  );
+  const pendingQuestions = useMemo(
+    () => rawPending.filter(q => !hidden.has(`${sid}:${q.id}`)),
+    [rawPending, hidden, sid],
+  );
+  const selectedIds = useMemo(
+    () => pendingQuestions.filter(q => !unchecked.has(`${sid}:${q.id}`)).map(q => q.id),
+    [pendingQuestions, unchecked, sid],
+  );
+
+  // Drop stale hidden keys once the server snapshot confirms the question is no longer pending.
+  useEffect(() => {
+    if (!sid || !hidden.size) return;
+    const stillPending = new Set(rawPending.map(q => `${sid}:${q.id}`));
+    let changed = false;
+    const next = new Set<string>();
+    for (const k of hidden) {
+      if (stillPending.has(k)) next.add(k);
+      else changed = true;
+    }
+    if (changed) setHidden(next);
+  }, [sid, rawPending, hidden]);
+
+  const selectedRef = useRef<string[]>([]);
+  selectedRef.current = selectedIds;
+  const sidRef = useRef<string | undefined>(sid);
+  sidRef.current = sid;
+
+  // When the user sends a message from the main composer, mark all checked pending questions
+  // as answered (silent=true because the main composer message already goes to the boss).
+  useEffect(() => api.onHost<{ session_id?: string; text?: string }>('composer-sent', payload => {
+    const curSid = sidRef.current;
+    const ids = selectedRef.current;
+    if (!curSid || !ids.length || payload?.session_id !== curSid) return;
+    const keys = ids.map(id => `${curSid}:${id}`);
+    setHidden(prev => {
+      const next = new Set(prev);
+      for (const k of keys) next.add(k);
+      return next;
+    });
+    const text = (payload?.text || '').trim();
+    void api.post('answer', {
+      session_id: curSid,
+      question_ids: ids,
+      answer: text || T('(附带附件回复)', '(replied with attachments)'),
+      silent: true,
+    }).catch(error => {
+      setHidden(prev => {
+        const next = new Set(prev);
+        for (const k of keys) next.delete(k);
+        return next;
+      });
+      api.notice(errorText(error));
+    });
+  }), [api]);
+
+  if (!sid || !pendingQuestions.length) return null;
+
+  const multi = pendingQuestions.length > 1;
+  const allSelected = selectedIds.length === pendingQuestions.length;
+
+  const toggleOne = (qid: string) => {
+    const k = `${sid}:${qid}`;
+    setUnchecked(prev => {
+      const next = new Set(prev);
+      if (next.has(k)) next.delete(k);
+      else next.add(k);
+      return next;
+    });
+  };
+
+  const toggleAll = () => {
+    if (allSelected) {
+      setUnchecked(new Set(pendingQuestions.map(q => `${sid}:${q.id}`)));
+    } else {
+      setUnchecked(new Set());
+    }
+  };
+
+  const pickOption = (q: Question, opt: string) => {
+    const k = `${sid}:${q.id}`;
+    // Ensure the question whose option was picked is included in the reply.
+    setUnchecked(prev => {
+      if (!prev.has(k)) return prev;
+      const next = new Set(prev);
+      next.delete(k);
+      return next;
+    });
+    const nextDraft = applyOptionToDraft(draftRef.current, q.id, opt, picked[k], multi);
+    setPicked(prev => ({ ...prev, [k]: opt }));
+    draftRef.current = nextDraft;
+    host.emit('draft', nextDraft);
+  };
+
+  const dismissIds = async (ids: string[]) => {
+    if (!ids.length) return;
+    const keys = ids.map(id => `${sid}:${id}`);
+    setHidden(prev => {
+      const next = new Set(prev);
+      for (const k of keys) next.add(k);
+      return next;
+    });
+    const res = await post('dismiss', { question_ids: ids });
+    if (!res) {
+      setHidden(prev => {
+        const next = new Set(prev);
+        for (const k of keys) next.delete(k);
+        return next;
+      });
+    }
+  };
+
+  const firstPreview = questionPreview(pendingQuestions[0].question);
 
   return (
     <div className="gah-sw-top">
-      {pendingQuestions.map(q => (
-        <QuestionCard
-          key={q.id}
-          q={q}
-          busy={busy}
-          onAnswer={async (qid, ans) => { await post('answer', { question_id: qid, answer: ans }); }}
-        />
-      ))}
+      <div className={`gah-sw-qtray${collapsed ? ' is-collapsed' : ''}`}>
+        <div className="gah-sw-qtray-bar">
+          <button
+            type="button"
+            className="gah-sw-qtray-title"
+            aria-expanded={!collapsed}
+            onClick={() => setCollapsed(v => !v)}
+          >
+            <span className="gah-sw-badge warn">{T('老板请示', 'Boss asks')}</span>
+            {multi ? (
+              <span className="gah-sw-qcount">{T(`${pendingQuestions.length} 条待确认`, `${pendingQuestions.length} pending`)}</span>
+            ) : (
+              <span className="gah-sw-qid">#{pendingQuestions[0].id}</span>
+            )}
+            {collapsed && firstPreview ? (
+              <span className="gah-sw-qpreview">{firstPreview}</span>
+            ) : null}
+          </button>
+          <div className="gah-sw-qtray-actions">
+            <button
+              type="button"
+              className={`gah-sw-qtray-btn${selectedIds.length ? ' is-active' : ''}`}
+              disabled={busy}
+              aria-pressed={selectedIds.length > 0}
+              title={T('切换是否在下方发送消息时自动结单这些请示', 'Toggle auto-closing selected questions when sending below')}
+              onClick={toggleAll}
+            >
+              {multi
+                ? T(`合并答复 ${selectedIds.length}/${pendingQuestions.length}`, `Reply ${selectedIds.length}/${pendingQuestions.length}`)
+                : selectedIds.length ? T('随发送结单', 'Close on send') : T('暂不结单', 'Keep open')}
+            </button>
+            <button
+              type="button"
+              className="gah-sw-qtray-btn"
+              disabled={busy}
+              title={T('已在别处处理或无需回复，全部关闭（不唤醒老板）', 'Dismiss all pending questions without waking the boss')}
+              onClick={() => void dismissIds(pendingQuestions.map(q => q.id))}
+            >
+              {multi ? T('全部忽略', 'Dismiss all') : T('忽略', 'Dismiss')}
+            </button>
+            <button
+              type="button"
+              className="gah-sw-qtray-btn gah-sw-qtray-fold"
+              aria-expanded={!collapsed}
+              onClick={() => setCollapsed(v => !v)}
+            >
+              {collapsed ? T('展开', 'Expand') : T('收起', 'Collapse')}
+            </button>
+          </div>
+        </div>
+
+        {!collapsed ? (
+          <>
+            <div className="gah-sw-qlist">
+              {pendingQuestions.map(q => (
+                <QuestionItem
+                  key={`${sid}:${q.id}`}
+                  q={q}
+                  multi={multi}
+                  selected={!unchecked.has(`${sid}:${q.id}`)}
+                  picked={picked[`${sid}:${q.id}`]}
+                  busy={busy}
+                  onToggleSelect={() => toggleOne(q.id)}
+                  onPickOption={opt => pickOption(q, opt)}
+                  onDismiss={() => void dismissIds([q.id])}
+                />
+              ))}
+            </div>
+            <div className="gah-sw-qtray-foot">
+              {selectedIds.length ? (
+                <span>
+                  {T(
+                    `点选项填入下方输入框，或直接回复并发送（将同时结单：${selectedIds.map(id => `#${id}`).join('、')}）`,
+                    `Click an option to fill the composer, or reply below (will close: ${selectedIds.map(id => `#${id}`).join(', ')})`,
+                  )}
+                </span>
+              ) : (
+                <span>
+                  {T(
+                    '未勾选请示：下方发送为普通消息，请示会保持打开',
+                    'No question selected: sending below will keep questions open',
+                  )}
+                </span>
+              )}
+            </div>
+          </>
+        ) : null}
+      </div>
     </div>
   );
 }

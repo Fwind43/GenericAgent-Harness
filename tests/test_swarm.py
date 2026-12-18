@@ -438,6 +438,91 @@ def test_non_blocking_ask_user_and_answer_wakes_boss(env):
     assert env.ctx.get("swarm.attention")()[0]["needs_user"] is False
 
 
+def test_batch_answer_dismiss_resolve_and_auto_clear_questions(env):
+    rpc = env.rpc
+    boss_id = env.boss_id
+    env.ctx.get("swarm.mode").toggle(boss_id, True)
+    rpc({"op": "hire", "session_id": boss_id, "name": "worker", "role": "Worker", "sop": "Work"})
+
+    # 1. Batch answer multiple pending questions together in one wake-up
+    q1 = rpc({"op": "ask_user", "session_id": boss_id, "question": "问题1：清理哪一档？", "options": ["Tier 1", "Tier 1+2"]})
+    q2 = rpc({"op": "ask_user", "session_id": boss_id, "question": "问题2：今晚几点发？", "options": ["20:00", "21:00"]})
+    assert q1["question_id"] == "q1" and q2["question_id"] == "q2"
+
+    status, res = env.routes[("POST", "answer")]({
+        "body": {"session_id": boss_id, "question_ids": ["q1", "q2"], "answer": "#q1: Tier 1+2\n#q2: 20:00"}
+    })
+    assert status == 200 and res["question_ids"] == ["q1", "q2"]
+    assert _wait_until(lambda: any(r["session_id"] == boss_id for r in env.runs.started))
+    wake_text = env.runs.started[-1]["text"]
+    assert "q1" in wake_text and "q2" in wake_text and "Tier 1+2" in wake_text
+    assert env.ctx.get("swarm.attention")()[0]["needs_user"] is False
+
+    # 2. Silent batch answer (used when already sent from main composer) does NOT enqueue a duplicate boss wake-up
+    before_runs = len(env.runs.started)
+    q3 = rpc({"op": "ask_user", "session_id": boss_id, "question": "问题3：保留原片吗？"})
+    q4 = rpc({"op": "ask_user", "session_id": boss_id, "question": "问题4：补字幕吗？"})
+    status, res = env.routes[("POST", "answer")]({
+        "body": {"session_id": boss_id, "question_ids": [q3["question_id"], q4["question_id"]], "answer": "都同意", "silent": True}
+    })
+    assert status == 200 and res["question_ids"] == ["q3", "q4"]
+    time.sleep(0.05)
+    assert len(env.runs.started) == before_runs
+    assert env.ctx.get("swarm.attention")()[0]["needs_user"] is False
+
+    # 3. Dismiss route closes pending questions without waking boss
+    q5 = rpc({"op": "ask_user", "session_id": boss_id, "question": "问题5：已在别处回过"})
+    q6 = rpc({"op": "ask_user", "session_id": boss_id, "question": "问题6：也不用了"})
+    status, res = env.routes[("POST", "dismiss")]({"body": {"session_id": boss_id, "question_ids": [q5["question_id"]]}})
+    assert status == 200 and res == {"ok": True, "dismissed": ["q5"]}
+    snap = env.ctx.emit("web.snapshot", {"session_id": boss_id})
+    pending = [q["id"] for q in snap["swarm"]["view"]["questions"] if q["status"] == "pending"]
+    assert pending == ["q6"]
+    status, res = env.routes[("POST", "dismiss")]({"body": {"session_id": boss_id, "all": True}})
+    assert status == 200 and res == {"ok": True, "dismissed": ["q6"]}
+    assert len(env.runs.started) == before_runs
+    assert env.ctx.get("swarm.attention")()[0]["needs_user"] is False
+
+    # 4. Boss RPC resolve_question closes stale questions answered elsewhere
+    q7 = rpc({"op": "ask_user", "session_id": boss_id, "question": "问题7：老板自行核销"})
+    res_boss = rpc({"op": "resolve_question", "session_id": boss_id, "question_id": q7["question_id"], "resolution": "User answered in chat"})
+    assert res_boss == {"ok": True, "resolved": ["q7"]}
+    assert env.ctx.get("swarm.attention")()[0]["needs_user"] is False
+
+    # 5. Auto-resolve via #qN reference in user run.started & steer.applied, and single pending via channel
+    q8 = rpc({"op": "ask_user", "session_id": boss_id, "question": "问题8：按 ID 自动消"})
+    q9 = rpc({"op": "ask_user", "session_id": boss_id, "question": "问题9：保留"})
+    env.ctx.emit("run.started", {
+        "session_id": boss_id,
+        "run_id": "run-user-1",
+        "run": {"id": "run-user-1", "session_id": boss_id, "source": "user"},
+        "messages": [{"role": "user", "text": "关于 #q8 同意执行"}],
+    })
+    snap = env.ctx.emit("web.snapshot", {"session_id": boss_id})
+    pending = [q["id"] for q in snap["swarm"]["view"]["questions"] if q["status"] == "pending"]
+    assert pending == ["q9"]
+
+    env.ctx.emit("run.event", {
+        "session_id": boss_id,
+        "name": "plugin.steer.applied",
+        "data": {"ids": ["st1"], "notes": [{"kind": "steer", "text": "q9 也按默认办"}]},
+    })
+    snap = env.ctx.emit("web.snapshot", {"session_id": boss_id})
+    pending = [q["id"] for q in snap["swarm"]["view"]["questions"] if q["status"] == "pending"]
+    assert pending == []
+
+    # Single pending question auto-resolves when user replies from an external channel
+    rpc({"op": "ask_user", "session_id": boss_id, "question": "问题10：飞书回复自动消"})
+    env.ctx.emit("run.started", {
+        "session_id": boss_id,
+        "run_id": "run-chan-1",
+        "run": {"id": "run-chan-1", "session_id": boss_id, "source": "channel:feishu"},
+        "messages": [{"role": "user", "text": "批准清理"}],
+    })
+    snap = env.ctx.emit("web.snapshot", {"session_id": boss_id})
+    assert [q["id"] for q in snap["swarm"]["view"]["questions"] if q["status"] == "pending"] == []
+
+
 def test_schedules_and_pause_control(env):
     rpc = env.rpc
     boss_id = env.boss_id

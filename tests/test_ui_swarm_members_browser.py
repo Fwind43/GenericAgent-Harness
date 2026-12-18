@@ -218,10 +218,14 @@ def test_boss_chat_hides_bg_wakes_and_team_activity_shows_peer_feed(output_app, 
         pop_text = page.locator(".gah-sw-pop").inner_text()
         assert "下载员 → 剪辑师" in pop_text
 
-        # Pending non-blocking question card stays above composer and works via clickable option
+        # Pending non-blocking question tray stays above composer: clicking option fills composer
+        # (no accidental blind send), and sending from main composer answers & hides the tray immediately.
         page.locator("#form .gah-sw-qcard .gah-sw-opt", has_text="偏搞笑").click()
-        page.wait_for_timeout(150)
-        assert answered and answered[0]["question_id"] == "q1" and answered[0]["answer"] == "偏搞笑"
+        pw.expect(page.locator("#input")).to_have_value("偏搞笑")
+        assert not answered
+        page.locator("#send").click()
+        pw.expect(page.locator("#form .gah-sw-qtray")).to_have_count(0)
+        assert answered and answered[0]["question_ids"] == ["q1"] and answered[0]["answer"] == "偏搞笑" and answered[0]["silent"] is True
 
         # Switch to Team Activity tab via header popover -> Split Task List + Live Workspace opens by default
         page.locator("header .gah-sw-chip").click()
@@ -553,6 +557,91 @@ def test_swarm_roster_acp_submodel_picker(output_app, browser):
         pw.expect(ed_sub).to_have_value("gpt-6.2-codex")
         assert model_updates[-1] == {"name": "剪辑师", "model": "acp:codex:gpt-6.2-codex", "session_id": sid}
         assert "agy" in option_calls and "codex" in option_calls
+        assert not errors, errors
+    finally:
+        page.close()
+
+
+def test_swarm_multi_question_batch_reply_collapse_and_dismiss(output_app, browser):
+    """Multiple pending questions support collapse, batch option-fill into main composer, and dismiss."""
+    fe, _, base = output_app
+    sid = fe.sessions.current(light=True)["id"]
+    swarm_dir = PLUGINS / "swarm"
+    answered = []
+    dismissed = []
+
+    state = _mock_swarm_snapshot(sid)
+    state["view"]["questions"] = [
+        {"id": "q1", "question": "清理哪一档磁盘空间？", "options": ["批准 Tier 1+2", "暂不清理"], "status": "pending", "created": 1700000100},
+        {"id": "q2", "question": "今晚几点发布成片？", "options": ["20:00", "21:00"], "status": "pending", "created": 1700000105},
+        {"id": "q3", "question": "旧问题（已在别处答复）", "options": ["知道了"], "status": "pending", "created": 1700000050},
+    ]
+
+    def handle_answer(req):
+        body = req.get("body") or {}
+        answered.append(body)
+        want = set(body.get("question_ids") or ([body["question_id"]] if body.get("question_id") else []))
+        for q in state["view"]["questions"]:
+            if q["id"] in want:
+                q["status"] = "answered"
+        return 200, {"ok": True, "question_ids": sorted(want)}
+
+    def handle_dismiss(req):
+        body = req.get("body") or {}
+        dismissed.append(body)
+        want = set(body.get("question_ids") or [])
+        for q in state["view"]["questions"]:
+            if body.get("all") or q["id"] in want:
+                q["status"] = "dismissed"
+        return 200, {"ok": True, "dismissed": sorted(want)}
+
+    fe.web.register(
+        "swarm",
+        script=swarm_dir / "client.js",
+        style=swarm_dir / "client.css",
+        order=37,
+        routes={
+            ("POST", "answer"): handle_answer,
+            ("POST", "dismiss"): handle_dismiss,
+        },
+    )
+    fe.ctx.on("web.snapshot", lambda data, nxt: nxt({**data, "swarm": state}))
+
+    page = browser.new_page(locale="zh-CN", viewport={"width": 1280, "height": 860})
+    errors = []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    try:
+        page.goto(base)
+        page.wait_for_selector("#form .gah-sw-qtray")
+        pw.expect(page.locator("#form .gah-sw-qcard")).to_have_count(3)
+
+        # Collapse & expand works so long questions never block reading chat
+        page.locator(".gah-sw-qtray-fold").click()
+        pw.expect(page.locator("#form .gah-sw-qtray.is-collapsed")).to_have_count(1)
+        pw.expect(page.locator("#form .gah-sw-qcard")).to_have_count(0)
+        page.locator(".gah-sw-qtray-fold").click()
+        pw.expect(page.locator("#form .gah-sw-qcard")).to_have_count(3)
+
+        # Dismiss a stale question answered elsewhere without waking boss
+        page.locator(".gah-sw-qcard[data-question='q3'] .gah-sw-qdismiss").click()
+        pw.expect(page.locator("#form .gah-sw-qcard")).to_have_count(2)
+        assert dismissed and dismissed[0]["question_ids"] == ["q3"]
+
+        # Pick options across q1 and q2 -> merges into main composer cleanly
+        page.locator(".gah-sw-qcard[data-question='q1'] .gah-sw-opt", has_text="批准 Tier 1+2").click()
+        page.locator(".gah-sw-qcard[data-question='q2'] .gah-sw-opt", has_text="20:00").click()
+        pw.expect(page.locator("#input")).to_have_value("#q1: 批准 Tier 1+2\n#q2: 20:00")
+
+        # Switching q2 option updates the #q2 line in place rather than duplicating
+        page.locator(".gah-sw-qcard[data-question='q2'] .gah-sw-opt", has_text="21:00").click()
+        pw.expect(page.locator("#input")).to_have_value("#q1: 批准 Tier 1+2\n#q2: 21:00")
+        assert not answered
+
+        # Sending once answers both q1 and q2 together and hides the tray immediately
+        page.locator("#send").click()
+        pw.expect(page.locator("#form .gah-sw-qtray")).to_have_count(0)
+        assert answered and answered[0]["question_ids"] == ["q1", "q2"] and answered[0]["silent"] is True
+        assert "#q1: 批准 Tier 1+2" in answered[0]["answer"] and "#q2: 21:00" in answered[0]["answer"]
         assert not errors, errors
     finally:
         page.close()
