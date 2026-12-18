@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react';
 import { T } from '../i18n';
 import type { Message, Turn, Usage } from '../types';
-import { duration, useNow } from './SessionStats';
+import { duration, isLegacyAcpAggregate, normalizeUsage, useNow } from './SessionStats';
 
 const KEYS = ['input', 'output', 'cache_read', 'cache_write'] as const;
 const compact = (n = 0) => n < 1000 ? String(n) : n < 1e6 ? `${Number((n / 1000).toFixed(n < 10000 ? 1 : 0))}k` : `${Number((n / 1e6).toFixed(1))}M`;
@@ -10,28 +10,32 @@ const icon = (d: string) => <svg viewBox="0 0 16 16" aria-hidden="true"><path d=
 
 /** Live totals: sum per-turn usage while running (or when no final usage exists), else trust the final message usage. */
 export function liveUsage(m: Message, turns: Turn[]): Usage | null {
-  if (m.status !== 'running' && m.usage?.calls) return m.usage;
+  if (m.status !== 'running' && m.usage?.calls) return normalizeUsage(m.usage);
   const u: Usage = { calls: 0, input: 0, output: 0, cache_read: 0, cache_write: 0 };
   for (const t of turns) {
     if (!t.usage) continue;
+    const tu = normalizeUsage(t.usage);
     u.calls! += 1;
-    for (const k of KEYS) u[k] = (u[k] || 0) + (t.usage[k] || 0);
+    for (const k of KEYS) u[k] = (u[k] || 0) + (tu[k] || 0);
   }
-  return u.calls ? u : m.usage?.calls ? m.usage : null;
+  return u.calls ? u : m.usage?.calls ? normalizeUsage(m.usage) : null;
 }
 
-function timing(turns: Turn[]) {
+function timing(m: Message, turns: Turn[]) {
   let llm = 0, tools = 0, out = 0, gen = 0;
   let ttft: number | null = null;
+  const legacyAcp = isLegacyAcpAggregate(m, turns);
   for (const t of turns) {
     for (const tool of t.tools ?? []) tools += tool.seconds || 0;
     const sec = t.llm?.seconds || 0, first = t.llm?.ttft;
     if (ttft == null && typeof first === 'number') ttft = first;
     llm += sec;
-    const g = sec - (typeof first === 'number' ? first : 0);
-    if (t.usage?.output && g > 0) { out += t.usage.output; gen += g; }
+    if (!legacyAcp) {
+      const g = sec - (typeof first === 'number' ? first : 0);
+      if (t.usage?.output && g > 0) { out += t.usage.output; gen += g; }
+    }
   }
-  return { total: llm + tools, ttft, rate: gen > 0 ? out / gen : 0 };
+  return { total: legacyAcp ? Math.max(llm, tools) : llm + tools, ttft, rate: gen > 0 ? out / gen : 0 };
 }
 
 // Same glyphs as the per-step token row, plus clock / first-token / speed / hit-rate for the totals bar.
@@ -52,7 +56,7 @@ const Stat = ({ ic, label, value, title }: { ic?: ReactNode; label?: string; val
 export function MessageStats({ m, turns }: { m: Message; turns: Turn[] }) {
   const running = m.status === 'running';
   const now = useNow(running && !!m.created_at);
-  const u = liveUsage(m, turns), t = timing(turns);
+  const u = liveUsage(m, turns), t = timing(m, turns);
   const elapsed = running && m.created_at ? Math.max(0, now - m.created_at) : t.total;
   if (!u && !(elapsed > 0)) return null;
   const items: ReactNode[] = [<span key="h" className="stat-head">{T('总计', 'Total')}</span>];

@@ -6,6 +6,7 @@ import { host } from '../store';
 import type { Json, Message, MessageNote, ToolCall, Turn, Usage } from '../types';
 import { CopyButton, Disclosure, Markdown, format } from './Output';
 import { MessageStats } from './MessageStats';
+import { normalizeUsage } from './SessionStats';
 import { MessageAttachments } from './Attachments';
 import { FileChanges, filesData } from './FileChanges';
 import { Slot } from '../slots';
@@ -20,13 +21,14 @@ const svg = (d: string) => <svg viewBox="0 0 16 16" aria-hidden="true"><path d={
 const TOKEN_ICON = { input: svg('M8 13.5V2.5M4 6.5l4-4 4 4'), output: svg('M8 2.5v11M4 9.5l4 4 4-4'), cache_read: svg('M9 1.5 3.5 9H8l-1 5.5L12.5 7H8z'), cache_write: svg('M8 2v7.5M4.8 6.5 8 9.7l3.2-3.2M2.5 10.5v2.5h11v-2.5') };
 export function Tokens({ usage }: { usage?: Usage }) {
   if (!usage) return null;
+  const u = normalizeUsage(usage);
   const labels = [['cache_read', T('缓存命中 ', 'Cache hit ')], ['cache_write', T('缓存写入 ', 'Cache write ')]] as const;
-  const present = labels.filter(([key]) => usage[key] != null);
-  const title = [T('输入 ', 'In ') + num(usage.input), T('输出 ', 'Out ') + num(usage.output), ...present.map(([key, label]) => label + num(usage[key]))].join(' · ')
+  const present = labels.filter(([key]) => u[key] != null);
+  const title = [T('输入 ', 'In ') + num(u.input), T('输出 ', 'Out ') + num(u.output), ...present.map(([key, label]) => label + num(u[key]))].join(' · ')
     + T('（输入已包含缓存）', ' (input includes cached tokens)');
   return <span className="tok" title={title} aria-label={T('Token 用量：', 'Token usage: ') + title}>
     <span className="tok-cache">{([['input', T('输入 ', 'In ')], ['output', T('输出 ', 'Out ')], ...present] as const).map(([key, label]) =>
-      <span key={key} className="tok-ico" title={label + num(usage[key])}>{TOKEN_ICON[key]}{compact(usage[key])}</span>)}</span>
+      <span key={key} className="tok-ico" title={label + num(u[key])}>{TOKEN_ICON[key]}{compact(u[key])}</span>)}</span>
   </span>;
 }
 function Thinking({ text, stream = false }: { text?: string; stream?: boolean }) {

@@ -1,8 +1,23 @@
 import { useEffect, useState } from 'react';
 import { T } from '../i18n';
-import type { HistoryStatsSummary, Message } from '../types';
+import type { HistoryStatsSummary, Message, Turn, Usage } from '../types';
 
 const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+
+/** Reconstruct total input when a persisted record stored uncached input (< cache_read + cache_write). */
+export function normalizeUsage(u: Usage): Usage {
+  const inp = num(u.input), cached = num(u.cache_read) + num(u.cache_write);
+  return cached > inp ? { ...u, input: inp + cached } : u;
+}
+
+/** True for historical ACP replies saved before per-turn timing & usage.total:
+ *  whole-run wall time and whole-run usage were written only onto the last turn. */
+export function isLegacyAcpAggregate(m: Message, turns: Turn[]): boolean {
+  if (!m.model?.startsWith('acp:') || m.usage || !turns.length) return false;
+  const last = turns[turns.length - 1];
+  if (!last.llm && !last.usage) return false;
+  return turns.slice(0, -1).every(t => !t.llm && !t.usage);
+}
 
 export function duration(seconds: number) {
   const s = Math.round(seconds);
@@ -78,6 +93,22 @@ export function sessionStats(messages: Message[], now?: number, history?: Histor
       continue;
     }
     steps += turns.length;
+    if (isLegacyAcpAggregate(m, turns)) {
+      let mTools = 0;
+      for (const t of turns) for (const tool of t.tools ?? []) mTools += num(tool.seconds);
+      const last = turns[turns.length - 1];
+      const sec = num(last.llm?.seconds), first = last.llm?.ttft;
+      tools += mTools;
+      llm += Math.max(0, sec - mTools);
+      if (now != null && inFlight(m, last)) llm += Math.max(0, now - last.llm!.started!);
+      if (typeof first === 'number') { ttft += first; ttftN += 1; }
+      if (last.usage) {
+        const u = normalizeUsage(last.usage);
+        usageSeen = true;
+        input += num(u.input); output += num(u.output); cached += num(u.cache_read);
+      }
+      continue;
+    }
     let turnUsage = false;
     for (const t of turns) {
       for (const tool of t.tools ?? []) tools += num(tool.seconds);
@@ -86,15 +117,17 @@ export function sessionStats(messages: Message[], now?: number, history?: Histor
       if (now != null && inFlight(m, t)) llm += Math.max(0, now - t.llm!.started!);
       if (typeof first === 'number') { ttft += first; ttftN += 1; }
       if (t.usage) {
+        const u = normalizeUsage(t.usage);
         turnUsage = usageSeen = true;
-        input += num(t.usage.input); output += num(t.usage.output); cached += num(t.usage.cache_read);
+        input += num(u.input); output += num(u.output); cached += num(u.cache_read);
         const gen = sec - (typeof first === 'number' ? first : 0);
-        if (sec > 0 && gen > 0) { genOut += num(t.usage.output); genSec += gen; }
+        if (sec > 0 && gen > 0) { genOut += num(u.output); genSec += gen; }
       }
     }
     if (!turnUsage && m.usage) {
+      const u = normalizeUsage(m.usage);
       usageSeen = true;
-      input += num(m.usage.input); output += num(m.usage.output); cached += num(m.usage.cache_read);
+      input += num(u.input); output += num(u.output); cached += num(u.cache_read);
     }
   }
   const groups: string[][] = [];

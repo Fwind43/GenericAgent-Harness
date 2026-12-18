@@ -38,6 +38,24 @@ def empty_stats():
                 gen_out=0, gen_sec=0, input=0, output=0, cached=0, usage_n=0, usage_seen=False)
 
 
+def _effective_input(usage):
+    inp = usage.get("input") or 0
+    cached = (usage.get("cache_read") or 0) + (usage.get("cache_write") or 0)
+    return inp + cached if cached > inp else inp
+
+
+def _is_legacy_acp_aggregate(message, turns):
+    model = message.get("model")
+    if not isinstance(model, str) or not model.startswith("acp:"):
+        return False
+    if isinstance(message.get("usage"), dict) or not turns:
+        return False
+    last = turns[-1]
+    if not isinstance(last, dict) or (not last.get("llm") and not last.get("usage")):
+        return False
+    return all(isinstance(t, dict) and not t.get("llm") and not t.get("usage") for t in turns[:-1])
+
+
 def message_stats(message):
     """Per-assistant-message stats dict (same shape as ``page_stub()['stats']``), or None."""
     if not isinstance(message, dict) or message.get("role") != "assistant":
@@ -49,6 +67,24 @@ def message_stats(message):
                  gen_out=0, gen_sec=0, input=0, output=0, cached=0, usage_seen=False)
     turns = message.get("turns") or []
     stats["steps"] = len(turns)
+    if _is_legacy_acp_aggregate(message, turns):
+        for turn in turns:
+            if isinstance(turn, dict):
+                stats["tools"] += sum(tool.get("seconds") or 0 for tool in turn.get("tools", []) if isinstance(tool, dict))
+        last = turns[-1]
+        timing = last.get("llm") or {}
+        seconds, first = timing.get("seconds") or 0, timing.get("ttft")
+        stats["llm"] = max(0, seconds - stats["tools"])
+        if isinstance(first, (int, float)):
+            stats["ttft"] += first
+            stats["ttft_n"] += 1
+        usage = last.get("usage")
+        if isinstance(usage, dict):
+            stats["usage_seen"] = True
+            stats["input"] += _effective_input(usage)
+            stats["output"] += usage.get("output") or 0
+            stats["cached"] += usage.get("cache_read") or 0
+        return stats
     turn_usage = False
     for turn in turns:
         if not isinstance(turn, dict):
@@ -63,16 +99,19 @@ def message_stats(message):
         usage = turn.get("usage")
         if isinstance(usage, dict):
             turn_usage = stats["usage_seen"] = True
-            for target, source in (("input", "input"), ("output", "output"), ("cached", "cache_read")):
-                stats[target] += usage.get(source) or 0
+            stats["input"] += _effective_input(usage)
+            stats["output"] += usage.get("output") or 0
+            stats["cached"] += usage.get("cache_read") or 0
             generated = seconds - (first if isinstance(first, (int, float)) else 0)
             if seconds > 0 and generated > 0:
                 stats["gen_out"] += usage.get("output") or 0
                 stats["gen_sec"] += generated
     if not turn_usage and isinstance(message.get("usage"), dict):
+        usage = message["usage"]
         stats["usage_seen"] = True
-        for target, source in (("input", "input"), ("output", "output"), ("cached", "cache_read")):
-            stats[target] += message["usage"].get(source) or 0
+        stats["input"] += _effective_input(usage)
+        stats["output"] += usage.get("output") or 0
+        stats["cached"] += usage.get("cache_read") or 0
     return stats
 
 

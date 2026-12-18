@@ -1426,3 +1426,73 @@ def test_swarm_hidden_tail_auto_backfills_and_stays_visible(output_app, browser)
     finally:
         page.close()
         off_hook()
+
+
+def test_acp_agy_message_and_session_stats_render_accurately(output_app, browser):
+    fe, _, base = output_app
+    fe.messages = [
+        {"role": "user", "status": "done", "text": "legacy acp run"},
+        {
+            "role": "assistant", "status": "done", "model": "acp:agy:gemini-4-neon", "text": "",
+            "turns": [
+                {"turn": 1, "status": "done", "reply": "", "tools": [
+                    {"id": "acp:1", "name": "cmd", "status": "done", "ok": True, "seconds": 233.7},
+                ]},
+                {"turn": 2, "status": "done", "reply": "legacy done", "tools": [],
+                 "llm": {"seconds": 562.734, "ttft": 7.516},
+                 "usage": {"calls": None, "input": 179978, "output": 25890, "cache_read": 2502631, "cache_write": 0}},
+            ],
+        },
+        {"role": "user", "status": "done", "text": "new acp run"},
+        {
+            "role": "assistant", "status": "done", "model": "acp:agy:gemini-4-neon", "text": "",
+            "usage": {"calls": 2, "input": 2682609, "output": 25890, "cache_read": 2502631, "cache_write": 0},
+            "turns": [
+                {"turn": 1, "status": "done", "reply": "", "llm": {"seconds": 300.0, "ttft": 7.516}, "tools": [
+                    {"id": "acp:2", "name": "cmd", "status": "done", "ok": True, "seconds": 233.7},
+                ]},
+                {"turn": 2, "status": "done", "reply": "new done", "llm": {"seconds": 29.034, "ttft": 2.5}, "tools": []},
+            ],
+        },
+        {"role": "user", "status": "done", "text": "native run"},
+        {
+            "role": "assistant", "status": "done", "model": "claude-sonnet", "text": "",
+            "turns": [
+                {"turn": 1, "status": "done", "reply": "native done", "tools": [],
+                 "llm": {"seconds": 12.0, "ttft": 2.0},
+                 "usage": {"input": 1000, "output": 500, "cache_read": 800, "cache_write": 0}},
+            ],
+        },
+    ]
+    page = browser.new_page(locale="zh-CN")
+    errors = []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    try:
+        page.goto(base)
+        bars = page.locator(".msg.assistant .usage.stats")
+        pw.expect(bars).to_have_count(3)
+
+        legacy_text = bars.nth(0).inner_text()
+        assert "9m23s" in legacy_text and "13m16s" not in legacy_text, legacy_text
+        assert "7.52s" in legacy_text, legacy_text
+        assert "2.7M" in legacy_text and "2.5M" in legacy_text and "26k" in legacy_text, legacy_text
+        assert "93%" in legacy_text and "1391%" not in legacy_text, legacy_text
+        assert "tok/s" not in legacy_text, legacy_text
+
+        new_text = bars.nth(1).inner_text()
+        assert "9m23s" in new_text, new_text
+        assert "7.52s" in new_text, new_text
+        assert "2.7M" in new_text and "2.5M" in new_text and "26k" in new_text, new_text
+        assert "93%" in new_text, new_text
+        assert "tok/s" not in new_text, new_text
+        # New ACP replies report run totals only, never attaching all tokens to the last step header.
+        pw.expect(page.locator(".msg.assistant").nth(1).locator(".final-step-label .tok")).to_have_count(0)
+
+        native_text = bars.nth(2).inner_text()
+        assert "50.0 tok/s" in native_text and "80%" in native_text, native_text
+
+        session_text = page.locator(".gah-stats").inner_text()
+        assert "缓存命中 93%" in session_text and "1391%" not in session_text, session_text
+        assert not errors, errors
+    finally:
+        page.close()

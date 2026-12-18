@@ -963,14 +963,57 @@ def content_text(content):
     return json.dumps(content, ensure_ascii=False)[:4000]
 
 
+_EXCLUSIVE_CACHE_AGENTS = frozenset({'agy', 'claude'})
+
+
+def _nonneg_int(value):
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return n if n > 0 else 0
+
+
+def normalize_usage(usage, agent=''):
+    """Convert ACP PromptResponse.usage into GAH's canonical {input, output, cache_read, cache_write}.
+
+    GAH follows GA's convention (see ga-usage): ``input`` is total input tokens *including*
+    cached tokens so ``cache_read / input`` stays a 0-100% hit rate. ACP agents mirror their
+    provider: Antigravity (agy) and Claude Code (claude) report ``inputTokens`` excluding cache
+    counters, while Codex (OpenAI) reports ``inputTokens`` already inclusive.
+    """
+    if not isinstance(usage, dict) or not usage:
+        return None
+    raw_in = _nonneg_int(usage.get('inputTokens'))
+    out = _nonneg_int(usage.get('outputTokens'))
+    cr = _nonneg_int(usage.get('cachedReadTokens'))
+    cw = _nonneg_int(usage.get('cachedWriteTokens'))
+    thought = _nonneg_int(usage.get('thoughtTokens'))
+    total = _nonneg_int(usage.get('totalTokens'))
+    cache = cr + cw
+    excludes_cache = False
+    if cache > 0:
+        if agent in _EXCLUSIVE_CACHE_AGENTS or raw_in < cache:
+            excludes_cache = True
+        elif total > 0:
+            inc_gap = min(abs(total - (raw_in + out)), abs(total - (raw_in + out + thought)))
+            exc_gap = min(abs(total - (raw_in + cache + out)), abs(total - (raw_in + cache + out + thought)))
+            excludes_cache = exc_gap < inc_gap
+    total_in = raw_in + cache if excludes_cache else raw_in
+    if not (total_in or out or cr or cw):
+        return None
+    return {'input': total_in, 'output': out, 'cache_read': cr, 'cache_write': cw}
+
+
 class Turn:
     """Translate ACP session updates into GAH turn/tool/delta events."""
 
     DONE = ('completed', 'failed')
 
-    def __init__(self, ctx, label):
+    def __init__(self, ctx, label, agent=''):
         self.ctx = ctx
         self.label = label
+        self.agent = agent
         self.turn = 1
         self.text = []
         self.thinking = []
@@ -980,6 +1023,11 @@ class Turn:
         self.turn_has_tools = False
         self.started = time.monotonic()
         self.first = None
+        # Track non-tool wall intervals per turn so llm.seconds never double-counts tool.seconds.
+        self.llm_phase_start = self.started
+        self.turn_llm_seconds = 0.0
+        self.turn_ttft = None
+        self.turn_ttft_known = True
 
     def emit(self, event, /, **data):
         self.ctx.emit(event, {'turn': self.turn, **data})
@@ -996,20 +1044,34 @@ class Turn:
         line = thinking.strip().split('\n', 1)[0].strip()
         return line[:60] + '...' if len(line) > 60 else line
 
-    def close_turn(self):
+    def close_turn(self, *, flush_llm=True):
+        if flush_llm and self.llm_phase_start is not None:
+            now = time.monotonic()
+            self.turn_llm_seconds += max(0.0, now - self.llm_phase_start)
+            self.llm_phase_start = now
         reply, thinking = ''.join(self.text), ''.join(self.thinking)
         self.emit('assistant.text', summary=self.summary(thinking), reply=reply, text=reply, thinking=thinking)
+        if self.turn_llm_seconds > 0 or self.turn_ttft is not None:
+            self.emit('llm.timed', seconds=round(self.turn_llm_seconds, 3),
+                      ttft=None if self.turn_ttft is None else round(self.turn_ttft, 3))
         self.emit('turn.end')
 
-    def next_turn(self):
-        self.close_turn()
+    def next_turn(self, *, ttft_known=True):
+        # Time elapsed after the previous turn's tools finished belongs to the upcoming LLM step.
+        self.close_turn(flush_llm=False)
         self.turn += 1
         self.text, self.thinking, self.turn_has_tools = [], [], False
+        self.turn_llm_seconds = 0.0
+        self.turn_ttft = None
+        self.turn_ttft_known = ttft_known
         self.emit('turn.start')
 
     def mark(self):
+        now = time.monotonic()
         if self.first is None:
-            self.first = time.monotonic() - self.started
+            self.first = now - self.started
+        if self.turn_ttft is None and self.turn_ttft_known and self.llm_phase_start is not None:
+            self.turn_ttft = max(0.0, now - self.llm_phase_start)
 
     def update(self, update):
         kind = update.get('sessionUpdate')
@@ -1017,11 +1079,12 @@ class Turn:
             text = content_text(update.get('content'))
             if not text:
                 return
-            self.mark()
             if self.turn_has_tools:
                 # GA turns are "model output, then tool calls"; output after tools starts a new turn.
+                had_open = bool(self.open_tools)
                 self.finish_open()
-                self.next_turn()
+                self.next_turn(ttft_known=not had_open)
+            self.mark()
             part = 'reply' if kind == 'agent_message_chunk' else 'thinking'
             (self.text if part == 'reply' else self.thinking).append(text)
             self.emit('assistant.delta', part=part, text=text)
@@ -1039,7 +1102,11 @@ class Turn:
         tid = str(update.get('toolCallId') or len(self.order))
         tool = self.tools.get(tid)
         if tool is None:
-            tool = self.tools[tid] = {'started': time.monotonic()}
+            now = time.monotonic()
+            if not self.open_tools and self.llm_phase_start is not None:
+                self.turn_llm_seconds += max(0.0, now - self.llm_phase_start)
+                self.llm_phase_start = None
+            tool = self.tools[tid] = {'started': now}
             self.order.append(tid)
             self.turn_has_tools = True
             self.open_tools.add(tid)
@@ -1166,7 +1233,10 @@ class Turn:
     def finish_tool(self, tid, ok):
         self._emit_tool_call(tid)
         tool = self.tools[tid]
+        now = time.monotonic()
         self.open_tools.discard(tid)
+        if not self.open_tools and self.llm_phase_start is None:
+            self.llm_phase_start = now
         output = tool.get('content') or ''
         if not output and tool.get('rawOutput') is not None:
             raw = tool['rawOutput']
@@ -1176,7 +1246,7 @@ class Turn:
         if tool.get('locations'):
             data['locations'] = tool['locations']
         self.emit('tool.result', id='acp:' + tid, name=self.tool_name(tool), ok=ok,
-                  seconds=round(time.monotonic() - tool['started'], 3), data=data)
+                  seconds=round(now - tool['started'], 3), data=data)
 
     def finish_open(self):
         for tid in list(self.open_tools):
@@ -1193,20 +1263,17 @@ class Turn:
                     'refusal': '模型拒绝继续', 'cancelled': '已取消'}.get(stop_reason, stop_reason)
         if self.turn_has_tools:
             # Conductor treats a turn with tool calls as unfinished; end with a tool-free turn.
-            self.next_turn()
+            self.next_turn(ttft_known=False)
         if note:
             note = ('\n\n' if self.text else '') + f'[{self.label}] {note}'
             self.text.append(note)
             self.emit('assistant.delta', part='reply', text=note)
-        usage = usage or {}
-        if usage:
-            host = {'input': usage.get('inputTokens') or 0, 'output': usage.get('outputTokens') or 0,
-                    'cache_read': usage.get('cachedReadTokens') or 0,
-                    'cache_write': usage.get('cachedWriteTokens') or 0}
-            self.emit('usage', **host)
-        self.emit('llm.timed', seconds=round(time.monotonic() - self.started, 3),
-                  ttft=None if self.first is None else round(self.first, 3))
-        self.close_turn()
+        self.close_turn(flush_llm=True)
+        # ACP reports run-level aggregate usage rather than per-turn counts, so emit usage.total
+        # (avoids falsely attaching all tokens to the final step or computing a bogus tok/s).
+        host_usage = normalize_usage(usage, self.agent)
+        if host_usage:
+            self.ctx.emit('usage.total', {'calls': self.turn, **host_usage})
         return ''.join(self.text)
 
 
@@ -1594,6 +1661,7 @@ def direct_request(ctx, config, request, nxt):
             model = mention.group(2)
     label = spec['name'] + (' · ' + model if model else '')
     turn = Turn(ctx, label)
+    turn.agent = key
     # The worker already sent the host model's metadata, including the native picker's
     # effort. Replace both: the bound effort, or None (agent default) to clear it (#19).
     display = {'model': f'acp:{key}' + (f':{model}' if model else ''), 'reasoning_effort': effort or None}
