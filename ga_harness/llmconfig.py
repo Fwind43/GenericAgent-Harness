@@ -8,6 +8,7 @@ String values may reference environment variables: ``"${NAME}"`` or
 ``"${NAME:-default}"``.
 """
 from __future__ import annotations
+import importlib
 import os
 import re
 import runpy
@@ -18,6 +19,10 @@ from urllib.parse import urlsplit
 
 MODULE = "mykey"
 MYKEY_MODEL_PROVIDERS = "_gah_model_providers"
+EMPTY_MYKEY = (
+    "# GenericAgent model configuration.\n"
+    "# Add models in GenericAgent-Harness: Settings > Models (they are written to this file).\n"
+)
 _ENV = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
 
 
@@ -69,10 +74,38 @@ def resolve_providers(data: dict) -> dict:
     return out
 
 
+def ensure_mykey(ga_root: str | os.PathLike | None) -> Path | None:
+    """Create an empty mykey.py in a GA checkout when neither mykey.py nor mykey.json exists."""
+    if not ga_root:
+        return None
+    root = Path(ga_root)
+    if not (root / "agentmain.py").is_file() or (root / "mykey.json").exists():
+        return None
+    path = root / "mykey.py"
+    if path.exists():
+        return path
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return path
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(EMPTY_MYKEY)
+    except OSError:
+        return None
+    importlib.invalidate_caches()
+    return path
+
+
 def mykey_path() -> Path | None:
     """Path of the mykey.py GA actually loaded."""
     core = sys.modules.get("llmcore")
     p = getattr(core, "_mykey_path", None)
+    if not p:
+        store = getattr(core, "mykeys_store", None)
+        p = getattr(store, "path", None)
     if not p:
         p = getattr(sys.modules.get(MODULE), "__file__", None)
     return Path(p) if p else None
@@ -80,8 +113,12 @@ def mykey_path() -> Path | None:
 
 def refresh_mykey() -> None:
     core = sys.modules.get("llmcore")
-    if core is not None and hasattr(core, "_mykey_mtime"):
-        core._mykey_mtime = None   # force GA's next reload_mykeys() to re-import
+    if core is not None:
+        if hasattr(core, "_mykey_mtime"):
+            core._mykey_mtime = None   # force GA's next reload_mykeys() to re-import
+        store = getattr(core, "mykeys_store", None)
+        if store is not None and hasattr(store, "mtime"):
+            store.mtime = None         # force GA's MyKeys.reload() to re-import
 
 
 def is_llm_key(name: str) -> bool:

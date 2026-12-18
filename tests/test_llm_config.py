@@ -31,3 +31,43 @@ def test_group_providers_only_merges_identical_credentials():
     assert llmconfig.resolve_providers(out) == data
     assert llmconfig.group_providers(out) is out   # already grouped: untouched
     assert llmconfig.group_providers({"proxy": "x"}) == {"proxy": "x"}
+
+
+def test_ensure_mykey_seeds_without_overwriting_or_shadowing(tmp_path):
+    assert llmconfig.ensure_mykey(tmp_path) is None
+    assert not (tmp_path / "mykey.py").exists()
+
+    (tmp_path / "agentmain.py").write_text("# stub\n", encoding="utf-8")
+    created = llmconfig.ensure_mykey(tmp_path)
+    assert created == tmp_path / "mykey.py"
+    assert created.read_text(encoding="utf-8") == llmconfig.EMPTY_MYKEY
+    assert llmconfig.read_mykey_py(created) == {}
+
+    user_cfg = "native_oai_config_x = {'model': 'gpt-5'}\n"
+    created.write_text(user_cfg, encoding="utf-8")
+    assert llmconfig.ensure_mykey(tmp_path) == created
+    assert created.read_text(encoding="utf-8") == user_cfg
+
+    json_dir = tmp_path / "json_ga"
+    json_dir.mkdir()
+    (json_dir / "agentmain.py").write_text("# stub\n", encoding="utf-8")
+    (json_dir / "mykey.json").write_text("{}\n", encoding="utf-8")
+    assert llmconfig.ensure_mykey(json_dir) is None
+    assert not (json_dir / "mykey.py").exists()
+
+
+def test_mykey_path_and_refresh_support_mykeys_store(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    mykey = tmp_path / "mykey.py"
+    mykey.write_text(llmconfig.EMPTY_MYKEY, encoding="utf-8")
+    store = SimpleNamespace(path=str(mykey), mtime=123456789)
+    fake_core = SimpleNamespace(mykeys_store=store)
+    monkeypatch.setitem(sys.modules, "llmcore", fake_core)
+    monkeypatch.delitem(sys.modules, "mykey", raising=False)
+
+    assert llmconfig.mykey_path() == mykey
+    llmconfig.refresh_mykey()
+    assert store.mtime is None
+

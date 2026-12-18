@@ -74,3 +74,31 @@ def test_update_slash_cmd_expands_official_prompt(tmp_path):
         assert "git reset --mixed e4d956f0207a2d268704634473196353946481bc" in out
     finally:
         rt.dispose()
+
+
+def test_ga_core_seeds_empty_mykey_before_loading_agent(tmp_path):
+    (tmp_path / "agentmain.py").write_text("# real GA marker\n", encoding="utf-8")
+    mod = "fake_agentmain_" + uuid.uuid4().hex[:8]
+    (tmp_path / f"{mod}.py").write_text(
+        "import os, queue\n"
+        f"MYKEY_PRESENT_AT_IMPORT = os.path.isfile(os.path.join({str(tmp_path)!r}, 'mykey.py'))\n"
+        "class GenericAgent:\n"
+        "    def __init__(self):\n"
+        "        self.llmclients = []; self.llmclient = None; self.inc_out = False\n"
+        "        self.task_queue = queue.Queue()\n"
+        "    def abort(self): pass\n"
+        "    def run(self):\n"
+        "        while True:\n"
+        "            if isinstance(self.task_queue.get(), str): break\n",
+        encoding="utf-8",
+    )
+    rt = Runtime()
+    mount(rt, [{"name": "ga-core", "disabled": False,
+                "config": {"ga_root": str(tmp_path), "module": mod}}], discover([PLUGINS]))
+    try:
+        import sys
+        assert sys.modules[mod].MYKEY_PRESENT_AT_IMPORT is True
+        assert (tmp_path / "mykey.py").is_file()
+    finally:
+        rt.dispose()
+

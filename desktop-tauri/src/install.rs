@@ -43,6 +43,29 @@ fn valid(path: &Path) -> bool {
     path.join("agentmain.py").is_file()
 }
 
+const EMPTY_MYKEY: &str = "\
+# GenericAgent model configuration.
+# Add models in GenericAgent-Harness: Settings > Models (they are written to this file).
+";
+
+/// Ensure the bundled GenericAgent copy has a writable `mykey.py` without overwriting any
+/// existing user configuration (or shadowing an explicit `mykey.json`).
+fn ensure_mykey(dir: &Path) -> std::io::Result<()> {
+    let path = dir.join("mykey.py");
+    if path.exists() || dir.join("mykey.json").exists() {
+        return Ok(());
+    }
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(mut file) => file.write_all(EMPTY_MYKEY.as_bytes()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 fn copy_source(from: &Path, to: &Path) -> std::io::Result<()> {
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
@@ -354,8 +377,10 @@ impl Paths {
                 let copy = temp.path().join("GenericAgent");
                 copy_source(&self.resources.join("py/genericagent"), &copy)
                     .map_err(|e| e.to_string())?;
-                fs::rename(copy, destination).map_err(|e| e.to_string())?;
+                ensure_mykey(&copy).map_err(|e| e.to_string())?;
+                fs::rename(copy, &destination).map_err(|e| e.to_string())?;
             }
+            ensure_mykey(&destination).map_err(|e| e.to_string())?;
         }
         if let Some(ref path) = selected.path {
             if !valid(path) {
@@ -412,5 +437,78 @@ impl Paths {
         let next = self.next();
         let s = self.settings.lock().unwrap();
         serde_json::json!({"running": *self.running.lock().unwrap(), "next": next, "choice": if s.custom.is_some() { "custom" } else if s.bundled { "bundled" } else { "auto" }, "bundledDir": self.bundled_dir(), "bundledAvailable": self.bundled_available(), "locked": Self::locked(), "settingsFile": self.settings_file(), "dataDir": {"path": self.home(),"source": if env::var_os("GAH_TAURI_HOME").is_some() { "env" } else { "home" }}})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_paths(root: &Path) -> Paths {
+        let data = root.join("data");
+        let resources = root.join("resources");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(resources.join("py/genericagent")).unwrap();
+        fs::write(
+            resources.join("py/genericagent/agentmain.py"),
+            "# bundled agentmain\n",
+        )
+        .unwrap();
+        Paths {
+            data: data.clone(),
+            home_dir: data.join("home"),
+            ga_dir: data.join("GenericAgent"),
+            resources,
+            settings: Mutex::new(Settings {
+                bundled: true,
+                ..Settings::default()
+            }),
+            running: Mutex::new(None),
+        }
+    }
+
+    #[test]
+    fn bundled_selection_seeds_empty_mykey_on_fresh_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        // Even if the packaged source somehow had a mykey.py, copy_source skips it
+        // and seeds EMPTY_MYKEY instead of leaking it.
+        fs::write(
+            paths.resources.join("py/genericagent/mykey.py"),
+            "leaked = True\n",
+        )
+        .unwrap();
+
+        let sel = paths.selection().unwrap();
+        assert_eq!(sel.source, Some("bundled"));
+        let mykey = paths.bundled_dir().join("mykey.py");
+        assert!(mykey.is_file());
+        assert_eq!(fs::read_to_string(&mykey).unwrap(), EMPTY_MYKEY);
+    }
+
+    #[test]
+    fn bundled_selection_backfills_missing_mykey_without_overwriting_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        let ga = paths.bundled_dir();
+        fs::create_dir_all(&ga).unwrap();
+        fs::write(ga.join("agentmain.py"), "# existing copy\n").unwrap();
+
+        paths.selection().unwrap();
+        let mykey = ga.join("mykey.py");
+        assert_eq!(fs::read_to_string(&mykey).unwrap(), EMPTY_MYKEY);
+
+        let user_cfg = "native_oai_config_user = {'model': 'gpt-5'}\n";
+        fs::write(&mykey, user_cfg).unwrap();
+        paths.selection().unwrap();
+        assert_eq!(fs::read_to_string(&mykey).unwrap(), user_cfg);
+    }
+
+    #[test]
+    fn ensure_mykey_does_not_shadow_mykey_json() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("mykey.json"), "{}\n").unwrap();
+        ensure_mykey(dir.path()).unwrap();
+        assert!(!dir.path().join("mykey.py").exists());
     }
 }

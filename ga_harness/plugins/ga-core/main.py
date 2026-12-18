@@ -196,6 +196,9 @@ def load_module(ga_root: str | None, module: str):
 
 def apply(ctx, config):
     ga_root = config.get("ga_root") or os.environ.get("GA_ROOT")
+    if ga_root:
+        from ga_harness import llmconfig
+        llmconfig.ensure_mykey(ga_root)
     mod = load_module(ga_root, config.get("module", "agentmain"))
     from ga_harness import model_keys
     model_keys.install(mod)   # tag clients with their mykey.py key before GA builds any
