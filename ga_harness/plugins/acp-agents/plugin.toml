@@ -27,9 +27,11 @@ label_zh = "Agent 请求权限时的自动答复（allow 放行 / reject 拒绝�
 
 [settings.timeout]
 type = "integer"
-default = 600
-label = "ACP inactivity timeout in seconds (1–3600)"
-label_zh = "ACP 无进展超时秒数（1–3600）"
+default = 1800
+min = 0
+max = 14400
+label = "ACP inactivity timeout in seconds (0 = unlimited, 1–14400)"
+label_zh = "ACP 无进展超时秒数（0 表示不限，1–14400）"
 
 [settings.ga_memory]
 type = "boolean"

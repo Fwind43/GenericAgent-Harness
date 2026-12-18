@@ -7,6 +7,7 @@ session and resumed on the next message, so the conversation lives in the agent.
 import hashlib
 import inspect
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -18,6 +19,8 @@ import tempfile
 import threading
 import time
 from types import SimpleNamespace
+
+from ga_harness.worker import WorkerUserError
 
 DIRECT_RPC = 'acp-agents.direct'
 SLUG = r'[A-Za-z0-9][A-Za-z0-9._:/\[\]@+-]{0,255}'
@@ -340,24 +343,48 @@ def stop_tree(proc):
         proc.kill()
 
 
+_SECRET_PATTERNS = (
+    (re.compile(r'\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}', re.I), r'\1 [redacted]'),
+    (re.compile(r'\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|AIza[A-Za-z0-9_-]{16,})'), '[redacted]'),
+    (re.compile(r'\b(api[_-]?key|token|secret|password|authorization)\s*([:=])\s*[^\s,;}\]]+', re.I), r'\1\2[redacted]'),
+    (re.compile(r'(https?://)([^/\s:@]+):([^/\s@]+)@', re.I), r'\1[redacted]@'),
+    (re.compile(r'([?&](?:api[_-]?key|key|token|secret|password)=)[^&\s]+', re.I), r'\1[redacted]'),
+)
+
+
+def _sanitize_user_detail(text, limit=240):
+    """Sanitize third-party ACP error text before surfacing it to the UI/run record."""
+    cleaned = ' '.join(''.join(ch if ch.isprintable() else ' ' for ch in str(text or '')).split())
+    for pat, repl in _SECRET_PATTERNS:
+        cleaned = pat.sub(repl, cleaned)
+    if len(cleaned) > limit:
+        cleaned = cleaned[:limit].rstrip() + '...'
+    return cleaned
+
+
 class AcpError(RuntimeError):
-    pass
+    def __init__(self, message, *, user_message=None):
+        super().__init__(message)
+        self.user_message = user_message
 
 
 class Acp:
     """Minimal ACP client: one agent process, synchronous requests, callbacks for updates."""
 
-    def __init__(self, spec, cwd, timeout=600, stopped=lambda: False, on_update=None, permission='allow'):
+    def __init__(self, spec, cwd, timeout=1800, stopped=lambda: False, on_update=None,
+                 permission='allow', is_busy=None):
         argv = resolve(spec)
         if not argv:
-            raise AcpError(f'找不到 {spec["command"][0]}：请安装 {spec["name"]} 并登录，'
-                           '或在 ACP 插件设置 custom_agents 中指定命令绝对路径。')
+            missing = (f'找不到 {spec["command"][0]}：请安装 {spec["name"]} 并登录，'
+                       '或在 ACP 插件设置 custom_agents 中指定命令绝对路径。')
+            raise AcpError(missing, user_message=missing)
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith('GAH_')}
         env.update(spec.get('env') or {})
         self.timeout = timeout
         self.stopped = stopped
         self.on_update = on_update
         self.permission = permission
+        self.is_busy = is_busy
         self.session = None
         self.mute = False
         self.serial = 0
@@ -370,6 +397,9 @@ class Acp:
         self.inbox = Queue()
         threading.Thread(target=self._read, daemon=True, name='acp-read').start()
         threading.Thread(target=self._drain, daemon=True, name='acp-stderr').start()
+
+    def _control_timeout(self, cap=180):
+        return min(self.timeout, cap) if self.timeout and self.timeout > 0 else cap
 
     def _read(self):
         try:
@@ -398,7 +428,8 @@ class Acp:
             self.proc.stdin.write((json.dumps({'jsonrpc': '2.0', **fields}) + '\n').encode())
             self.proc.stdin.flush()
         except (OSError, ValueError) as exc:
-            raise AcpError('agent stdin closed: ' + str(exc) + self.tail())
+            raise AcpError('agent stdin closed: ' + str(exc) + self.tail(),
+                           user_message='agent process closed stdin unexpectedly')
 
     def tail(self):
         lines = [line for line in self.stderr if line.strip()][-3:]
@@ -409,8 +440,8 @@ class Acp:
         self.serial += 1
         serial = self.serial
         self.send(id=serial, method=method, params=params)
-        limit = timeout or self.timeout
-        deadline = time.monotonic() + limit
+        limit = self.timeout if timeout is None else timeout
+        deadline = (time.monotonic() + limit) if limit and limit > 0 else None
         cancelled = False
         while True:
             if self.stopped() and not cancelled:
@@ -419,18 +450,29 @@ class Acp:
                     self.send(method='session/cancel', params={'sessionId': self.session})
                     deadline = time.monotonic() + 10
                 else:
-                    raise AcpError('canceled')
-            if time.monotonic() >= deadline:
+                    raise AcpError('canceled', user_message='canceled')
+            if not cancelled and deadline is not None and self.is_busy and self.is_busy():
+                deadline = time.monotonic() + limit
+            if deadline is not None and time.monotonic() >= deadline:
                 if cancelled:
-                    raise AcpError('canceled')
-                raise AcpError(f'{method} timed out after {limit}s without progress' + self.tail())
+                    raise AcpError('canceled', user_message='canceled')
+                if self.session and method == 'session/prompt':
+                    try:
+                        self.send(method='session/cancel', params={'sessionId': self.session})
+                    except AcpError:
+                        pass
+                base = f'{method} timed out after {limit}s without progress'
+                user_msg = (f'{base}; send a message to continue, or raise timeout in ACP plugin settings'
+                            if method == 'session/prompt' else base)
+                raise AcpError(base + self.tail(), user_message=user_msg)
             try:
                 msg = self.inbox.get(timeout=.15)
             except Empty:
                 continue
             if msg is None:
                 self.inbox.put(None)
-                raise AcpError(f'agent exited during {method} (code {self.proc.poll()})' + self.tail())
+                base = f'agent exited during {method} (code {self.proc.poll()})'
+                raise AcpError(base + self.tail(), user_message=base)
             op = msg.get('method')
             if not op:
                 if msg.get('id') == serial:
@@ -440,11 +482,13 @@ class Acp:
                         data = err.get('data')
                         if data:
                             detail += ' ' + (data if isinstance(data, str) else json.dumps(data, ensure_ascii=False))
-                        raise AcpError(f'{method}: {detail}')
+                        safe_detail = _sanitize_user_detail(detail)
+                        raise AcpError(f'{method}: {detail}',
+                                       user_message=f'{method}: {safe_detail}' if safe_detail else f'{method} failed')
                     return msg.get('result') or {}
                 continue
             body = msg.get('params') or {}
-            if not cancelled:
+            if not cancelled and deadline is not None:
                 deadline = time.monotonic() + limit
             if op == 'session/update':
                 if not self.mute and self.on_update and body.get('sessionId') == self.session:
@@ -470,32 +514,34 @@ class Acp:
             'protocolVersion': 1,
             'clientCapabilities': {'fs': {'readTextFile': False, 'writeTextFile': False}, 'terminal': False},
             'clientInfo': {'name': 'ga-harness', 'title': 'GA Harness', 'version': '0'},
-        }, timeout=min(self.timeout, 180))
+        }, timeout=self._control_timeout(180))
         self.caps = result.get('agentCapabilities') or {}
         return result
 
     def open(self, cwd, session_id=None, mcp_servers=None):
         """Resume/load session_id when supported, else create a new session. Returns (result, resumed)."""
         params = {'cwd': cwd, 'mcpServers': list(mcp_servers or [])}
+        ctrl = self._control_timeout(180)
         if session_id:
             try:
                 if 'resume' in (self.caps.get('sessionCapabilities') or {}):
                     self.session = session_id
-                    return self.request('session/resume', {'sessionId': session_id, **params}), True
+                    return self.request('session/resume', {'sessionId': session_id, **params}, timeout=ctrl), True
                 if self.caps.get('loadSession'):
                     self.session, self.mute = session_id, True  # load replays history; don't echo it
                     try:
-                        return self.request('session/load', {'sessionId': session_id, **params}), True
+                        return self.request('session/load', {'sessionId': session_id, **params}, timeout=ctrl), True
                     finally:
                         self.mute = False
             except AcpError as exc:
                 if str(exc) == 'canceled' or self.proc.poll() is not None:
                     raise
             self.session = None
-        result = self.request('session/new', params)
+        result = self.request('session/new', params, timeout=ctrl)
         self.session = result.get('sessionId')
         if not self.session:
-            raise AcpError('session/new returned no sessionId')
+            raise AcpError('session/new returned no sessionId',
+                           user_message='session/new returned no sessionId')
         return result, False
 
     def close(self):
@@ -548,7 +594,10 @@ def apply_choice(client, found, name, value):
     except AcpError as exc:
         if str(exc) == 'canceled':
             raise
-        raise AcpError(f'无法设置{"模型" if name == "model" else "思考强度"} {value}: {exc}')
+        kind = '模型' if name == 'model' else '思考强度'
+        safe = exc.user_message or _sanitize_user_detail(str(exc))
+        raise AcpError(f'无法设置{kind} {value}: {exc}',
+                       user_message=f'无法设置{kind} {value}: {safe}')
 
 
 def effort_label(found, value):
@@ -1256,12 +1305,10 @@ class Turn:
         for tid in list(self.open_tools):
             self.finish_tool(tid, False)
         note = None
-        if error:
-            note = error
-        elif stop_reason and stop_reason != 'end_turn':
+        if not error and stop_reason and stop_reason != 'end_turn':
             note = {'max_tokens': '已达到输出上限', 'max_turn_requests': '已达到单轮请求上限',
                     'refusal': '模型拒绝继续', 'cancelled': '已取消'}.get(stop_reason, stop_reason)
-        if self.turn_has_tools:
+        if self.turn_has_tools and not error:
             # Conductor treats a turn with tool calls as unfinished; end with a tool-free turn.
             self.next_turn(ttft_known=False)
         if note:
@@ -1476,6 +1523,8 @@ class ConductorBridge:
         self.sock.listen(8)
         self.port = self.sock.getsockname()[1]
         self.closed = False
+        self._active_lock = threading.Lock()
+        self.active = 0
         threading.Thread(target=self._accept, daemon=True).start()
 
     def _accept(self):
@@ -1505,7 +1554,13 @@ class ConductorBridge:
                     reply = {'tools': self.impl.tools()}
                 elif msg.get('op') == 'call':
                     args = msg.get('args') if isinstance(msg.get('args'), dict) else {}
-                    ok, text = self.impl.call(str(msg.get('name') or ''), args)
+                    with self._active_lock:
+                        self.active += 1
+                    try:
+                        ok, text = self.impl.call(str(msg.get('name') or ''), args)
+                    finally:
+                        with self._active_lock:
+                            self.active -= 1
                     reply = {'ok': bool(ok), 'text': str(text)}
                 else:
                     reply = {'ok': False, 'text': 'Error: unknown bridge op.'}
@@ -1652,7 +1707,7 @@ def direct_request(ctx, config, request, nxt):
     key = binding['agent']
     spec = agents(config).get(key)
     if spec is None:
-        raise RuntimeError(f'ACP agent {key!r} is not configured')
+        raise WorkerUserError(f"ACP agent '{key}' is not configured.", preserve_state=True)
     cwd = ctx.get('run.context').get('workspace') or os.getcwd()
     model, effort = binding.get('model') or '', binding.get('effort') or ''
     if mention:
@@ -1667,8 +1722,9 @@ def direct_request(ctx, config, request, nxt):
     display = {'model': f'acp:{key}' + (f':{model}' if model else ''), 'reasoning_effort': effort or None}
     ctx.emit('assistant.metadata', display)
     turn.start()
-    timeout = max(1, min(int(config.get('timeout') or 600), 3600))
-    error, stop_reason, usage = None, None, None
+    raw_timeout = config.get('timeout')
+    timeout = 1800 if raw_timeout in (None, '') else max(0, min(int(raw_timeout), 14400))
+    error, user_error, stop_reason, usage = None, None, None, None
     client = server = None
     try:
         conductor = conductor_of(ctx)
@@ -1692,7 +1748,8 @@ def direct_request(ctx, config, request, nxt):
                     server = ConductorBridge(adapter)
                     bridged_plugin_names = _schema_tool_names(bridged_schemas)
         client = Acp(spec, cwd, timeout=timeout, stopped=bridge.cancelled.is_set,
-                     on_update=turn.update, permission=config.get('permission') or 'allow')
+                     on_update=turn.update, permission=config.get('permission') or 'allow',
+                     is_busy=lambda: bool(server and server.active > 0))
         client.initialize()
         root = ga_root()
         ga_on = bool(config.get('ga_tools', True) and root is not None and (root / 'ga.py').is_file())
@@ -1753,6 +1810,9 @@ def direct_request(ctx, config, request, nxt):
                 pass
     except (OSError, ValueError, AcpError) as exc:
         error = str(exc)
+        detail = (exc.user_message if isinstance(exc, AcpError) and exc.user_message
+                  else _sanitize_user_detail(error) or type(exc).__name__)
+        user_error = f'[{label}] {detail}'
     finally:
         if client:
             client.close()
@@ -1760,7 +1820,8 @@ def direct_request(ctx, config, request, nxt):
             server.close()
     reply = turn.finish(stop_reason, usage, error)
     if error:
-        raise RuntimeError(f'{spec["name"]}: {error}')
+        logging.getLogger('gah.acp').warning('%s failed: %s', label, error)
+        raise WorkerUserError(user_error)
     return reply
 
 
