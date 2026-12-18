@@ -3,7 +3,10 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fs,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 use tauri::{
     AppHandle, LogicalSize, Manager, PhysicalPosition, UserAttentionType, WebviewUrl,
@@ -55,6 +58,7 @@ pub struct Windows {
     lifecycle: Mutex<()>,
     entries: Mutex<BTreeMap<String, Entry>>,
     position_write: Mutex<()>,
+    main_web_focused: AtomicBool,
 }
 
 fn valid_id(s: &str) -> bool {
@@ -163,7 +167,7 @@ fn create(app: &AppHandle, spec: &Spec) -> Result<WebviewWindow, String> {
         .visible(false)
         .focused(false)
         .focusable(spec.focusable)
-        .initialization_script(bridge::script())
+        .initialization_script(bridge::script(false))
         .disable_drag_drop_handler()
         .on_navigation(move |url| *url == allowed)
         .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny);
@@ -318,12 +322,57 @@ fn entry(window: &WebviewWindow) -> Option<Entry> {
         .cloned()
 }
 
+#[cfg(windows)]
+fn hwnd_is_foreground(window: &WebviewWindow) -> bool {
+    use std::ffi::c_void;
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetForegroundWindow() -> *mut c_void;
+    }
+    window
+        .hwnd()
+        .ok()
+        .is_some_and(|hwnd| unsafe { GetForegroundWindow() } as usize == hwnd.0 as usize)
+}
+
+fn main_is_focused(app: &AppHandle) -> bool {
+    let Some(window) = app.get_webview_window("main") else {
+        return false;
+    };
+    if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
+        return false;
+    }
+    // On Windows, WebView2 is a child HWND that takes keyboard focus from the host frame, so
+    // tao's WM_KILLFOCUS leaves window.is_focused() false even while the user works in main.
+    #[cfg(windows)]
+    {
+        hwnd_is_foreground(&window)
+    }
+    #[cfg(not(windows))]
+    {
+        window.is_focused().unwrap_or(false)
+            || app
+                .state::<Windows>()
+                .main_web_focused
+                .load(Ordering::Acquire)
+    }
+}
+
+pub fn set_main_web_focused(app: &AppHandle, focused: bool) {
+    app.state::<Windows>()
+        .main_web_focused
+        .store(focused, Ordering::Release);
+    if focused {
+        if let Some(main) = app.get_webview_window("main") {
+            let _ = main.request_user_attention(None);
+        }
+    }
+    emit_all(app);
+}
+
 fn emit_state(window: &WebviewWindow, entry: &Entry) {
     let app = window.app_handle();
-    let focused = app
-        .get_webview_window("main")
-        .and_then(|w| w.is_focused().ok())
-        .unwrap_or(false);
+    let focused = main_is_focused(app);
     let spec = &entry.spec;
     bridge::emit(
         window,
@@ -543,7 +592,7 @@ pub fn dispatch(window: &WebviewWindow, action: &str, payload: Value) -> Result<
         }
         "plugin:flash" => {
             if let Some(main) = app.get_webview_window("main") {
-                let on = payload.as_bool().unwrap_or(true) && !main.is_focused().unwrap_or(false);
+                let on = payload.as_bool().unwrap_or(true) && !main_is_focused(app);
                 main.request_user_attention(on.then_some(UserAttentionType::Informational))
                     .map_err(|e| e.to_string())?;
             }

@@ -187,6 +187,18 @@ def test_session_select_broadcasts_lightweight_event_not_full_snapshot(tmp_path)
             assert isinstance(payload["sessions"], list) and len(payload["sessions"]) == 2
             assert "messages" not in payload
 
+            # Mark unread/read also broadcast lightweight session metadata without full messages.
+            code, _ = _req(base + "api/sessions", {"action": "unread", "id": first})
+            assert code == 200
+            kind_u, payload_u = _read_event(sse)
+            assert kind_u == b"event: session.selected" and "messages" not in payload_u
+            assert {s["id"]: s["unread"] for s in payload_u["sessions"]}[first] is True
+            code, _ = _req(base + "api/sessions", {"action": "read", "id": first})
+            assert code == 200
+            kind_r, payload_r = _read_event(sse)
+            assert kind_r == b"event: session.selected" and "messages" not in payload_r
+            assert {s["id"]: s["unread"] for s in payload_r["sessions"]}[first] is False
+
             # Non-select actions still broadcast a full snapshot.
             assert _req(base + "api/sessions", {"action": "rename", "id": first, "title": "renamed"})[0] == 200
             kind2, payload2 = _read_event(sse)

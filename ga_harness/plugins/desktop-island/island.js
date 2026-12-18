@@ -85,7 +85,9 @@
     clearTimeout(refreshTimer);
     refreshTimer = setTimeout(async () => {
       try {
-        const res = await fetch('/api/state', { cache: 'no-store' });
+        // Keep following the main window's active chat instead of snapping back to meta['current'].
+        const headers = currentSession && sessions.has(currentSession) ? { 'X-GAH-Session': currentSession } : {};
+        const res = await fetch('/api/state', { cache: 'no-store', headers });
         if (res.ok) onSnapshot(await res.json());
       } catch { /* backend restarting */ }
     }, delay);
@@ -358,6 +360,7 @@
     const sid = item && item.dataset.session;
     // Switching chats can be refused while a run is busy; the main window still opens.
     if (sid && sid !== currentSession) await post('/api/sessions', { action: 'select', id: sid });
+    else if (sid && item.classList.contains('status-unread')) await post('/api/sessions', { action: 'read', id: sid });
     if (bridge) bridge.openMain();
   });
   root.addEventListener('pointercancel', () => { if (drag && bridge) bridge.drag('end', 0, 0); drag = null; });

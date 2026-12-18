@@ -397,3 +397,64 @@ test('session.selected refreshes in non-parallel mode unless already switching t
   assert.equal(store.getSnapshot().state.session_id, 'c');
   off();
 });
+
+test('marks the open chat read immediately when focused on run.finished and on focus return when blurred', async () => {
+  let focused = true;
+  const winListeners = new Map();
+  globalThis.window = {
+    setTimeout, setInterval,
+    addEventListener(type, fn) { winListeners.set(type, fn); },
+    removeEventListener(type) { winListeners.delete(type); },
+  };
+  globalThis.document = {
+    visibilityState: 'visible',
+    hasFocus: () => focused,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const { store, source, off } = connect();
+  store.setState(state('a', {
+    running: true, run_id: 'r1',
+    runs: [{ id: 'r1', session_id: 'a', status: 'running', seq: 1 }],
+    sessions: [{ id: 'a', title: 'A', unread: false }, { id: 'b', title: 'B', unread: false }],
+  }));
+
+  // Focused on chat a: finishing r1 immediately marks a read.
+  source.emit('run.finished', {
+    run_id: 'r1', session_id: 'a', seq: 2,
+    run: { id: 'r1', session_id: 'a', status: 'done', seq: 2 },
+  });
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, '/api/sessions');
+  assert.deepEqual(JSON.parse(requests[0].options.body), { action: 'read', id: 'a' });
+  await answer(0, state('a', { sessions: [{ id: 'a', title: 'A', unread: false }, { id: 'b', title: 'B', unread: false }] }));
+
+  // Foreign chat finishing must not be marked read.
+  source.emit('run.finished', {
+    run_id: 'r-other', session_id: 'b', seq: 2,
+    run: { id: 'r-other', session_id: 'b', status: 'done', seq: 2 },
+  });
+  assert.equal(requests.length, 1);
+
+  // Unfocused when r2 finishes in chat a: wait until focus returns, then mark read.
+  focused = false;
+  store.setState(state('a', {
+    running: true, run_id: 'r2',
+    runs: [{ id: 'r2', session_id: 'a', status: 'running', seq: 1 }],
+    sessions: [{ id: 'a', title: 'A', unread: false }, { id: 'b', title: 'B', unread: true }],
+  }));
+  source.emit('run.finished', {
+    run_id: 'r2', session_id: 'a', seq: 2,
+    run: { id: 'r2', session_id: 'a', status: 'done', seq: 2 },
+  });
+  assert.equal(requests.length, 1);
+
+  focused = true;
+  winListeners.get('focus')?.();
+  assert.equal(requests.length, 2);
+  assert.deepEqual(JSON.parse(requests[1].options.body), { action: 'read', id: 'a' });
+  await answer(1, state('a', { sessions: [{ id: 'a', title: 'A', unread: false }, { id: 'b', title: 'B', unread: true }] }));
+  assert.equal(store.getSnapshot().state.sessions[0].unread, false);
+  assert.equal(store.getSnapshot().state.sessions[1].unread, true);
+  off();
+});

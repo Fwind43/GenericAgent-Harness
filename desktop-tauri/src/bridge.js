@@ -95,4 +95,14 @@
     if (navigator.clipboard?.writeText) navigator.clipboard.writeText(text).catch(fallback);
     else fallback();
   });
+  // WebView2 takes keyboard focus from its Win32 host frame, so tao may skip WindowEvent::Focused.
+  // Notify the shell whenever the main document gains/loses focus or visibility.
+  if (__GAH_MAIN__) {
+    const syncFocus = () => send('focus', !document.hidden && document.hasFocus());
+    window.addEventListener('focus', syncFocus);
+    window.addEventListener('blur', syncFocus);
+    document.addEventListener('visibilitychange', syncFocus);
+    window.addEventListener('DOMContentLoaded', syncFocus, { once: true });
+    syncFocus();
+  }
 })();

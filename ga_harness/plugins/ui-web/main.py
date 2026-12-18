@@ -981,7 +981,7 @@ class WebFrontend:
                 return 409, {"error": str(e)}
             except Exception:
                 return 503, {"error": "session storage failed; current conversation was kept"}
-            if body.get("action") == "select":
+            if body.get("action") in ("select", "read", "unread", "read_all"):
                 # The caller already receives the full snapshot in the HTTP reply. Broadcast only
                 # lightweight session metadata over SSE so the same multi-hundred-KiB snapshot is
                 # neither sent twice nor pushed into the replay backlog.

@@ -91,9 +91,11 @@ fn startup_status(
 
 fn show_main(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
         let _ = window.unminimize();
+        let _ = window.show();
         let _ = window.set_focus();
+        let _ = window.request_user_attention(None);
+        windows::emit_all(app);
     }
 }
 
@@ -508,7 +510,7 @@ fn main() {
                     .inner_size(1280.0, 860.0)
                     .min_inner_size(640.0, 480.0)
                     .visible(!std::env::args().any(|arg| arg == "--autostart"))
-                    .initialization_script(bridge::script())
+                    .initialization_script(bridge::script(true))
                     // Let files dropped from the OS reach the page as HTML5 drag events
                     // (chat attachments); Tauri's native handler would swallow them.
                     .disable_drag_drop_handler()
@@ -551,16 +553,24 @@ fn main() {
                     .build()?;
             let close_state = state.clone();
             let close_window = window.clone();
-            window.on_window_event(move |event| {
-                if matches!(event, WindowEvent::Focused(_)) {
+            window.on_window_event(move |event| match event {
+                WindowEvent::Focused(focused) => {
+                    if *focused {
+                        let _ = close_window.request_user_attention(None);
+                    }
                     windows::emit_all(close_window.app_handle());
                 }
-                if let WindowEvent::CloseRequested { api, .. } = event {
+                WindowEvent::Resized(size) if size.width == 0 && size.height == 0 => {
+                    windows::set_main_web_focused(close_window.app_handle(), false);
+                }
+                WindowEvent::CloseRequested { api, .. } => {
                     if !close_state.quitting.load(Ordering::Acquire) {
                         api.prevent_close();
                         let _ = close_window.hide();
+                        windows::set_main_web_focused(close_window.app_handle(), false);
                     }
                 }
+                _ => {}
             });
             // WebView2 may still report about:blank before its initial navigation commits.
             let startup_url = tauri::Url::parse(if cfg!(windows) {

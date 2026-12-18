@@ -909,10 +909,19 @@ class Sessions:
             state_json = encoded[1] if encoded else json.dumps(state, ensure_ascii=False, allow_nan=False)
         # If a background write shares a tick with the last read (or the clock moved
         # back), use the same unread marker as the explicit 'unread' action.
-        db.execute("UPDATE sessions SET title=COALESCE(?,title),updated=?,state=?,"
-                   "read_at=CASE WHEN id=(SELECT value FROM meta WHERE key='current') THEN ? "
-                   "WHEN read_at>=? THEN 0 ELSE read_at END WHERE id=?",
-                   (title, now, state_json, now, now, current["id"]))
+        if self.parallel:
+            # In parallel mode meta['current'] is only the default for unbound clients; a
+            # request bound to this chat (e.g. starting a user run) reads as it writes, while
+            # background worker writes leave the chat unread until a focused viewer reads it.
+            viewed = getattr(self._viewer, "sid", None) == current["id"]
+            db.execute("UPDATE sessions SET title=COALESCE(?,title),updated=?,state=?,"
+                       "read_at=CASE WHEN ? THEN ? WHEN read_at>=? THEN 0 ELSE read_at END WHERE id=?",
+                       (title, now, state_json, 1 if viewed else 0, now, now, current["id"]))
+        else:
+            db.execute("UPDATE sessions SET title=COALESCE(?,title),updated=?,state=?,"
+                       "read_at=CASE WHEN id=(SELECT value FROM meta WHERE key='current') THEN ? "
+                       "WHEN read_at>=? THEN 0 ELSE read_at END WHERE id=?",
+                       (title, now, state_json, now, now, current["id"]))
         self._store_messages(db, current["id"], bodies, digests, heads=heads, messages=messages)
 
     def save(self, messages):
@@ -1071,10 +1080,13 @@ class Sessions:
                 elif action in ("pin", "unpin"):
                     # Pinning never changes selection or the transcript's updated time.
                     db.execute("UPDATE sessions SET pinned=? WHERE id=?", (time.time() if action == "pin" else 0, sid))
-                elif action in ("read", "unread"):
+                elif action == "read":
+                    # Never changes selection; ensure read_at catches up to updated even within one clock tick.
+                    db.execute("UPDATE sessions SET read_at=MAX(read_at,updated,?) WHERE id=?",
+                               (time.time(), sid))
+                elif action == "unread":
                     # Never changes selection; "unread" holds until the chat is opened or written while open.
-                    db.execute("UPDATE sessions SET read_at=? WHERE id=?",
-                               (time.time() if action == "read" else 0, sid))
+                    db.execute("UPDATE sessions SET read_at=0 WHERE id=?", (sid,))
                 elif action == "delete":
                     db.executemany("UPDATE sessions SET deleted=1 WHERE id=?", [(gone,) for gone in (sid, *extra)])
                     # Another client may delete the host-wide selection without showing it;

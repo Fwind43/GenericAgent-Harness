@@ -236,6 +236,35 @@ def test_page_navigation_keeps_default_and_host_history_isolated(tmp_path):
     assert raw.history == ["host history"]
 
 
+def test_parallel_unread_tracking_and_read_action(tmp_path, monkeypatch):
+    monkeypatch.setattr(time, "time", lambda: 1_700_000_000.0)
+    store = Sessions(agent(), tmp_path / "sessions.db")
+    store.parallel = True
+    default = store.current()["id"]
+    store.view(default)
+    other = store.change("new")["id"]
+    unread = lambda: {r["id"]: r["unread"] for r in store.listing()}
+    assert unread() == {default: False, other: False}
+
+    # A request bound to the chat (e.g. user starting a run) keeps it read.
+    store.view(other)
+    store.save_for(other, [{"role": "user", "text": "start"}], {})
+    assert unread() == {default: False, other: False}
+
+    # Background worker writes (unbound thread) mark either chat unread regardless of meta['current'].
+    store.view(None)
+    store.save_for(other, [{"role": "user", "text": "start"}, {"role": "assistant", "text": "done"}], {})
+    store.save_for(default, [{"role": "assistant", "text": "bg"}], {})
+    assert unread() == {default: True, other: True}
+
+    # Explicit 'read' catches up within the same wall-clock tick without moving default or selection.
+    store.view(other)
+    store.change("read", other)
+    assert unread() == {default: True, other: False}
+    store.view(None)
+    assert store.current()["id"] == default
+
+
 def test_light_reads_use_covering_index(tmp_path, monkeypatch):
     store = Sessions(agent(), tmp_path / "sessions.db")
     sid = store.current()["id"]

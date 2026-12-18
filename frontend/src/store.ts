@@ -58,6 +58,8 @@ export class HostStore {
   private refreshFlight?: { view: string; promise: Promise<void>; again: boolean };
   private refreshTimer: ReturnType<typeof setTimeout> | undefined;
   private resyncing = false;
+  private pendingRead = new Set<string>();
+  private readFlight?: string;
   // Id of the last SSE event applied. A reopened stream sends it so the server replays just the
   // missed events ("resume") instead of a full snapshot, while its backlog still covers it.
   // Cleared when state is reloaded over HTTP: replaying appended chunks onto it would duplicate.
@@ -132,8 +134,35 @@ export class HostStore {
         : (sameSession && merged.findIndex(m => !m) >= 0 ? (history_stats ?? prev.history_stats) : undefined);
       state = { ...rest, history_stats: keepHistory, messages: merged };
     }
+    if (state.session_id && prev.session_id !== state.session_id) this.pendingRead.delete(state.session_id);
     this.update({ state });
+    if (this.source && this.isPageFocused()) this.markCurrentRead();
   };
+  private isPageFocused(): boolean {
+    if (typeof document === 'undefined' || document.visibilityState === 'hidden') return false;
+    return typeof document.hasFocus === 'function' ? document.hasFocus() : false;
+  }
+  private markRead(sid: string) {
+    if (!sid || !this.source || this.readFlight === sid) return;
+    this.pendingRead.delete(sid);
+    this.readFlight = sid;
+    request<HostState>('/api/sessions', { action: 'read', id: sid }).then(next => {
+      if (Array.isArray(next?.sessions)) {
+        const cur = this.snapshot.state;
+        this.update({ state: { ...cur, sessions: next.sessions } });
+      }
+    }, () => {}).finally(() => {
+      if (this.readFlight === sid) this.readFlight = undefined;
+      if (this.isPageFocused()) this.markCurrentRead();
+    });
+  }
+  private markCurrentRead() {
+    const state = this.snapshot.state;
+    const sid = state.session_id;
+    if (!sid || !this.source || this.readFlight === sid) return;
+    const unread = this.pendingRead.has(sid) || !!state.sessions?.some(s => s.id === sid && s.unread);
+    if (unread) this.markRead(sid);
+  }
   // The latest navigation owns the indicator; an older request's cleanup cannot dismiss it.
   private sessionSwitchToken?: symbol;
   beginSessionSwitch = (target: NonNullable<HostSnapshot['switchingSession']>) => {
@@ -209,6 +238,10 @@ export class HostStore {
     }
     this.update({ state: next }, kind === 'run.event');
     this.emit(kind, event);
+    if (current && kind === 'run.finished' && event.session_id) {
+      if (this.isPageFocused()) this.markRead(event.session_id);
+      else this.pendingRead.add(event.session_id);
+    }
   }
   /** Replace state with the server snapshot, then replay events received meanwhile. */
   private resync(kind: string, event: RunEvent) {
@@ -272,8 +305,13 @@ export class HostStore {
         this.notice(T('登录已失效，请重新打开带 token 的入口链接。', 'Session expired. Reopen the access link with the token.'));
       }, () => {}).finally(() => { if (probe === current) probe = undefined; });
     };
+    const onFocus = () => {
+      if (stopped || unauthorized || !this.isPageFocused()) return;
+      this.markCurrentRead();
+    };
     const wake = () => {
       if (stopped || unauthorized || document.visibilityState === 'hidden') return;
+      onFocus();
       const es = this.source;
       if (!es || es.readyState === EventSource.CLOSED || Date.now() - seen > STALE_MS) { delay = 1000; es?.close(); reopen(0); }
       else if (this.snapshot.state.running || Date.now() - seen > 15000) { this.refresh().catch(() => {}); }
@@ -371,10 +409,12 @@ export class HostStore {
     };
     open();
     window.addEventListener('online', wake);
+    window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', wake);
     return () => {
       stopped = true; probe?.abort(); clearTimeout(retry); clearInterval(watchdog);
       window.removeEventListener('online', wake);
+      window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', wake);
       this.source?.close(); this.source = null;
       clearTimeout(this.flushTimer); this.flushTimer = undefined;

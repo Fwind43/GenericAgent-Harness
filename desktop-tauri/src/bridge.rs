@@ -15,7 +15,7 @@ use tauri_plugin_autostart::ManagerExt as AutostartExt;
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
-pub fn script() -> String {
+pub fn script(is_main: bool) -> String {
     let platform = if cfg!(windows) {
         "win32"
     } else if cfg!(target_os = "macos") {
@@ -23,7 +23,9 @@ pub fn script() -> String {
     } else {
         "linux"
     };
-    include_str!("bridge.js").replace("__GAH_PLATFORM__", platform)
+    include_str!("bridge.js")
+        .replace("__GAH_PLATFORM__", platform)
+        .replace("__GAH_MAIN__", if is_main { "true" } else { "false" })
 }
 
 fn folder(
@@ -176,6 +178,10 @@ fn dispatch(window: WebviewWindow, action: &str, payload: Value) -> Result<Value
     match action {
         "migration:ready" => {
             crate::migration::confirm_ready(app).map_err(|e| e.to_string())?;
+            Ok(Value::Null)
+        }
+        "focus" => {
+            crate::windows::set_main_web_focused(app, payload.as_bool().unwrap_or(false));
             Ok(Value::Null)
         }
         "fileMenu" => {
