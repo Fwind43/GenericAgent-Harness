@@ -91,6 +91,7 @@ export class HostStore {
   }
   // Page requests must not cross a switch, rewind, or replacement of the transcript.
   private historyVersion = 0;
+  get historyRevision() { return this.historyVersion; }
   private mergePage(messages: Message[], start = 0, sameSession = true) {
     const prev = this.snapshot.state.messages;
     const reusable = sameSession && start + messages.length >= prev.length && start <= prev.length

@@ -1496,3 +1496,93 @@ def test_acp_agy_message_and_session_stats_render_accurately(output_app, browser
         assert not errors, errors
     finally:
         page.close()
+
+
+def test_swarm_sidebar_switch_reconnect_and_odd_tail_backfill(output_app, browser):
+    """Switching via web-sessions (beginSessionSwitch -> setState -> endSwitch), non-reusable
+    reconnect snapshots, and odd-tail assistant boundaries must never strand a Swarm boss chat blank."""
+    from urllib.parse import parse_qs, urlsplit
+
+    fe, _, base = output_app
+    first_sid = fe.sessions.current(light=True)["id"]
+    fe.sessions.save([
+        {"role": "user", "status": "done", "text": "Plain chat hello"},
+        {"role": "assistant", "status": "done", "text": "Plain chat reply", "turns": [
+            {"turn": 1, "status": "done", "reply": "Plain chat reply", "tools": []}]},
+    ])
+
+    def silent_wake(n):
+        return [
+            {"role": "user", "status": "done", "source": "swarm",
+             "text": f"[Swarm] 1 new message(s)\n#1 From worker: step {n}\nHandle this update now."},
+            {"role": "assistant", "status": "done", "text": f"internal note {n}", "turns": [
+                {"turn": 1, "status": "done", "reply": f"internal note {n}", "tools": [
+                    {"id": f"{n}.0", "name": "swarm_send", "args": {"to": "worker", "text": "go"},
+                     "status": "done", "ok": True, "data": "ok"}]}]},
+        ]
+
+    # Create a second session (Swarm boss) with an odd message count at the tail so the tail
+    # starts on a silent background assistant reply whose [Swarm] wake user sits at low - 1.
+    swarm_row = fe.sessions.change("new", title="Swarm Boss Chat")
+    swarm_sid = swarm_row["id"]
+    swarm_msgs = [
+        {"role": "user", "status": "done", "text": "Boss goal"},
+        {"role": "assistant", "status": "done", "text": "Visible milestone report", "turns": [
+            {"turn": 1, "status": "done", "reply": "", "tools": [
+                {"id": "rep.0", "name": "swarm_report", "args": {"text": "Visible milestone report"},
+                 "status": "done", "ok": True, "data": "sent"}]}]},
+        # Extra visible user message makes total count odd (2 + 1 + 40 = 43 -> tail starts at 31, an assistant msg).
+        {"role": "user", "status": "done", "text": "Keep going"},
+    ]
+    for i in range(20):
+        swarm_msgs.extend(silent_wake(i))
+    fe.sessions.save(swarm_msgs)
+
+    # Start on the plain session so the test must actually switch via the sidebar (web-sessions).
+    fe.sessions.change("select", first_sid)
+    fe.messages = fe.sessions.get(first_sid)["messages"]
+
+    def swarm_snapshot(data, nxt):
+        data["swarm"] = {"enabled": [swarm_sid]}
+        return nxt(data)
+
+    off_hook = fe.ctx.on("web.snapshot", swarm_snapshot)
+    page = browser.new_page(locale="zh-CN", viewport={"width": 1100, "height": 640})
+    page.set_default_timeout(8000)
+    reqs, errors = [], []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    page.on("request", lambda r: reqs.append((int(parse_qs(urlsplit(r.url).query)["start"][0]),
+                                              int(parse_qs(urlsplit(r.url).query)["end"][0])))
+            if urlsplit(r.url).path == "/api/messages" else None)
+    try:
+        page.goto(base)
+        msgs = page.locator("#scroll .msg")
+        pw.expect(msgs).to_have_count(2)
+        pw.expect(msgs.nth(0)).to_contain_text("Plain chat hello")
+
+        # Click the Swarm boss session in the sidebar (exercises beginSessionSwitch -> setState -> endSwitch).
+        reqs.clear()
+        page.locator(".gah-sess-open", has_text="Swarm Boss Chat").click()
+        # Must NOT stay blank with only "显示更早的 12 条消息", and must NOT leak the odd-boundary internal note.
+        pw.expect(msgs).to_have_count(3)
+        pw.expect(msgs.nth(0)).to_contain_text("Boss goal")
+        pw.expect(msgs.nth(1)).to_contain_text("Visible milestone report")
+        pw.expect(msgs.nth(2)).to_contain_text("Keep going")
+        assert "internal note" not in page.locator("#thread").inner_text()
+
+        # Simulate a non-reusable reconnect snapshot after 20+ new silent wake-up turns arrive while away.
+        reqs.clear()
+        for i in range(20, 40):
+            swarm_msgs.extend(silent_wake(i))
+        fe.sessions.save(swarm_msgs)
+        fe.messages = swarm_msgs
+        fe.broadcast("snapshot", fe.snapshot())
+        pw.expect(msgs).to_have_count(3)
+        pw.expect(msgs.nth(1)).to_contain_text("Visible milestone report")
+        pw.expect(msgs.nth(2)).to_contain_text("Keep going")
+        # Exponential backfill from the new tail must not degenerate into a many-page hole waterfall.
+        assert 1 <= len(reqs) <= 4, reqs
+        assert not errors, errors
+    finally:
+        page.close()
+        off_hook()

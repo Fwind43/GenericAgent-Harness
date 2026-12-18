@@ -273,6 +273,12 @@ class Sessions:
                        " msg_count INTEGER NOT NULL, last_digest BLOB NOT NULL, stats TEXT NOT NULL) WITHOUT ROWID")
             db.execute("CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, title TEXT NOT NULL, updated REAL NOT NULL, messages TEXT NOT NULL, state TEXT NOT NULL, deleted INTEGER NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            # Bump when message_summary.message_stats semantics change so old cached totals recompute once.
+            stats_ver = db.execute("SELECT value FROM meta WHERE key='stats_version'").fetchone()
+            if not stats_ver or stats_ver[0] != "2":
+                db.execute("DELETE FROM session_stats")
+                db.execute("DELETE FROM session_previews WHERE preview LIKE '%\"model\":\"acp:%'")
+                db.execute("INSERT OR REPLACE INTO meta VALUES('stats_version', '2')")
             columns = {r[1] for r in db.execute("PRAGMA table_info(sessions)")}
             for column in ("workspace", "project_id", "parent_id"):
                 if column not in columns:

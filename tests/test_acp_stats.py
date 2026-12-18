@@ -170,3 +170,49 @@ def test_message_stats_repairs_legacy_acp_agy_message():
     assert stats["output"] == 25890
     assert stats["gen_out"] == 0 and stats["gen_sec"] == 0
     assert stats["usage_seen"] is True
+
+
+def test_sessions_invalidates_stale_acp_stats_cache_on_upgrade(tmp_path):
+    import json
+    import sqlite3
+
+    from ga_harness.message_summary import MessageTail
+    from ga_harness.sessions import Sessions
+    from tests.test_sessions import agent
+
+    db_path = tmp_path / "sessions.sqlite3"
+    s1 = Sessions(agent(), db_path)
+    sid = s1.current()["id"]
+    msgs = []
+    for i in range(8):
+        msgs.append({"role": "user", "status": "done", "text": f"q{i}"})
+        msgs.append({
+            "role": "assistant", "status": "done", "model": "acp:agy:gemini-4-neon", "text": f"a{i}",
+            "turns": [{"turn": 1, "reply": f"a{i}", "tools": [],
+                       "llm": {"seconds": 10.0, "ttft": 2.0},
+                       "usage": {"calls": None, "input": 1000, "output": 100, "cache_read": 9000, "cache_write": 0}}],
+        })
+    s1.save(msgs)
+    s1.close()
+
+    # Simulate a pre-upgrade DB that had cached broken un-normalized stats (>100% cache hit) and no stats_version.
+    with sqlite3.connect(db_path) as db:
+        db.execute("DELETE FROM meta WHERE key='stats_version'")
+        db.execute(
+            "UPDATE session_stats SET stats=? WHERE session_id=?",
+            (json.dumps({"runs": 8, "steps": 8, "llm": 80, "tools": 0, "ttft": 16, "ttft_n": 8,
+                         "gen_out": 800, "gen_sec": 64, "input": 8000, "output": 800, "cached": 72000,
+                         "usage_n": 8, "usage_seen": True}), sid),
+        )
+        db.execute("UPDATE session_previews SET preview=replace(preview, '\"input\":10000', '\"input\":1000')")
+
+    s2 = Sessions(agent(), db_path)
+    try:
+        row = s2.get(sid, tail=MessageTail(4))
+        hs = row["history_stats"]
+        assert hs["cached"] <= hs["input"]
+        assert hs["input"] == 60000  # 6 historical assistant turns * (1000 + 9000)
+        assert hs["cached"] == 54000
+        assert hs["gen_out"] == 0 and hs["gen_sec"] == 0
+    finally:
+        s2.close()
