@@ -211,9 +211,9 @@ def apply(ctx, config):
             item["attachments"] = files
         with lock:
             _items(sid).append(item)
-        # Steering injects text only, so a message with files waits for its own run.
-        if not files and _auto_steer(sid):
-            # Long-lived chats (including Live) may not finish for a long time.
+        # Long-lived chats (Swarm / Conductor / Manager; text-only for GA Live) auto-steer
+        # directly into the running turn so messages (including images/files) never stall in queue.
+        if _auto_steer(sid, has_files=bool(files)):
             # Deliver at the next turn boundary without interrupting a running tool.
             try:
                 steer({"session_id": sid, "id": item["id"]})
@@ -226,10 +226,11 @@ def apply(ctx, config):
         match = ctx.get("global_manager.is_manager")
         return bool(callable(match) and match(sid))
 
-    def _auto_steer(sid):
+    def _auto_steer(sid, *, has_files=False):
         if _manager_chat(sid):
             return True
-        for key in ("conductor.mode", "swarm.mode", "ga-live.mode"):
+        keys = ("conductor.mode", "swarm.mode") if has_files else ("conductor.mode", "swarm.mode", "ga-live.mode")
+        for key in keys:
             mode = ctx.get(key)
             try:
                 if mode is not None and mode.enabled(sid):
@@ -266,13 +267,18 @@ def apply(ctx, config):
             item = _find(sid, body.get("id"))
             if item["state"] != "queued":
                 return
-            if item.get("attachments"):
-                raise RuntimeError("messages with files are sent after the current task, not steered")
             if not run:
                 raise RuntimeError("no running task to steer")
+            atts = list(item.get("attachments") or ())
+            resolved = uploads.resolve(atts) if atts else []
             item["state"], item["run_id"] = "steering", run["id"]
+        payload = {"id": item["id"], "text": item["text"]}
+        if resolved:
+            payload["prompt"] = uploads.task_text(item["text"], resolved)
+            payload["images"] = uploads.image_paths(resolved)
+            payload["attachments"] = atts
         try:
-            ok = runs.push(run["id"], "steer", {"id": item["id"], "text": item["text"]})
+            ok = runs.push(run["id"], "steer", payload)
         except Exception:
             ok = False
         if not ok:

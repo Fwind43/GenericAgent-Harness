@@ -559,6 +559,8 @@ html[data-gah-theme-picker="on"] body.app .gah-head-slot span[data-gah-plugin="w
 .talk-user{display:flex;flex-direction:column;align-items:flex-end;gap:3px;margin:10px 0}
 .talk-user small{font-size:11px;color:var(--muted);text-align:end}
 .talk-user .body{max-width:86%;padding:8px 14px;border-radius:18px 18px 6px 18px;background:var(--user-bg,var(--panel,rgba(127,127,127,.12)));white-space:pre-wrap;word-break:break-word}
+.talk-user-files{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:5px;max-width:86%}
+.talk-user-file{font-size:12px;padding:3px 9px;border-radius:999px;border:1px solid var(--border);background:var(--surface-muted);color:var(--text)}
 .talk-say{margin:8px 0}
 .talk-ask{padding:10px 14px;border-radius:12px;border:1px solid color-mix(in srgb,#d97706 28%,var(--border));background:color-mix(in srgb,#d97706 5%,var(--surface))}
 .talk-ask-label{font-size:11.5px;font-weight:600;color:#b45309;margin-bottom:4px}

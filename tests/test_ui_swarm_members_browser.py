@@ -313,7 +313,7 @@ def test_boss_chat_hides_steering_queue_and_renders_boss_receipt(output_app, bro
         data["swarm"] = _mock_swarm_snapshot(sid)
         data["swarm"]["view"]["questions"] = []
         data["queue"] = [
-            {"id": "q-steer", "text": "知道了吗", "state": "steering"},
+            {"id": "q-steer", "text": "知道了吗", "state": "steering", "attachments": [{"name": "shot.png", "image": True}]},
         ]
         return nxt(data)
 
@@ -344,7 +344,7 @@ def test_boss_chat_hides_steering_queue_and_renders_boss_receipt(output_app, bro
         assert page.locator("#form .gah-sw-top").count() == 0
         bubbles = page.locator("#thread .talk-user").all_inner_texts()
         assert any("已补充说明" in b and "老板已接收" in b for b in bubbles), bubbles
-        assert any("知道了吗" in b and "待老板接收" in b for b in bubbles), bubbles
+        assert any("知道了吗" in b and "shot.png" in b and "待老板接收" in b for b in bubbles), bubbles
         assert not errors, errors
     finally:
         page.close()

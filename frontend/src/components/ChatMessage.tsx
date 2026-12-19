@@ -3,7 +3,7 @@ import { Fragment, createContext, memo, useCallback, useContext, useEffect, useS
 import { request } from '../api';
 import { T } from '../i18n';
 import { host } from '../store';
-import type { Json, Message, MessageNote, ToolCall, Turn, Usage } from '../types';
+import type { Attachment, Json, Message, MessageNote, ToolCall, Turn, Usage } from '../types';
 import { CopyButton, Disclosure, Markdown, format } from './Output';
 import { MessageStats } from './MessageStats';
 import { normalizeUsage } from './SessionStats';
@@ -176,12 +176,18 @@ function MessageTime({ message }: { message: Message }) {
     {display}
   </time>;
 }
+function noteAttachments(note: MessageNote): Attachment[] {
+  const raw = (note.data as { attachments?: unknown } | null)?.attachments;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((a): a is Attachment => !!a && typeof a === 'object' && typeof (a as Attachment).url === 'string');
+}
 function Note({ note }: { note: MessageNote }) {
   const label = note.kind === 'steer' ? T('引导', 'Steer') : note.kind === 'files' ? T('修改的文件', 'Files changed') : note.kind;
   const files = note.kind === 'files' ? filesData(note.data) : null;
   if (files) return <FileChanges data={files} label={label} />;
   if (note.kind === 'steer' && note.text?.startsWith(SWARM_HEAD)) return <SwarmWake text={note.text} steered />;
-  return <div className={'msg-note ' + note.kind}><span className="note-kind">{label}</span><div className="note-body">{note.text}</div></div>;
+  const atts = noteAttachments(note);
+  return <div className={'msg-note ' + note.kind}><span className="note-kind">{label}</span>{!!atts.length && <MessageAttachments items={atts} />}{note.text ? <div className="note-body">{note.text}</div> : null}</div>;
 }
 // Machine-written wake-ups are notices, not user bubbles. Child task objectives also
 // use source: 'conductor', so only known wake-up headers qualify for that source.
@@ -337,11 +343,17 @@ function spokenText(text: string): string {
   // Keep the spoken summary and body, without exposing their leading protocol wrapper.
   return text.replace(/^\s*<summary>([\s\S]*?)<\/summary>\s*/, (_, summary: string) => summary.trim() + '\n\n');
 }
-function SteerBubble({ text, received, swarm = false }: { text: string; received: boolean; swarm?: boolean }) {
+type QueueFile = { name: string; image?: boolean; url?: string; mime?: string; size?: number };
+function SteerBubble({ text, received, swarm = false, attachments }: { text?: string; received: boolean; swarm?: boolean; attachments?: QueueFile[] }) {
   const receipt = swarm
     ? (received ? T('老板已接收', 'Received by boss') : T('待老板接收', 'Awaiting boss receipt'))
     : (received ? T('指挥家已接收', 'Received by conductor') : T('待指挥家接收', 'Awaiting conductor receipt'));
-  return <div className="talk-user"><div className="body">{text}</div>
+  const rich = (attachments ?? []).filter((a): a is Attachment => typeof a.url === 'string' && !!a.url);
+  const plain = rich.length ? [] : (attachments ?? []);
+  return <div className="talk-user">
+    {!!rich.length && <MessageAttachments items={rich} />}
+    {!!plain.length && <div className="talk-user-files">{plain.map((f, i) => <span key={i} className="talk-user-file">{(f.image ? '🖼 ' : '📎 ') + f.name}</span>)}</div>}
+    {text ? <div className="body">{text}</div> : null}
     <small>{receipt}</small>
   </div>;
 }
@@ -366,8 +378,8 @@ function askFate(messages: Message[] | undefined, index: number | null): AskFate
   return 'open';
 }
 function hasUserSteer(m: Message, queue: QueueItem[] | undefined, quietChat: boolean, running: boolean, last: boolean): boolean {
-  if ((m.notes ?? []).some(n => n.kind === 'steer' && !!n.text && !n.text.startsWith(SWARM_HEAD))) return true;
-  if (quietChat && running && last && (queue ?? []).some(q => q.state === 'steering' && !!q.text)) return true;
+  if ((m.notes ?? []).some(n => n.kind === 'steer' && !n.text?.startsWith(SWARM_HEAD) && (!!n.text || noteAttachments(n).length > 0))) return true;
+  if (quietChat && running && last && (queue ?? []).some(q => q.state === 'steering' && (!!q.text || !!q.attachments?.length))) return true;
   return false;
 }
 function liveWorkLabel(turns: Turn[], swarm: boolean): string {
@@ -405,7 +417,7 @@ function hasTalkItems(
   if (m.notes?.length) return true;
   const fin = turns.at(-1);
   if (!effectiveHide && fin && !running && fin.reply?.trim()) return true;
-  if (quietChat && running && last && (queue ?? []).some(q => q.state === 'steering' && !!q.text)) return true;
+  if (quietChat && running && last && (queue ?? []).some(q => q.state === 'steering' && (!!q.text || !!q.attachments?.length))) return true;
   return false;
 }
 function talkItems(m: Message, turns: Turn[], running: boolean, fate: AskFate, hideClosing = false, swarm = false, last = false): TalkItem[] {
@@ -441,9 +453,10 @@ function talkItems(m: Message, turns: Turn[], running: boolean, fate: AskFate, h
   });
   (m.notes ?? []).forEach((note, i) => {
     const at = typeof note.turn === 'number' ? note.turn : Infinity;
-    const user = note.kind === 'steer' && !!note.text && !note.text.startsWith(SWARM_HEAD);
+    const atts = noteAttachments(note);
+    const user = note.kind === 'steer' && !note.text?.startsWith(SWARM_HEAD) && (!!note.text || atts.length > 0);
     items.push({ at, order: 3, key: `note-${i}`, user, node: user
-      ? <SteerBubble text={note.text} received swarm={swarm} /> : <Note note={note} /> });
+      ? <SteerBubble text={note.text} received swarm={swarm} attachments={atts} /> : <Note note={note} /> });
   });
   const fin = turns.at(-1);
   // Stream the closing reply live on user-facing turns (when no tools are attached to the final turn);
@@ -490,7 +503,7 @@ const isSwarmBossChat = () => {
   return !!state.session_id && !!state.swarm?.enabled?.includes(state.session_id);
 };
 const useSwarmBossChat = () => useSyncExternalStore(host.subscribe, isSwarmBossChat, isSwarmBossChat);
-type QueueItem = { id: string; text: string; state?: string };
+type QueueItem = { id: string; text: string; state?: string; attachments?: QueueFile[] };
 /** Run-queue items of the open session (messages sent while a run is busy). */
 const getQueue = () => (host.getSnapshot().state as unknown as { queue?: QueueItem[] }).queue;
 const useQueue = () => useSyncExternalStore(host.subscribe, getQueue, getQueue);
@@ -615,8 +628,8 @@ const MessageView = memo(function MessageView({ message: m, last, foldKey, foldC
   // In a conductor/boss chat a message sent mid-run shows at once; steering it in is background work.
   if (items && quietChat && running && last) (queue ?? []).forEach(q => {
     const received = m.notes?.some(note => note.kind === 'steer' && (note.data as { steer_id?: string } | null)?.steer_id === q.id);
-    if (!received && q.state === 'steering' && q.text) items.push({ at: Infinity, order: 4, key: `queued-${q.id}`, user: true,
-      node: <SteerBubble text={q.text} received={false} swarm={swarmBossChat} /> });
+    if (!received && q.state === 'steering' && (q.text || q.attachments?.length)) items.push({ at: Infinity, order: 4, key: `queued-${q.id}`, user: true,
+      node: <SteerBubble text={q.text} received={false} swarm={swarmBossChat} attachments={q.attachments} /> });
   });
   if (items) items.sort((a, b) => (a.at === b.at ? 0 : a.at - b.at) || a.order - b.order);
   // No bubble until the agent actually says something; the work itself lives in the workbench.

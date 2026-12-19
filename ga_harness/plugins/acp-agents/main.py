@@ -1753,11 +1753,13 @@ def direct_request(ctx, config, request, nxt):
 
     def on_steer(data):
         data = data or {}
-        stext = data.get('text')
-        if not isinstance(stext, str) or not stext.strip():
+        stext = data.get('text') if isinstance(data.get('text'), str) else ''
+        sprompt = data.get('prompt') if isinstance(data.get('prompt'), str) and data.get('prompt').strip() else stext
+        atts = [dict(a) for a in (data.get('attachments') or ()) if isinstance(a, dict)]
+        if not sprompt.strip() and not atts:
             return
         with steer_lock:
-            pending_steers.append({'id': data.get('id'), 'text': stext.strip()})
+            pending_steers.append({'id': data.get('id'), 'text': stext.strip(), 'prompt': sprompt.strip(), 'attachments': atts})
 
     def consume_steers(*, mid_tool=False):
         with steer_lock:
@@ -1769,7 +1771,8 @@ def direct_request(ctx, config, request, nxt):
         turn_no = turn.turn
         notes = [
             {'kind': 'steer', 'text': item['text'],
-             'data': {'steer_id': item['id']},
+             'data': {'steer_id': item['id'],
+                      **({'attachments': item['attachments']} if item.get('attachments') else {})},
              **({'turn': turn_no} if isinstance(turn_no, int) else {})}
             for item in items
         ]
@@ -1777,7 +1780,7 @@ def direct_request(ctx, config, request, nxt):
             bridge.emit('steer.applied', {'ids': ids, 'notes': notes})
         except Exception:
             pass
-        joined = '\n\n'.join(item['text'] for item in items)
+        joined = '\n\n'.join(item.get('prompt') or item['text'] for item in items if (item.get('prompt') or item['text']))
         if mid_tool:
             return (
                 '\n\n[User message arrived mid-turn — prioritize responding to the user promptly]\n'

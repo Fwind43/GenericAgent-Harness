@@ -150,19 +150,26 @@ def test_unknown_attachment_is_rejected(env):
     assert code == 400 and "attachment" in reply["error"]
 
 
-def test_message_with_files_is_not_steered(env):
+def test_message_with_files_can_be_steered_and_carries_payload(env):
     _mod, ctx, _tmp = env
     ctx.runs.active["s1"] = {"id": "r1"}
-    code, reply = ctx.call("add", {"session_id": "s1", "text": "x", "attachments": [_upload("p.png")]})
+    shot = _upload("p.png")
+    code, reply = ctx.call("add", {"session_id": "s1", "text": "x", "attachments": [shot]})
     item_id = reply["item"]["id"]
     code, reply = ctx.call("steer", {"session_id": "s1", "id": item_id})
-    assert code == 409 and ctx.runs.pushed == []
-    # Auto-steer (conductor/manager chats) leaves it queued too.
+    assert code == 200 and len(ctx.runs.pushed) == 1
+    run_id, topic, payload = ctx.runs.pushed[0]
+    assert run_id == "r1" and topic == "steer" and payload["text"] == "x"
+    assert "p.png" in payload["prompt"] and len(payload["images"]) == 1
+    assert payload["attachments"][0]["url"] == shot["url"]
+    # Auto-steer (manager/swarm/conductor) steers messages with images/files immediately too.
     ctx.values["global_manager.is_manager"] = lambda sid: True
-    code, reply = ctx.call("add", {"session_id": "s1", "text": "y", "attachments": [_upload("q.png")]})
-    assert code == 200 and not reply.get("steered") and ctx.runs.pushed == []
+    qshot = _upload("q.png")
+    code, reply = ctx.call("add", {"session_id": "s1", "text": "y", "attachments": [qshot]})
+    assert code == 200 and reply.get("steered") is True and len(ctx.runs.pushed) == 2
+    assert "q.png" in ctx.runs.pushed[1][2]["prompt"] and len(ctx.runs.pushed[1][2]["images"]) == 1
     code, reply = ctx.call("add", {"session_id": "s1", "text": "plain"})
-    assert reply.get("steered") and len(ctx.runs.pushed) == 1
+    assert reply.get("steered") and len(ctx.runs.pushed) == 3
 
 
 def test_files_survive_restart_and_old_db_migrates(env):
@@ -217,10 +224,14 @@ def test_long_running_chat_auto_steers_plain_messages(env, mode):
     snap = ctx.hooks["web.snapshot"]({"session_id": "s1"})
     assert snap["queue"][0]["state"] == "steering"
 
-    # Messages with attachments still wait for their own run.
+    # Swarm auto-steers image+text messages immediately with prompt/images; GA Live keeps attachments queued.
     code, reply = ctx.call("add", {"session_id": "s1", "text": "看图", "attachments": [_upload("x.png")]})
-    assert code == 200 and not reply.get("steered")
-    assert len(ctx.runs.pushed) == 1
+    assert code == 200
+    if mode == "swarm.mode":
+        assert reply.get("steered") is True and len(ctx.runs.pushed) == 2
+        assert "x.png" in ctx.runs.pushed[1][2]["prompt"] and len(ctx.runs.pushed[1][2]["images"]) == 1
+    else:
+        assert not reply.get("steered") and len(ctx.runs.pushed) == 1
 
     # Ordinary sessions still queue plain messages.
     code, reply = ctx.call("add", {"session_id": "s2", "text": "普通排队"})

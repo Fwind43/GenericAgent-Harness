@@ -22,14 +22,33 @@ from types import SimpleNamespace
 PREFIX = "[User message sent while you were working \u2014 take it into account and continue]\n"
 HISTORY_MAX_LEN = 200
 HISTORY_OMIT = " ... "
+VISION_MIMES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
+
+
+def _image_blocks(paths):
+    """Anthropic-style base64 image blocks; llmcore converts them for OpenAI/Responses."""
+    import base64
+    import mimetypes
+    blocks = []
+    for p in paths or ():
+        mime = mimetypes.guess_type(str(p))[0] or "image/png"
+        if mime not in VISION_MIMES:
+            continue
+        try:
+            with open(p, "rb") as f:
+                data = base64.b64encode(f.read()).decode("ascii")
+        except OSError:
+            continue
+        blocks.append({"type": "image", "source": {"type": "base64", "media_type": mime, "data": data}})
+    return blocks
 
 
 def _compose(items):
     # ``raw`` items come from host plugins (e.g. swarm board mentions) that carry
     # their own framing; only plain user messages get the generic prefix.
-    user = [item["text"] for item in items if not item.get("raw")]
+    user = [item.get("prompt") or item["text"] for item in items if not item.get("raw")]
     parts = [PREFIX + "\n\n".join(user)] if user else []
-    parts += [item["text"] for item in items if item.get("raw")]
+    parts += [item.get("prompt") or item["text"] for item in items if item.get("raw")]
     return "\n\n".join(parts)
 
 
@@ -56,7 +75,7 @@ def _record_history(handler, items):
 def apply(ctx, config):
     host = ctx.get("run.host") if ctx.has("run.host") else None
     lock = threading.Lock()
-    state = {"handler": None, "items": [], "entry": None, "pending_history": []}
+    state = {"handler": None, "items": [], "entry": None, "pending_history": [], "pending_images": []}
 
     def emit(name, data):
         if host is not None:
@@ -86,9 +105,14 @@ def apply(ctx, config):
         if notify:
             notify(False)
         state["pending_history"].extend(items)
+        for item in items:
+            if item.get("images"):
+                state["pending_images"].extend(item["images"])
         ids = [item["id"] for item in items]
         # ``turn`` is the GA turn whose end delivered the text; the note belongs after it.
-        notes = [{"kind": "steer", "text": item["text"], "data": {"steer_id": item["id"]},
+        notes = [{"kind": "steer", "text": item["text"],
+                  "data": {"steer_id": item["id"],
+                           **({"attachments": item["attachments"]} if item.get("attachments") else {})},
                   **({"turn": turn} if isinstance(turn, int) else {})}
                  for item in items]
         # ``notes`` asks the host to show the delivered text in the transcript.
@@ -112,14 +136,20 @@ def apply(ctx, config):
 
     def on_steer(data):
         data = data or {}
-        text = data.get("text")
-        if not isinstance(text, str) or not text.strip():
+        text = data.get("text") if isinstance(data.get("text"), str) else ""
+        prompt = data.get("prompt") if isinstance(data.get("prompt"), str) and data.get("prompt").strip() else text
+        images = [str(p) for p in (data.get("images") or ()) if isinstance(p, str) and p]
+        attachments = [dict(a) for a in (data.get("attachments") or ()) if isinstance(a, dict)]
+        if not prompt.strip() and not images and not attachments:
             return
         with lock:
             # Detach before appending so an already-consumed _done_hooks entry
             # only marks the previously queued items as applied, not the new one.
             applied = _take_applied() if _detach(state["handler"]) else None
-            state["items"].append({"id": data.get("id"), "text": text, "raw": bool(data.get("raw"))})
+            state["items"].append({
+                "id": data.get("id"), "text": text, "prompt": prompt,
+                "images": images, "attachments": attachments, "raw": bool(data.get("raw")),
+            })
             extra = _sync()
             # Signal only after enqueueing. Live never owns the text or its
             # delivery receipt. Notify under the queue lock so consumption
@@ -198,12 +228,29 @@ def apply(ctx, config):
             emit("steer.applied", applied)
         return nxt(gactx)
 
+    def llm_before(gactx, nxt):
+        with lock:
+            paths = list(state["pending_images"])
+            state["pending_images"] = []
+        if paths and isinstance(gactx, dict):
+            messages = gactx.get("messages")
+            if isinstance(messages, list) and messages and isinstance(messages[-1], dict) and messages[-1].get("role") == "user":
+                blocks = _image_blocks(paths)
+                if blocks:
+                    content = messages[-1].get("content", "")
+                    if isinstance(content, list):
+                        messages[-1] = {**messages[-1], "content": [*content, *blocks]}
+                    else:
+                        messages[-1] = {**messages[-1], "content": [{"type": "text", "text": str(content or "")}, *blocks]}
+        return nxt(gactx)
+
     def after(gactx, nxt):
         with lock:
             handler = state["handler"]
             applied = _take_applied() if _detach(handler) else None
             pending = state["pending_history"]
             state["pending_history"] = []
+            state["pending_images"] = []
             ids = [item["id"] for item in state["items"]]
             texts = [item["text"] for item in state["items"]]
             state["items"] = []
@@ -216,4 +263,5 @@ def apply(ctx, config):
         return nxt(gactx)
 
     ctx.on("ga.agent_before", before)
+    ctx.on("ga.llm_before", llm_before)
     ctx.on("ga.agent_after", after)

@@ -71,7 +71,6 @@
         const sending = item.state === "sending";
         const failed = item.state === "failed" || item.state === "unused";
         const files = "attachments" in item ? item.attachments || [] : [];
-        const steerable = !files.length;
         return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-queue-item" + (steering ? " steering" : ""), children: [
           /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-queue-body", children: [
             item.text && /* @__PURE__ */ jsxRuntime.jsx("div", { className: failed ? "gah-queue-failed" : "gah-queue-text", title: item.text, children: item.text }),
@@ -79,7 +78,7 @@
           ] }),
           /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-queue-actions", children: [
             sending ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-queue-tag", children: sdk.T("发送中…", "Sending…") }) : failed ? /* @__PURE__ */ jsxRuntime.jsx("span", { role: "alert", className: "gah-queue-tag", children: item.state === "unused" ? sdk.T("任务未接收，可复制重发", "Not consumed; copy to resend") : sdk.T("发送未确认，可复制原文", "Delivery unconfirmed; copy text") }) : steering ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-queue-tag", children: sdk.T("引导中…", "Steering…") }) : /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
-              state.running ? steerable && /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", disabled: busy, title: sdk.T("在当前任务的下一轮注入，不打断运行", "Inject at the next turn without interrupting"), onClick: () => act("steer", { id: item.id }), children: sdk.T("引导", "Steer") }) : /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", disabled: busy, onClick: () => act("send", { id: item.id }), children: sdk.T("发送", "Send") }),
+              state.running ? /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", disabled: busy, title: sdk.T("在当前任务的下一轮注入，不打断运行", "Inject at the next turn without interrupting"), onClick: () => act("steer", { id: item.id }), children: sdk.T("引导", "Steer") }) : /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", disabled: busy, onClick: () => act("send", { id: item.id }), children: sdk.T("发送", "Send") }),
               /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", disabled: busy, onClick: () => item.state === "queued" && edit(item), children: sdk.T("编辑", "Edit") })
             ] }),
             !sending && !steering && /* @__PURE__ */ jsxRuntime.jsx(

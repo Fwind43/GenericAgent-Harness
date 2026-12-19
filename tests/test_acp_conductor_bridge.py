@@ -449,9 +449,14 @@ def test_acp_mid_run_steer_and_warm_followup(acp, monkeypatch, tmp_path):
             if method == "session/prompt":
                 prompts.append(params["prompt"][0]["text"])
                 if len(prompts) == 1:
-                    # Simulate a user steer arriving while the first prompt is running.
+                    # Simulate a user image+text steer arriving while the first prompt is running.
                     for fn in list(listeners.get("steer", ())):
-                        fn({"id": "st-warm", "text": "顺便汇报一下进度"})
+                        fn({
+                            "id": "st-warm",
+                            "text": "顺便看下这张图",
+                            "prompt": "顺便看下这张图\n\n[Attachments: ...]\n- shot.png (image/png, 42 bytes): /tmp/shot.png",
+                            "attachments": [{"name": "shot.png", "image": True, "url": "/api/upload/20261219/shot.png"}],
+                        })
                     self.on_update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "第一轮完成"}})
                     return {"stopReason": "end_turn", "usage": {"inputTokens": 100, "outputTokens": 20}}
                 self.on_update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "进度正常"}})
@@ -465,11 +470,12 @@ def test_acp_mid_run_steer_and_warm_followup(acp, monkeypatch, tmp_path):
     ctx = FakeCtx()
     reply = acp.direct_request(ctx, {"ga_memory": False, "ga_tools": False}, {"query": "初始任务", "source": "user"}, lambda r: "")
     assert len(prompts) == 2
-    assert prompts[1] == "顺便汇报一下进度"
+    assert "顺便看下这张图" in prompts[1] and "/tmp/shot.png" in prompts[1]
     assert reply == "进度正常"
     turn_texts = [d.get("text") for n, d in ctx.events if n == "assistant.text"]
     assert "第一轮完成" in turn_texts and "进度正常" in turn_texts
     applied = [d for n, d in emitted if n == "steer.applied"]
     assert applied and applied[0]["ids"] == ["st-warm"]
+    assert applied[0]["notes"][0]["data"]["attachments"][0]["name"] == "shot.png"
     usage_events = [d for n, d in ctx.events if n == "usage.total"]
     assert usage_events and usage_events[-1]["input"] == 150 and usage_events[-1]["output"] == 35

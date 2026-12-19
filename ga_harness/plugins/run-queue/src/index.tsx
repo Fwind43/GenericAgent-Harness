@@ -82,8 +82,6 @@ function QueueList({ api }: { api: PluginAPI }) {
         const sending = item.state === 'sending';
         const failed = item.state === 'failed' || item.state === 'unused';
         const files = 'attachments' in item ? item.attachments || [] : [];
-        // Steering only injects text into the running turn, so items with files wait for their own run.
-        const steerable = !files.length;
         return (
           <div key={item.id} className={'gah-queue-item' + (steering ? ' steering' : '')}>
             <div className="gah-queue-body">
@@ -99,7 +97,7 @@ function QueueList({ api }: { api: PluginAPI }) {
                   : T('发送未确认，可复制原文', 'Delivery unconfirmed; copy text')}</span>
                 : steering ? <span className="gah-queue-tag">{T('\u5f15\u5bfc\u4e2d\u2026', 'Steering\u2026')}</span> : <>
                 {state.running
-                  ? steerable && <button type="button" disabled={busy} title={T('\u5728\u5f53\u524d\u4efb\u52a1\u7684\u4e0b\u4e00\u8f6e\u6ce8\u5165\uff0c\u4e0d\u6253\u65ad\u8fd0\u884c', 'Inject at the next turn without interrupting')} onClick={() => act('steer', { id: item.id })}>{T('\u5f15\u5bfc', 'Steer')}</button>
+                  ? <button type="button" disabled={busy} title={T('\u5728\u5f53\u524d\u4efb\u52a1\u7684\u4e0b\u4e00\u8f6e\u6ce8\u5165\uff0c\u4e0d\u6253\u65ad\u8fd0\u884c', 'Inject at the next turn without interrupting')} onClick={() => act('steer', { id: item.id })}>{T('\u5f15\u5bfc', 'Steer')}</button>
                   : <button type="button" disabled={busy} onClick={() => act('send', { id: item.id })}>{T('\u53d1\u9001', 'Send')}</button>}
                 <button type="button" disabled={busy} onClick={() => item.state === 'queued' && edit(item)}>{T('\u7f16\u8f91', 'Edit')}</button>
               </>}

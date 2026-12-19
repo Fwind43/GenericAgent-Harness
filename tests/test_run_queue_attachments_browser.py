@@ -149,8 +149,8 @@ def test_running_task_queues_message_with_image(queue_app):
             pw.expect(item).to_have_count(1)
             pw.expect(item.locator(".gah-queue-file")).to_contain_text("red.png")
             pw.expect(item).to_contain_text("看这张图")
-            # Steering only carries text, so a queued message with files offers no steer button.
-            pw.expect(item.get_by_role("button", name="引导")).to_have_count(0)
+            # Queued messages with files can also be steered into the running turn.
+            pw.expect(item.get_by_role("button", name="引导")).to_have_count(1)
             pw.expect(page.locator("#input")).to_have_value("")
             pw.expect(draft).to_have_count(0)
 
