@@ -645,3 +645,62 @@ def test_swarm_multi_question_batch_reply_collapse_and_dismiss(output_app, brows
         assert not errors, errors
     finally:
         page.close()
+
+
+def test_swarm_boss_chat_streams_reply_and_shows_live_status_and_steer_reply(output_app, browser):
+    """Boss chat shows live working status, streams user-facing replies live, and keeps replies to steered wake-ups."""
+    fe, _, base = output_app
+    sid = fe.sessions.current(light=True)["id"]
+    swarm_dir = PLUGINS / "swarm"
+    state = _mock_swarm_snapshot(sid)
+    state["view"]["questions"] = []
+
+    fe.web.register("swarm", script=swarm_dir / "client.js", style=swarm_dir / "client.css", order=37, routes={})
+    fe.ctx.on("web.snapshot", lambda data, nxt: nxt({**data, "swarm": state}))
+
+    # Seed: 1) silent background wake (hidden), 2) background wake with user steer + closing reply (visible!),
+    #       3) active user message with boss running a tool (shows .talk-working).
+    fe.messages = [
+        {"role": "user", "status": "done", "source": "swarm", "text": "[Swarm] 1 new message(s) for boss\n#1 From 下载员: ok"},
+        {"role": "assistant", "status": "done", "text": "", "turns": [
+            {"turn": 1, "status": "done", "reply": "internal quiet note", "tools": []},
+        ]},
+        {"role": "user", "status": "done", "source": "swarm", "text": "[Swarm] 1 new message(s) for boss\n#2 From 剪辑师: ready"},
+        {"role": "assistant", "status": "done", "text": "", "notes": [
+            {"kind": "steer", "turn": 1, "text": "先别发那条视频"},
+        ], "turns": [
+            {"turn": 1, "status": "done", "reply": "好的，已经暂停发布那条视频。", "tools": []},
+        ]},
+        {"role": "user", "status": "done", "text": "现在进度怎么样？"},
+        {"role": "assistant", "status": "running", "text": "", "turns": [
+            {"turn": 1, "status": "running", "reply": "", "tools": [
+                {"id": "t1", "name": "swarm_roster", "args": {}, "status": "running"},
+            ]},
+        ]},
+    ]
+
+    page = browser.new_page(locale="zh-CN", viewport={"width": 1280, "height": 860})
+    errors = []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    try:
+        page.goto(base)
+        page.wait_for_selector("header .gah-sw-chip")
+        thread_text = page.locator("#thread").inner_text()
+        # Silent background wake stays hidden
+        assert "internal quiet note" not in thread_text
+        # Steered background wake preserves BOTH user's steer AND boss's closing reply
+        assert "先别发那条视频" in thread_text
+        assert "好的，已经暂停发布那条视频。" in thread_text
+        # Active user turn shows live working status instead of blank screen
+        pw.expect(page.locator("#thread .talk-working")).to_have_count(1)
+        assert "老板正在执行" in page.locator("#thread .talk-working").inner_text()
+
+        # Once boss starts streaming final tool-free reply, stream it live with cursor!
+        fe.messages[-1]["turns"].append({"turn": 2, "status": "running", "reply": "收到，目前剪辑已完成 80%…", "tools": []})
+        fe.broadcast("snapshot", fe.snapshot())
+        pw.expect(page.locator("#thread .talk-say.cursor")).to_have_count(1)
+        pw.expect(page.locator("#thread .talk-say.cursor")).to_contain_text("收到，目前剪辑已完成 80%")
+        pw.expect(page.locator("#thread .talk-working")).to_have_count(0)
+        assert not errors, errors
+    finally:
+        page.close()

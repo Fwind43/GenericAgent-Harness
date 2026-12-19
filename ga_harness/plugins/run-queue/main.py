@@ -89,6 +89,11 @@ def apply(ctx, config):
                 return None
             return items[0].get("created") or 0
 
+    def has_pending(sid):
+        """True when this session has an unheld user message waiting to run or steer."""
+        with lock:
+            return sid not in held and bool(queues.get(sid))
+
     def _items(sid):
         return queues.setdefault(sid, [])
 
@@ -355,17 +360,29 @@ def apply(ctx, config):
         status = (data.get("run") or {}).get("status") or data.get("status")
         if sid:
             run_id = data.get("run_id") or (data.get("run") or {}).get("id")
+            # A run the user stopped does not pull the next message in automatically.
+            auto = status != "aborted"
             with lock:
                 for i in live_items.get(sid, []):
                     if i["run_id"] == run_id:
                         i["state"] = "unused"
-            # A run the user stopped does not pull the next message in automatically.
-            auto = status != "aborted"
+                items = queues.get(sid, [])
+                if not auto and items:
+                    held.add(sid)
+                elif auto:
+                    held.discard(sid)
+                # Flip unconsumed steers to queued synchronously before _drain starts so
+                # background dispatchers (swarm/conductor) see user priority immediately.
+                for i in items:
+                    if i["state"] == "steering":
+                        i["state"] = "queued"
+                        i.pop("run_id", None)
             # Off the monitor thread: submit starts a new run and emits events.
             threading.Thread(target=_drain, args=(sid, auto), name="run-queue-drain", daemon=True).start()
         return nxt(data) if nxt else None
 
     ctx.provide("run_queue.peek", peek)
+    ctx.provide("run_queue.has_pending", has_pending)
     if runs is not None:
         ctx.scope.add(runs.register_worker_plugin("ga-steer"))
     ctx.on("web.snapshot", snapshot)

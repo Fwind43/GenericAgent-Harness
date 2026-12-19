@@ -1320,3 +1320,31 @@ def test_legacy_shared_swarm_dir_migrates_per_team_without_cross_contamination(t
     finally:
         ctx.close()
         sessions.close()
+
+
+def test_boss_background_wake_yields_to_waiting_user_message(env):
+    """Background [Swarm] boss wakes must yield when the user has a waiting message in run-queue."""
+    rpc = env.rpc
+    boss_id = env.boss_id
+    env.ctx.get("swarm.mode").toggle(boss_id, True)
+    rpc({"op": "hire", "session_id": boss_id, "name": "worker", "role": "Worker", "sop": "Work"})
+
+    waiting = {"flag": True}
+    env.ctx.provide("run_queue.has_pending", lambda sid: waiting["flag"] and sid == boss_id)
+
+    # Employee sends an update to boss while user has a waiting message
+    rpc({"op": "send", "session_id": boss_id, "to": "worker", "message": "go"})
+    assert _wait_until(lambda: len(env.runs.started) == 1)
+    worker_sid = env.runs.started[0]["session_id"]
+    rpc({"op": "send", "session_id": worker_sid, "to": "boss", "message": "background status"})
+
+    # Boss must NOT be woken by background swarm inbox while user message is pending
+    time.sleep(0.15)
+    assert not any(r["session_id"] == boss_id for r in env.runs.started)
+
+    # Once user message finishes / queue clears, boss wakes normally with the queued update
+    waiting["flag"] = False
+    env.ctx.emit("run.finished", {"session_id": boss_id, "run_id": "user-run", "run": {"id": "user-run", "status": "done"}})
+    assert _wait_until(lambda: any(r["session_id"] == boss_id for r in env.runs.started))
+    boss_run = next(r for r in env.runs.started if r["session_id"] == boss_id)
+    assert "background status" in boss_run["text"]

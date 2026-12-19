@@ -536,6 +536,22 @@ def apply(ctx, config):
         except Exception:
             return False
 
+    def _user_waiting(sid):
+        """True when the user has a queued or steering message waiting for this session."""
+        for key in ("run_queue.has_pending", "run_queue.peek"):
+            try:
+                fn = ctx.get(key)
+            except Exception:
+                fn = None
+            if callable(fn):
+                try:
+                    val = fn(sid)
+                    if val is not None and val is not False:
+                        return True
+                except Exception:
+                    pass
+        return False
+
     def _publish():
         with lock:
             store.save()
@@ -1186,7 +1202,11 @@ def apply(ctx, config):
                     continue
                 if job and job.get("retry_at", 0) > time.time():
                     continue
-                if actor != BOSS:
+                if actor == BOSS:
+                    # User messages always take priority over background [Swarm] wakes.
+                    if _user_waiting(slot["session"]):
+                        continue
+                else:
                     # A completion wakes another pass. Don't recount a saturated
                     # team for every remaining queued thread in this pass.
                     if team["id"] in full_teams:

@@ -1054,6 +1054,18 @@ def normalize_usage(usage, agent=''):
     return {'input': total_in, 'output': out, 'cache_read': cr, 'cache_write': cw}
 
 
+def _merge_acp_usage(base, extra):
+    if not isinstance(extra, dict) or not extra:
+        return base
+    if not isinstance(base, dict) or not base:
+        return dict(extra)
+    merged = dict(base)
+    for k in ('inputTokens', 'outputTokens', 'cachedReadTokens', 'cachedWriteTokens', 'thoughtTokens', 'totalTokens'):
+        if k in base or k in extra:
+            merged[k] = _nonneg_int(base.get(k)) + _nonneg_int(extra.get(k))
+    return merged
+
+
 class Turn:
     """Translate ACP session updates into GAH turn/tool/delta events."""
 
@@ -1513,10 +1525,11 @@ class ConductorBridge:
     Each call arrives as one JSON line ``{op: list|call, name, args, token}`` and is
     answered on the same connection. Bound to 127.0.0.1 and guarded by a per-run token."""
 
-    def __init__(self, impl):
+    def __init__(self, impl, on_tool_result=None):
         import secrets
         import socket
         self.impl = impl
+        self.on_tool_result = on_tool_result
         self.token = secrets.token_urlsafe(24)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.bind(('127.0.0.1', 0))
@@ -1561,7 +1574,16 @@ class ConductorBridge:
                     finally:
                         with self._active_lock:
                             self.active -= 1
-                    reply = {'ok': bool(ok), 'text': str(text)}
+                    extra = ''
+                    if callable(self.on_tool_result):
+                        try:
+                            extra = self.on_tool_result() or ''
+                        except Exception:
+                            extra = ''
+                    out = str(text)
+                    if extra:
+                        out = (out + extra) if out else extra.lstrip()
+                    reply = {'ok': bool(ok), 'text': out}
                 else:
                     reply = {'ok': False, 'text': 'Error: unknown bridge op.'}
             except Exception as exc:  # noqa: BLE001 - report to the agent, keep serving
@@ -1726,6 +1748,45 @@ def direct_request(ctx, config, request, nxt):
     timeout = 1800 if raw_timeout in (None, '') else max(0, min(int(raw_timeout), 14400))
     error, user_error, stop_reason, usage = None, None, None, None
     client = server = None
+    steer_lock = threading.Lock()
+    pending_steers = []
+
+    def on_steer(data):
+        data = data or {}
+        stext = data.get('text')
+        if not isinstance(stext, str) or not stext.strip():
+            return
+        with steer_lock:
+            pending_steers.append({'id': data.get('id'), 'text': stext.strip()})
+
+    def consume_steers(*, mid_tool=False):
+        with steer_lock:
+            if not pending_steers:
+                return ''
+            items = list(pending_steers)
+            pending_steers.clear()
+        ids = [item['id'] for item in items if item.get('id') is not None]
+        turn_no = turn.turn
+        notes = [
+            {'kind': 'steer', 'text': item['text'],
+             'data': {'steer_id': item['id']},
+             **({'turn': turn_no} if isinstance(turn_no, int) else {})}
+            for item in items
+        ]
+        try:
+            bridge.emit('steer.applied', {'ids': ids, 'notes': notes})
+        except Exception:
+            pass
+        joined = '\n\n'.join(item['text'] for item in items)
+        if mid_tool:
+            return (
+                '\n\n[User message arrived mid-turn — prioritize responding to the user promptly]\n'
+                + joined
+                + '\n[/User message]'
+            )
+        return joined
+
+    off_steer = bridge.on_push('steer', on_steer) if hasattr(bridge, 'on_push') else (lambda: None)
     try:
         conductor = conductor_of(ctx)
         swarm = swarm_of(ctx) if conductor is None else None
@@ -1736,7 +1797,7 @@ def direct_request(ctx, config, request, nxt):
             # Conductor parent mode enforces strict tool isolation: expose only conductor
             # tools on the bridge and restrict base GA tools to read-only spot checks.
             disabled_tools |= set(GA_BASE_TOOLS) - CONDUCTOR_READONLY_GA_TOOLS
-            server = ConductorBridge(conductor)
+            server = ConductorBridge(conductor, on_tool_result=lambda: consume_steers(mid_tool=True))
             bridged_plugin_names = []
         else:
             bridged_plugin_names = []
@@ -1745,7 +1806,7 @@ def direct_request(ctx, config, request, nxt):
                            else WorkerToolsAdapter(ctx, ga_tools, disabled=disabled_tools))
                 bridged_schemas = adapter.tools()
                 if bridged_schemas:
-                    server = ConductorBridge(adapter)
+                    server = ConductorBridge(adapter, on_tool_result=lambda: consume_steers(mid_tool=True))
                     bridged_plugin_names = _schema_tool_names(bridged_schemas)
         client = Acp(spec, cwd, timeout=timeout, stopped=bridge.cancelled.is_set,
                      on_update=turn.update, permission=config.get('permission') or 'allow',
@@ -1798,6 +1859,20 @@ def direct_request(ctx, config, request, nxt):
                                                       'prompt': [{'type': 'text', 'text': text}]})
         stop_reason = response.get('stopReason')
         usage = response.get('usage') or (response.get('_meta') or {}).get('usage')
+        # Handle any user steer that arrived during the prompt right on the warm ACP session,
+        # avoiding a second cold process spawn and preventing background swarm wakes from cutting in.
+        for _ in range(6):
+            if bridge.cancelled.is_set() or stop_reason == 'cancelled':
+                break
+            followup = consume_steers(mid_tool=False)
+            if not followup:
+                break
+            turn.finish_open()
+            turn.next_turn(ttft_known=False)
+            response = client.request('session/prompt', {'sessionId': client.session,
+                                                          'prompt': [{'type': 'text', 'text': followup}]})
+            stop_reason = response.get('stopReason')
+            usage = _merge_acp_usage(usage, response.get('usage') or (response.get('_meta') or {}).get('usage'))
         ack_body = {}
         if isinstance(handoff, dict) and handoff.get('target'):
             ack_body['handoff_ack'] = {'target': handoff['target'], 'cursor': handoff['cursor']}
@@ -1814,6 +1889,21 @@ def direct_request(ctx, config, request, nxt):
                   else _sanitize_user_detail(error) or type(exc).__name__)
         user_error = f'[{label}] {detail}'
     finally:
+        try:
+            off_steer()
+        except Exception:
+            pass
+        with steer_lock:
+            leftover = list(pending_steers)
+            pending_steers.clear()
+        if leftover:
+            try:
+                bridge.emit('steer.unused', {
+                    'ids': [item['id'] for item in leftover if item.get('id') is not None],
+                    'texts': [item['text'] for item in leftover],
+                })
+            except Exception:
+                pass
         if client:
             client.close()
         if server:

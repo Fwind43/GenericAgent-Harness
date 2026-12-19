@@ -380,3 +380,96 @@ def test_agent_list_carries_cached_models(acp, tmp_path, monkeypatch):
     assert rows["claude"]["models"] == []
     cache.write_text("not json", "utf-8")
     assert acp.cached_models("agy") == []
+
+
+def test_acp_mid_run_steer_and_warm_followup(acp, monkeypatch, tmp_path):
+    """ACP direct_request consumes mid-run steers at bridged tool boundaries and via warm follow-up prompts."""
+    import threading
+
+    # 1. Verify ConductorBridge appends on_tool_result steer text onto bridged tool output.
+    class FakeImpl:
+        def tools(self):
+            return []
+        def call(self, name, args):
+            return True, f"tool:{name}"
+
+    injected = ["\n\n[User message arrived mid-turn]\n先回答我\n[/User message]"]
+    srv = acp.ConductorBridge(FakeImpl(), on_tool_result=lambda: injected.pop(0) if injected else "")
+    try:
+        import socket
+        with socket.create_connection(("127.0.0.1", srv.port), timeout=5) as s:
+            req = json.dumps({"op": "call", "name": "swarm_roster", "args": {}, "token": srv.token}) + "\n"
+            s.sendall(req.encode("utf-8"))
+            resp = json.loads(s.recv(65536).decode("utf-8"))
+        assert resp["ok"] is True
+        assert resp["text"].startswith("tool:swarm_roster")
+        assert "先回答我" in resp["text"]
+    finally:
+        srv.close()
+
+    # 2. Verify direct_request handles a steer arriving during session/prompt on the warm ACP connection.
+    emitted = []
+    prompts = []
+    listeners = {}
+
+    class FakeBridge:
+        cancelled = threading.Event()
+        def call(self, service, body=None, timeout=10):
+            if "handoff" in (body or {}):
+                return {}
+            return {"enabled": True, "agent": "agy", "model": "gemini-4-neon", "effort": "high"}
+        def on_push(self, topic, fn):
+            listeners.setdefault(topic, []).append(fn)
+            return lambda: listeners[topic].remove(fn) if fn in listeners[topic] else None
+        def emit(self, name, data=None):
+            emitted.append((name, data))
+
+    class FakeCtx:
+        def __init__(self):
+            self.bridge = FakeBridge()
+            self.events = []
+        def get(self, key):
+            if key == "run.host":
+                return self.bridge
+            if key == "run.context":
+                return {"workspace": str(tmp_path)}
+            return None
+        def emit(self, name, data=None):
+            self.events.append((name, data))
+
+    class FakeAcp:
+        def __init__(self, spec, cwd, timeout=0, stopped=None, on_update=None, permission="allow", is_busy=None):
+            self.session = "acp-s1"
+            self.on_update = on_update
+        def initialize(self):
+            return {}
+        def open(self, cwd, prev, mcp_servers):
+            return {"configOptions": []}, False
+        def request(self, method, params):
+            if method == "session/prompt":
+                prompts.append(params["prompt"][0]["text"])
+                if len(prompts) == 1:
+                    # Simulate a user steer arriving while the first prompt is running.
+                    for fn in list(listeners.get("steer", ())):
+                        fn({"id": "st-warm", "text": "顺便汇报一下进度"})
+                    self.on_update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "第一轮完成"}})
+                    return {"stopReason": "end_turn", "usage": {"inputTokens": 100, "outputTokens": 20}}
+                self.on_update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "进度正常"}})
+                return {"stopReason": "end_turn", "usage": {"inputTokens": 50, "outputTokens": 15}}
+            return {}
+        def close(self):
+            pass
+
+    monkeypatch.setattr(acp, "Acp", FakeAcp)
+    monkeypatch.setattr(acp, "ga_root", lambda: None)
+    ctx = FakeCtx()
+    reply = acp.direct_request(ctx, {"ga_memory": False, "ga_tools": False}, {"query": "初始任务", "source": "user"}, lambda r: "")
+    assert len(prompts) == 2
+    assert prompts[1] == "顺便汇报一下进度"
+    assert reply == "进度正常"
+    turn_texts = [d.get("text") for n, d in ctx.events if n == "assistant.text"]
+    assert "第一轮完成" in turn_texts and "进度正常" in turn_texts
+    applied = [d for n, d in emitted if n == "steer.applied"]
+    assert applied and applied[0]["ids"] == ["st-warm"]
+    usage_events = [d for n, d in ctx.events if n == "usage.total"]
+    assert usage_events and usage_events[-1]["input"] == 150 and usage_events[-1]["output"] == 35
