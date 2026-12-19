@@ -70,6 +70,10 @@ def _record_history(handler, items):
         text = item.get("text")
         if isinstance(text, str) and text.strip():
             history.append(_history_entry(text))
+        else:
+            names = [a.get("name") for a in (item.get("attachments") or ()) if isinstance(a, dict) and a.get("name")]
+            if names:
+                history.append(_history_entry("[Attachments: " + ", ".join(str(n) for n in names) + "]"))
 
 
 def apply(ctx, config):

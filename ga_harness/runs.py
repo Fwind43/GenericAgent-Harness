@@ -567,21 +567,33 @@ class Runs:
         latest = max((t.get("turn") or 0 for t in turns), default=0) or len(turns)
         added = False
         for note in notes:
-            if isinstance(note, dict) and isinstance(note.get("text"), str) and note["text"].strip():
-                kind = note.get("kind") if isinstance(note.get("kind"), str) else "note"
-                turn = note.get("turn")
-                turn = turn if isinstance(turn, int) and not isinstance(turn, bool) else latest
-                item = {"kind": kind, "text": note["text"], "turn": turn, "created_at": time.time()}
-                extra = note.get("data")
-                if isinstance(extra, dict):
-                    try:
-                        raw = json.dumps(extra, ensure_ascii=False)
-                    except (TypeError, ValueError):
-                        raw = None
-                    if raw is not None and len(raw.encode("utf-8")) <= NOTE_DATA_LIMIT:
-                        item["data"] = json.loads(raw)
-                message.setdefault("notes", []).append(item)
-                added = True
+            if not isinstance(note, dict):
+                continue
+            text = note.get("text") if isinstance(note.get("text"), str) else ""
+            extra = note.get("data")
+            parsed_extra = None
+            if isinstance(extra, dict):
+                try:
+                    raw = json.dumps(extra, ensure_ascii=False)
+                except (TypeError, ValueError):
+                    raw = None
+                if raw is not None and len(raw.encode("utf-8")) <= NOTE_DATA_LIMIT:
+                    parsed_extra = json.loads(raw)
+            has_attachments = bool(
+                isinstance(parsed_extra, dict)
+                and isinstance(parsed_extra.get("attachments"), list)
+                and parsed_extra["attachments"]
+            )
+            if not text.strip() and not has_attachments:
+                continue
+            kind = note.get("kind") if isinstance(note.get("kind"), str) else "note"
+            turn = note.get("turn")
+            turn = turn if isinstance(turn, int) and not isinstance(turn, bool) else latest
+            item = {"kind": kind, "text": text, "turn": turn, "created_at": time.time()}
+            if parsed_extra is not None:
+                item["data"] = parsed_extra
+            message.setdefault("notes", []).append(item)
+            added = True
         return added
 
     def _snapshot(self, rid, live, state):

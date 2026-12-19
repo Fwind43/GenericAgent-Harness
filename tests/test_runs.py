@@ -264,3 +264,23 @@ def test_plugin_metadata_reaches_host_and_overrides_display_model():
     assert "secret" not in messages[-1]
     apply_event(messages, "assistant.metadata", {"reasoning_effort": None})
     assert messages[-1]["reasoning_effort"] is None
+
+
+def test_fold_notes_keeps_attachment_only_steer_notes():
+    messages = [{"role": "assistant", "status": "running", "turns": [{"turn": 2}]}]
+    att = {"name": "shot.webp", "mime": "image/webp", "size": 1024, "image": True, "url": "/api/upload/20261219/shot.webp"}
+    assert Runs._fold_notes(messages, {
+        "notes": [
+            {"kind": "steer", "text": "", "turn": 1, "data": {"steer_id": "img-only", "attachments": [att]}},
+            {"kind": "steer", "text": "   ", "data": {"steer_id": "empty-no-att"}},
+            {"kind": "steer", "text": "好好看看这个", "turn": 2, "data": {"steer_id": "text-and-img", "attachments": [att]}},
+        ],
+    }) is True
+    notes = messages[-1]["notes"]
+    assert len(notes) == 2
+    assert notes[0]["kind"] == "steer" and notes[0]["text"] == "" and notes[0]["turn"] == 1
+    assert notes[0]["data"]["steer_id"] == "img-only"
+    assert notes[0]["data"]["attachments"] == [att]
+    assert notes[1]["text"] == "好好看看这个" and notes[1]["turn"] == 2
+    assert notes[1]["data"]["steer_id"] == "text-and-img"
+    assert notes[1]["data"]["attachments"] == [att]

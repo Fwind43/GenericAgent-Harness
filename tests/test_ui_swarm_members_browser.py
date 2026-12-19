@@ -704,3 +704,58 @@ def test_swarm_boss_chat_streams_reply_and_shows_live_status_and_steer_reply(out
         assert not errors, errors
     finally:
         page.close()
+
+
+def test_boss_chat_keeps_attachment_only_steer_after_receipt(output_app, browser):
+    """An image-only steer on a Swarm wake stays visible after Runs._fold_notes accepts it."""
+    from ga_harness.runs import Runs
+
+    fe, _, base = output_app
+    sid = fe.sessions.current(light=True)["id"]
+    swarm_dir = PLUGINS / "swarm"
+    queue_dir = PLUGINS / "run-queue"
+    state = _mock_swarm_snapshot(sid)
+    state["view"]["questions"] = []
+    queue_items = [
+        {"id": "q-img", "text": "", "state": "steering", "attachments": [{"name": "filmstrip.webp", "image": True}]},
+    ]
+
+    fe.web.register("swarm", script=swarm_dir / "client.js", style=swarm_dir / "client.css", order=37, routes={})
+    fe.web.register("run-queue", script=queue_dir / "client.js", style=queue_dir / "client.css", order=35, routes={})
+    fe.ctx.on("web.snapshot", lambda data, nxt: nxt({**data, "running": True, "swarm": state, "queue": list(queue_items)}))
+
+    fe.messages = [
+        {"role": "user", "status": "done", "source": "swarm", "text": "[Swarm] 1 new message(s) for boss\n#1 From toolsmith: update"},
+        {"role": "assistant", "status": "running", "text": "", "turns": [
+            {"turn": 1, "status": "running", "reply": "", "tools": []},
+        ]},
+    ]
+
+    page = browser.new_page(locale="zh-CN", viewport={"width": 1280, "height": 860})
+    errors = []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    try:
+        page.goto(base)
+        page.wait_for_selector("header .gah-sw-chip")
+        pw.expect(page.locator("#thread .talk-user")).to_have_count(1)
+        assert "filmstrip.webp" in page.locator("#thread .talk-user").inner_text()
+        assert "待老板接收" in page.locator("#thread .talk-user").inner_text()
+        pw.expect(page.locator("#thread .talk-working")).to_have_count(1)
+
+        # Simulate plugin.steer.applied: Runs._fold_notes folds the image-only note and run-queue clears queue.
+        att = {"name": "filmstrip.webp", "mime": "image/webp", "size": 55820, "image": True,
+               "url": "/api/upload/20261219/filmstrip.webp"}
+        assert Runs._fold_notes(fe.messages, {
+            "ids": ["q-img"],
+            "notes": [{"kind": "steer", "text": "", "turn": 1, "data": {"steer_id": "q-img", "attachments": [att]}}],
+        }) is True
+        queue_items.clear()
+        fe.broadcast("snapshot", fe.snapshot())
+
+        pw.expect(page.locator("#thread .talk-user")).to_have_count(1)
+        pw.expect(page.locator("#thread .talk-user small")).to_have_text("老板已接收")
+        pw.expect(page.locator("#thread .talk-user .gah-msg-img img")).to_have_count(1)
+        pw.expect(page.locator("#thread .talk-working")).to_have_count(1)
+        assert not errors, errors
+    finally:
+        page.close()

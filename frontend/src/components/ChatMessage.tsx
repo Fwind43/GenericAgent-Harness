@@ -476,7 +476,7 @@ function talkItems(m: Message, turns: Turn[], running: boolean, fate: AskFate, h
   // A question to the user is conversation, wherever it falls in the run: it stays in the
   // chat (not only in the step log), waiting while open and marked answered once replied to.
   const failed = m.status === 'aborted' || m.status === 'error';
-  const steers = (m.notes ?? []).filter(note => note.kind === 'steer' && !!note.text && !note.text.startsWith(SWARM_HEAD));
+  const steers = (m.notes ?? []).filter(note => note.kind === 'steer' && !note.text?.startsWith(SWARM_HEAD) && (!!note.text || noteAttachments(note).length > 0));
   asks.forEach(({ at, turn, tool, i }, n) => {
     const latest = n === asks.length - 1;
     const answered = steers.some(note => typeof note.turn === 'number' && note.turn >= at) || (latest && fate === 'answered');
@@ -533,7 +533,7 @@ export function useChatMessageHidden() {
     const turns = shownTurns(m, (m.turns ?? []).filter(Boolean));
     const running = m.status === 'running';
     const talk = quietChat || turns.some(t => t.tools.some(tool => SAY_TOOLS.has(tool.name)));
-    if (talk && (turns.length > 0 || running)) {
+    if (talk && (turns.length > 0 || running || !!m.notes?.length)) {
       const prevMsg = index > 0 ? messages[index - 1] : undefined;
       const swarmBgWake = swarmBossChat && !!prevMsg && isSwarmWake(prevMsg);
       return !hasTalkItems(m, turns, running, swarmBgWake, quietChat, index === messages.length - 1, queue);
@@ -624,7 +624,7 @@ const MessageView = memo(function MessageView({ message: m, last, foldKey, foldC
   const swarmBgWake = swarmBossChat && !!prevMsg && isSwarmWake(prevMsg);
   const hideClosing = swarmBgWake && !hasUserSteer(m, queue, quietChat, running, last);
   const talk = quietChat || turns.some(t => t.tools.some(tool => SAY_TOOLS.has(tool.name)));
-  const items = talk && m.role === 'assistant' && (turns.length > 0 || running) ? talkItems(m, turns, running, fate, hideClosing, swarmBossChat, last) : null;
+  const items = talk && m.role === 'assistant' && (turns.length > 0 || running || !!m.notes?.length) ? talkItems(m, turns, running, fate, hideClosing, swarmBossChat, last) : null;
   // In a conductor/boss chat a message sent mid-run shows at once; steering it in is background work.
   if (items && quietChat && running && last) (queue ?? []).forEach(q => {
     const received = m.notes?.some(note => note.kind === 'steer' && (note.data as { steer_id?: string } | null)?.steer_id === q.id);

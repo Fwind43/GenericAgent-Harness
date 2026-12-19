@@ -132,7 +132,7 @@ window.GAH.define('global-manager', api => {
     const [recovery, setRecovery] = React.useState({ stalled: false, error: '', checking: false, retrying: false });
     const turns = message.turns || [];
     const final = turns.at(-1);
-    const steers = (message.notes || []).filter(note => note.kind === 'steer' && note.text);
+    const steers = (message.notes || []).filter(note => note.kind === 'steer' && (note.text || (Array.isArray(note.data?.attachments) && note.data.attachments.length)));
     const running = message.status === 'running';
     const progressKey = running && last
       ? `${message.run_id || ''}:${turns.length}:${(final?.reply || '').length}:${(final?.summary || '').length}:${(final?.thinking || '').length}:${(final?.tools || []).map(t => `${t.id}:${t.status}`).join(',')}:${(message.text || '').length}:${steers.length}`
@@ -168,7 +168,14 @@ window.GAH.define('global-manager', api => {
     }
     const parts = [];
     let hasSpeech = false;
-    const addSteer = (note, i) => parts.push(h('div', { key: `steer-${i}`, className: 'talk-user' }, h('div', { className: 'body' }, note.text)));
+    const addSteer = (note, i) => {
+      const atts = Array.isArray(note.data?.attachments) ? note.data.attachments.filter(a => a && typeof a === 'object' && typeof a.url === 'string') : [];
+      parts.push(h('div', { key: `steer-${i}`, className: 'talk-user' },
+        atts.length ? h('div', { className: 'gah-msg-attach' }, atts.map((a, j) => a.image
+          ? h('a', { key: j, href: a.url, className: 'gah-msg-img', title: a.name }, h('img', { src: a.url, alt: a.name || '', loading: 'lazy', decoding: 'async' }))
+          : h('a', { key: j, href: a.url, download: a.name, className: 'gah-msg-file', title: a.name }, h('span', null, '📄'), h('span', { className: 'gah-attach-name' }, a.name || 'file')))) : null,
+        note.text ? h('div', { className: 'body' }, note.text) : null));
+    };
     const failed = message.status === 'error' || message.status === 'aborted';
     turns.forEach((turn, i) => {
       const tools = turn.tools || [];
