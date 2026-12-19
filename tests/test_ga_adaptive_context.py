@@ -248,7 +248,26 @@ def test_unlisted_model_grows_toward_default_capacity(adapter):
     arm(sess, 'other', tools=True)
     core.trim_messages_history(['x' * 9000], sess)
     assert seen[-1] * 3 >= 9000 and sess.context_win == 1000
-    assert rt.ctx.get('run.host').events[-1][1]['limit'] == 128000
+    assert rt.ctx.get('run.host').events[-1][1]['limit'] == 40000
+
+
+@pytest.mark.parametrize('adapter,original,expected', [
+    ({'default_capacity': 200_000}, 1000, 100_000),
+    ({'default_capacity': 2_000}, 5000, 1_000),
+    ({'default_capacity': 0}, 1000, 40_000),
+    ({'default_capacity': True}, 1000, 40_000),
+    ({'default_capacity': 2_000_001}, 1000, 40_000),
+], indirect=['adapter'])
+def test_default_capacity_setting(adapter, original, expected):
+    rt, core, arm, seen = adapter
+    sess = core.BaseSession()
+    sess.context_win = original
+    arm(sess, 'other', tools=True)
+    core.trim_messages_history(['x' * 9000], sess)
+    report(rt, core, sess, 4500)  # 0.5 tokens per unit -> limit = capacity / 2
+    arm(sess, 'other', tools=True)
+    core.trim_messages_history(['x' * 9000], sess)
+    assert rt.ctx.get('run.host').events[-1][1]['limit'] == expected
 
 
 def test_foreign_or_stale_usage_is_ignored(adapter):
@@ -466,7 +485,14 @@ def test_builtin_is_opt_in(tmp_path):
         rt.ctx.provide('plugin.catalog', {'preferences': prefs, 'tree': tree})
         mount(rt, [entry('plugin-manager')], ms)
         manager = rt.ctx.get('plugin.manager')
-        assert ms[NAME].path.resolve() == ROOT and ms[NAME].version == '0.5.0'
+        assert ms[NAME].path.resolve() == ROOT and ms[NAME].version == '0.6.0'
+        item = next(i for i in manager.catalog()['items'] if i['name'] == NAME)
+        assert item['fields']['default_capacity']['default'] == 80000
+        assert item['config']['default_capacity'] == 80000
+        for bad in (999, 2_000_001):
+            with pytest.raises(ValueError, match='default_capacity'):
+                manager.change({'name': NAME, 'enabled': True, 'config': {'default_capacity': bad},
+                                'revision': manager.catalog()['revision']})
         registered = {}
 
         def register(name, **assets):
@@ -584,14 +610,14 @@ def test_native_history_with_real_hooks(tmp_path, monkeypatch, capsys):
         mount(rt, [entry('ga-hooks'), entry(NAME, model_limits='{"tight":600}', debug=True)],
               manifests)
         assert rt.ctx.get('ga.hooks') is hooks
-        expanded = run('unlisted')  # 256K tokens by default
+        expanded = run('unlisted')  # 80K tokens by default
         assert len(expanded) == 17 and sum(map(core._message_cost, expanded)) > 3000
         def limit_of(err):  # the last logged ceiling, in context_win units
             return int(re.findall(r'limit=(\d+) ', err)[-1])
 
         err = capsys.readouterr().err
         assert 'reason=tools' in err and 'rate=0.4' in err
-        assert 126000 < limit_of(err) < 130000  # 256000 * 0.75 / ~0.5 / 3
+        assert 39000 < limit_of(err) < 42000  # 80000 * 0.75 / ~0.5 / 3
         tight = run('tight')  # 600 tokens: 300 units, below the native 1000
         # GA never cuts below its last nine messages, which the baseline already reached.
         assert len(tight) == len(baseline) == 9

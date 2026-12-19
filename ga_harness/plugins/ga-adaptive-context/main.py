@@ -9,7 +9,8 @@ from pathlib import Path
 from .policy import (Budget, worth_expanding, KEEP_RANGE, MAX_RULES, WINDOW_RANGE, ceiling, check_rules, decide,
                      keep_rate, learn, match_rule, parse_limits, parse_rules)
 
-CAPACITY = 256_000  # Tokens assumed for a model without a configured capacity.
+CAPACITY = 80_000  # Default token capacity assumed for unlisted models.
+CAPACITY_RANGE = (1_000, 2_000_000)
 
 
 NAME = "ga-adaptive-context"
@@ -123,6 +124,9 @@ def apply(ctx, config):
     percent = config.get("base_percent", 60)
     if type(percent) is not int or not 20 <= percent <= 100:
         percent = 60
+    default_capacity = config.get("default_capacity", CAPACITY)
+    if type(default_capacity) is not int or not CAPACITY_RANGE[0] <= default_capacity <= CAPACITY_RANGE[1]:
+        default_capacity = CAPACITY
     debug = config.get("debug") is True
     local = threading.local()
     installed = None
@@ -142,7 +146,7 @@ def apply(ctx, config):
         # The median ignores one reading that leaked in from a parallel session.
         rates = sorted(track["rates"])
         rate = rates[len(rates) // 2] if rates else None
-        limit = ceiling(limits.get(key, CAPACITY), original, rate, key in limits)
+        limit = ceiling(limits.get(key, default_capacity), original, rate, True)
         # Both native ask paths have appended the new input by this point.
         cost = sum(core._message_cost(message) for message in history)
         if track["sent"] is not None and cost > track["sent"]:
@@ -166,10 +170,13 @@ def apply(ctx, config):
                 previous = last[3]
             floor = rule["window"] if rule else None
             if rule:
-                capacity = limits.get(model, limits.get(key, CAPACITY)) if isinstance(model, str) else limits.get(key, CAPACITY)
+                known = limits.get(model) if isinstance(model, str) and model in limits else limits.get(key)
                 # Start at the requested floor before calibration. Known capacity wins.
-                safe = ceiling(capacity, floor, rate or 1.0, True)
-                limit = min(rule["max_window"], safe, floor if rate is None else safe)
+                if known is not None:
+                    safe = ceiling(known, floor, rate or 1.0, True)
+                    limit = min(rule["max_window"], safe, floor if rate is None else safe)
+                else:
+                    limit = floor if rate is None else rule["max_window"]
             budget = decide(previous, original, limit, percent, cost, busy, floor)
             native = getattr(sess, "trim_keep_rate", 0.6)
             valid = type(native) in (int, float) and 0 < native <= 1

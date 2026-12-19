@@ -1,9 +1,9 @@
 name = "ga-adaptive-context"
-version = "0.5.0"
+version = "0.6.0"
 category = "extension"
 entry = "main:apply"
 description = "Beta: adapt GA's history budget and trim keep rate from measured token usage, and show estimates in chat."
-description_zh = "内测：按实测 token 比值、历史压力与工具活动调节窗口和裁剪保留比例，在聊天框显示预算和估算占用。未列出的模型按 256K 容量。"
+description_zh = "内测：按实测 token 比值、历史压力与工具活动调节窗口和裁剪保留比例，在聊天框显示预算和估算占用。未列出的模型默认按 80K 容量。"
 inject = ["ga.hooks"]
 provides = []
 
@@ -33,14 +33,24 @@ label_zh = "起始窗口（原窗口的百分比）"
 description = "Start small; grow before a busy turn is trimmed."
 description_zh = "从较小预算起步，历史增长时提前扩窗。"
 
+[settings.default_capacity]
+type = "integer"
+default = 80000
+min = 1000
+max = 2000000
+label = "Default max capacity (tokens)"
+label_zh = "默认最大容量（token）"
+description = "Default context capacity in tokens for models not listed below (default 80000). The window uses up to 75% of capacity."
+description_zh = "未在下方单独配置的模型按此上下文容量（token）计算窗口上限，默认 80000。窗口最多用到容量的 75%，其余留给系统提示、工具定义和输出。"
+
 [settings.model_limits]
 type = "string"
 multiline = true
 default = "{}"
 label = "Per-model capacity in tokens (JSON)"
 label_zh = "各模型的上下文容量（token，JSON）"
-description = "Exact GA-Harness model keys mapped to the model's context capacity in tokens. Unlisted models assume 256000."
-description_zh = '按模型配置名精确匹配，如 {"demo": 128000}，值为模型上下文容量（token）。未列出时按 256000。窗口最多用到容量的 75%，其余留给系统提示、工具定义和输出。'
+description = "Exact GA-Harness model keys mapped to the model's context capacity in tokens. Unlisted models use the default max capacity above."
+description_zh = '按模型配置名精确匹配，如 {"demo": 128000}，值为模型上下文容量（token）。未列出时按上方默认最大容量。窗口最多用到容量的 75%，其余留给系统提示、工具定义和输出。'
 
 [settings.manual_rules]
 type = "string"
