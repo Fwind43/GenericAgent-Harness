@@ -11,6 +11,14 @@ from .policy import (Budget, worth_expanding, KEEP_RANGE, MAX_RULES, WINDOW_RANG
 
 CAPACITY = 80_000  # Default token capacity assumed for unlisted models.
 CAPACITY_RANGE = (1_000, 2_000_000)
+GA_DEFAULT_WINDOW = 38_000           # llmcore.BaseSession default context_win
+GA_DEFAULT_WINDOW_DEEPSEEK = 80_000  # llmcore default for deepseek models
+
+
+def official_floor(model, original):
+    """Lowest automatic window: GA's native default, unless the user configured less."""
+    default = GA_DEFAULT_WINDOW_DEEPSEEK if "deepseek" in str(model or "").lower() else GA_DEFAULT_WINDOW
+    return min(original, default)
 
 
 NAME = "ga-adaptive-context"
@@ -147,6 +155,10 @@ def apply(ctx, config):
         rates = sorted(track["rates"])
         rate = rates[len(rates) // 2] if rates else None
         limit = ceiling(limits.get(key, default_capacity), original, rate, True)
+        # Automatic mode never goes below GA's own default window (or a smaller configured one).
+        minimum = official_floor(model, original)
+        if key not in limits:
+            limit = max(limit, minimum)
         # Both native ask paths have appended the new input by this point.
         cost = sum(core._message_cost(message) for message in history)
         if track["sent"] is not None and cost > track["sent"]:
@@ -168,7 +180,7 @@ def apply(ctx, config):
             previous = None
             if last and last[0] is sess and last[1:3] == (key, original):
                 previous = last[3]
-            floor = rule["window"] if rule else None
+            floor = rule["window"] if rule else max(min(minimum, limit), original * percent // 100)
             if rule:
                 known = limits.get(model) if isinstance(model, str) and model in limits else limits.get(key)
                 # Start at the requested floor before calibration. Known capacity wins.

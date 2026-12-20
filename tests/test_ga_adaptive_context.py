@@ -113,6 +113,10 @@ def adapter(tmp_path, monkeypatch, request):
 
     directory = tmp_path / NAME
     directory.mkdir()
+    config = dict(getattr(request, 'param', {}))
+    # The tiny fake sessions (context_win=1000) predate the GA-default floor;
+    # scale that floor down unless a test asks for the real one.
+    floor = config.pop('_floor', 600)
     for fn in ('main.py', 'policy.py', 'plugin.toml'):
         shutil.copyfile(ROOT / fn, directory / fn)
     rt = Runtime()
@@ -142,9 +146,14 @@ def adapter(tmp_path, monkeypatch, request):
     rt.ctx.provide('run.context', {})
     events = []
     rt.ctx.provide('run.host', SimpleNamespace(events=events, emit=lambda *args: events.append(args)))
-    config = getattr(request, 'param', {})
     mount(rt, [entry(NAME, model_limits='{"allowed":4000}', debug=True, **config)], discover([tmp_path]))
     assert rt.handles[NAME].state == 'active'
+    if floor is not None:
+        mods = [m for m in list(sys.modules.values())
+                if getattr(m, 'official_floor', None) and hasattr(m, 'GA_DEFAULT_WINDOW')]
+        assert mods
+        for mod in mods:
+            monkeypatch.setattr(mod, 'GA_DEFAULT_WINDOW', floor)
 
     def arm(sess, key='allowed', tools=False):
         client = SimpleNamespace(backend=sess, _gah_key=key)
@@ -268,6 +277,32 @@ def test_default_capacity_setting(adapter, original, expected):
     arm(sess, 'other', tools=True)
     core.trim_messages_history(['x' * 9000], sess)
     assert rt.ctx.get('run.host').events[-1][1]['limit'] == expected
+
+
+@pytest.mark.parametrize('adapter', [{'_floor': None}], indirect=True)
+def test_automatic_window_never_drops_below_ga_default(adapter):
+    rt, core, arm, seen = adapter
+    events = rt.ctx.get('run.host').events
+    sess = core.BaseSession()
+    sess.context_win, sess.model = 38_000, 'gpt-x'
+    arm(sess, 'other')
+    core.trim_messages_history(['x' * 1000], sess)
+    assert seen[-1] == 38_000  # not 60% of the native window
+    # A dense tokenizer shrinks the capacity ceiling (80K * .75 / 1.5 / 3 = 13.3K); the floor wins.
+    report(rt, core, sess, 3000)
+    for _ in range(5):
+        arm(sess, 'other')
+        core.trim_messages_history(['x' * 1000], sess)
+        assert seen[-1] == 38_000
+    assert events[-1][1]['limit'] == 38_000 and sess.context_win == 38_000
+    # DeepSeek's native default is 80K; a smaller configured window is its own floor.
+    deep, small = core.BaseSession(), core.BaseSession()
+    deep.context_win, deep.model = 80_000, 'deepseek-chat'
+    small.context_win, small.model = 20_000, 'gpt-x'
+    for s in (deep, small):
+        arm(s, 'other')
+        core.trim_messages_history(['x' * 1000], s)
+    assert seen[-2:] == [80_000, 20_000]
 
 
 def test_foreign_or_stale_usage_is_ignored(adapter):
