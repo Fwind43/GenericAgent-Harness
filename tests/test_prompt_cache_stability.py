@@ -265,7 +265,7 @@ def test_worker_recipe_order_survives_host_plugin_reloads():
         "ga-tools": mf("ga-tools", inject=["ga.agent"], provides=["ga.tools"]),
         "acp-agents": mf("acp-agents", inject=["ga.tools?"]),
         "ga-artifacts": mf("ga-artifacts", inject=["ga.tools"]),
-        "ga-jobs": mf("ga-jobs", inject=["ga.tools"]),
+        "vlm-tool": mf("vlm-tool", inject=["ga.tools"]),
         "project-memory": mf("project-memory", inject=["ga.hooks"]),
         "conductor-worker": mf("conductor-worker", inject=["run.host", "ga.tools"], worker_only=True),
         "swarm-worker": mf("swarm-worker", inject=["run.host", "ga.tools"], worker_only=True),
@@ -280,9 +280,9 @@ def test_worker_recipe_order_survives_host_plugin_reloads():
         recipe = recipe_for(ctx, extra=("swarm-worker", "conductor-worker"), mode=("*",))
         return [m.name for m, _ in recipe]
 
-    order1 = run_recipe(["ga-core", "ga-hooks", "ga-prompt", "ga-tools", "acp-agents", "ga-artifacts", "ga-jobs", "project-memory"])
+    order1 = run_recipe(["ga-core", "ga-hooks", "ga-prompt", "ga-tools", "acp-agents", "ga-artifacts", "vlm-tool", "project-memory"])
     # Simulate hot-reloading acp-agents and ga-artifacts (which moves them to the end of handles).
-    order2 = run_recipe(["ga-tools", "ga-jobs", "project-memory", "ga-prompt", "ga-hooks", "ga-core", "ga-artifacts", "acp-agents"])
+    order2 = run_recipe(["ga-tools", "vlm-tool", "project-memory", "ga-prompt", "ga-hooks", "ga-core", "ga-artifacts", "acp-agents"])
     assert order1 == order2
     assert order1.index("ga-core") < order1.index("ga-tools") < order1.index("ga-artifacts")
     assert order1.index("acp-agents") < order1.index("conductor-worker")

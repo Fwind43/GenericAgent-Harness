@@ -1,4 +1,4 @@
-"""Tests for #35 (artifact_stat), #36 (background jobs + code_run promotion), and #33 (conductor scheduler non-retry)."""
+"""Tests for #35 (artifact_stat) and #33 (conductor scheduler non-retry)."""
 from __future__ import annotations
 
 import hashlib
@@ -6,17 +6,11 @@ import importlib.util
 import json
 import os
 import sys
-import time
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
-
-from ga_harness.jobs import JobManager
-
 ROOT = Path(__file__).resolve().parent.parent
 ARTIFACTS_MAIN = ROOT / "ga_harness" / "plugins" / "ga-artifacts" / "main.py"
-JOBS_PLUGIN_MAIN = ROOT / "ga_harness" / "plugins" / "ga-jobs" / "main.py"
 CONDUCTOR_MAIN = ROOT / "ga_harness" / "plugins" / "conductor" / "main.py"
 REFLECT_MOD = ROOT / "ga_harness" / "plugins" / "conductor-reflect" / "reflections.py"
 
@@ -29,7 +23,6 @@ def _load(name, path):
 
 
 artifacts_mod = _load("gah_ga_artifacts_test_mod", ARTIFACTS_MAIN)
-jobs_plugin_mod = _load("gah_ga_jobs_test_mod", JOBS_PLUGIN_MAIN)
 conductor_mod = _load("gah_conductor_sched_test_mod", CONDUCTOR_MAIN)
 reflect_mod = _load("gah_reflect_sched_test_mod", REFLECT_MOD)
 
@@ -68,15 +61,6 @@ class FakeCtx:
     def close(self):
         for fn in reversed(self.cleanups):
             fn()
-
-
-def _wait_until(pred, timeout=10.0):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if pred():
-            return True
-        time.sleep(0.05)
-    return pred()
 
 
 def test_artifact_stat_hashes_batch_overwrite_and_tool_after(tmp_path, monkeypatch):
@@ -135,113 +119,6 @@ def test_artifact_stat_hashes_batch_overwrite_and_tool_after(tmp_path, monkeypat
     ctx.emit("ga.tool_after", {"tool_name": "file_write", "args": {"path": "notes.txt"}, "ret": ret, "self": handler})
     assert ret.data["size"] == 5 and "mtime_iso" in ret.data
     ctx.close()
-
-
-def test_job_manager_lifecycle_and_stop(tmp_path):
-    mgr = JobManager(tmp_path / "jobs")
-    try:
-        # 1. Start a fast python job that prints lines and exits 0
-        started = mgr.start(
-            "import time\nfor i in range(3):\n    print(f'line-{i}')\n",
-            cwd=str(tmp_path),
-            shell_type="python",
-            name="quick-job",
-            session_id="s1",
-        )
-        assert started["ok"] is True and started["pid"] > 0 and Path(started["log_path"]).parent == tmp_path / "jobs"
-        jid = started["job_id"]
-        assert _wait_until(lambda: not mgr.status(jid)["running"])
-        st = mgr.status(jid, tail_lines=10)
-        assert st["status"] == "done" and st["exit_code"] == 0
-        assert "line-0" in st["tail"] and "line-2" in st["tail"]
-        assert st["log_size"] > 0 and st["elapsed"] >= 0
-
-        # 2. List jobs and reload registry from disk
-        listed = mgr.list_jobs()
-        assert any(j["job_id"] == jid and j["name"] == "quick-job" for j in listed["jobs"])
-        mgr2 = JobManager(tmp_path / "jobs")
-        st2 = mgr2.status(jid)
-        assert st2["status"] == "done" and st2["exit_code"] == 0
-
-        # 3. Start a long-running job and stop it cleanly
-        long_job = mgr.start(
-            "import time\nprint('started')\ntime.sleep(60)\n",
-            cwd=str(tmp_path),
-            shell_type="python",
-            name="sleeper",
-        )
-        long_id = long_job["job_id"]
-        assert _wait_until(lambda: "started" in mgr.status(long_id)["tail"])
-        assert mgr.status(long_id)["running"] is True
-        stopped = mgr.stop(long_id, force_after=1.0)
-        assert stopped["ok"] is True and stopped["stopped"] is True and stopped["running"] is False
-        assert mgr.status(long_id)["status"] == "stopped"
-    finally:
-        mgr.close(stop_running=True)
-
-
-def test_ga_jobs_plugin_and_code_run_auto_promotion(tmp_path, monkeypatch):
-    monkeypatch.setitem(sys.modules, "agent_loop", SimpleNamespace(StepOutcome=FakeStepOutcome))
-    mgr = JobManager(tmp_path / "jobs")
-    orig_calls = []
-
-    class FakeHandler:
-        def __init__(self, cwd):
-            self.cwd = cwd
-
-        def do_code_run(self, args, response):
-            orig_calls.append(args)
-            return FakeStepOutcome("ran-sync", next_prompt="\n")
-
-    registered = {}
-    disabled = set()
-
-    class FakeTools:
-        cls = FakeHandler
-
-        def disabled_names(self):
-            return set(disabled)
-
-        def register(self, schema, fn):
-            name = schema["function"]["name"]
-            registered[name] = (schema, fn)
-            return lambda: registered.pop(name, None)
-
-    class FakeHost:
-        session_id = "s-jobs"
-
-        def call(self, service, body, timeout=60.0):
-            assert service == "jobs"
-            return mgr.rpc(body)
-
-    ctx = FakeCtx({"ga.tools": FakeTools(), "ga.agent": SimpleNamespace(), "run.host": FakeHost()})
-    jobs_plugin_mod.apply(ctx, {})
-    try:
-        assert {"job_start", "job_status", "job_stop"} <= set(registered)
-        handler = FakeHandler(str(tmp_path))
-
-        # timeout <= 600 goes straight to original do_code_run
-        sync_out = handler.do_code_run({"script": "print(1)", "timeout": 60}, None)
-        assert sync_out.data == "ran-sync" and len(orig_calls) == 1
-
-        # timeout > 600 is promoted automatically to a background job
-        promo = handler.do_code_run({"script": "print('promoted-ok')", "timeout": 900}, None)
-        assert promo.next_prompt == "\n"
-        pdata = json.loads(promo.data)
-        assert pdata["ok"] is True and pdata["promoted_from"] == "code_run"
-        jid = pdata["job_id"]
-        assert _wait_until(lambda: not json.loads(registered["job_status"][1](handler, {"job_id": jid}, None).data)["running"])
-        sdata = json.loads(registered["job_status"][1](handler, {"job_id": jid}, None).data)
-        assert sdata["exit_code"] == 0 and "promoted-ok" in sdata["tail"]
-
-        # When code_run is disabled in ga-tools, wrapper must defer to original refuser
-        disabled.add("code_run")
-        refused = handler.do_code_run({"script": "print(1)", "timeout": 900}, None)
-        assert refused.data == "ran-sync" and len(orig_calls) == 2
-    finally:
-        ctx.close()
-        mgr.close(stop_running=True)
-        assert FakeHandler.do_code_run.__name__ == "do_code_run"
 
 
 def test_conductor_does_not_autopilot_retry_failed_scheduler_run(tmp_path):

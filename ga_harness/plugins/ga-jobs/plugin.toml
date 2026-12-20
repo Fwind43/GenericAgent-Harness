@@ -1,7 +1,0 @@
-name = "ga-jobs"
-category = "extension"
-entry = "main:apply"
-description = "Background job primitives (job_start, job_status, job_stop) backed by the host process, plus automatic promotion of long code_run calls (timeout > 600s)."
-description_zh = "由宿主进程托管的后台长任务工具（job_start、job_status、job_stop），并在 code_run 超时上限（>600s）时自动转为后台作业。"
-inject = ["ga.tools", "ga.agent", "run.host?"]
-worker_only = true

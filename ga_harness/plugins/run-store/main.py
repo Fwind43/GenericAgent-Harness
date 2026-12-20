@@ -1,8 +1,4 @@
 """Frontend-neutral isolated execution service."""
-from pathlib import Path
-
-from ga_harness import paths
-from ga_harness.jobs import JobManager
 from ga_harness.runs import Runs
 from ga_harness.worker import recipe_for
 
@@ -22,11 +18,7 @@ def apply(ctx, config):
                    emit=ctx.emit,
                    cancel_grace=config.get("cancel_grace", 5),
                    plugin_handler=lambda body: _plugin_control(ctx, body))
-    jobs_root = Path(store.path).with_name("jobs") if getattr(store, "path", None) else paths.home() / "jobs"
-    jobs = JobManager(jobs_root)
     disposers = [
-        service.register_rpc("jobs", jobs.rpc),
-        service.register_worker_plugin("ga-jobs"),
         service.register_worker_plugin("ga-artifacts"),
     ]
     store.parallel = True
@@ -35,7 +27,6 @@ def apply(ctx, config):
     def dispose():
         for fn in reversed(disposers):
             fn()
-        jobs.close()
         service.close()
         store.parallel = False
 
