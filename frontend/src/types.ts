@@ -129,18 +129,22 @@ declare global {
   interface Window {
     GAH_LANG: 'zh' | 'en'; T: (zh: string, en: string) => string;
     GAHOutput: {
-      setMarkdown(node: HTMLElement, text: string, streaming?: boolean): void;
+      setMarkdown(node: HTMLElement, text: string, streaming?: boolean, opts?: { baseDir?: string }): void;
       toolSummary(name: string, args?: Json): { kind: string; tool: string; target: string; detail: string };
       isAskUser(name: string): boolean;
       askUserPayload(name: string, args?: Json, data?: Json): { question: string; candidates: string[] } | null;
       copyButton(getText: () => string, label?: string): HTMLButtonElement;
+      copyText?: (text: string) => Promise<void>;
+      copyImage?: (source: HTMLImageElement | string) => Promise<void>;
     };
     GAHFiles: {
       ref(path: string): import('./sdk').FileRef;
-      url(path: string, opts?: { download?: boolean; info?: boolean }): string;
+      url(path: string, opts?: { download?: boolean; info?: boolean; site?: boolean }): string;
       localPath(raw: string): string;
       open(ref: import('./sdk').FileRef | string, event?: MouseEvent): Promise<boolean>;
       addOpener(fn: import('./sdk').FileOpener): () => void;
+      preview?: (src: string, name?: string, path?: string, kind?: 'image' | 'video') => void;
+      previewDoc?: (ref: import('./sdk').FileRef | string, opts?: { source?: boolean; fullscreen?: boolean }) => void;
     };
   }
 }

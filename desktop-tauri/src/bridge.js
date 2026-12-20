@@ -54,11 +54,13 @@
     // Backend pages (attachments, api/file) need this session's cookie: keep them in the app.
     send(url.origin === location.origin ? 'openWindow' : 'openExternal', url.href);
   });
-  // Referenced local files (links and inline video/audio/images served from api/file) get a
+  // Referenced local files (links and inline video/audio served from api/file) get a
   // native file menu, like the Electron shell's "Show in folder" for file links.
+  // Images keep WebView2's native context menu so right-click "Copy image" / "Save image as" works.
   const fileURL = target => {
     if (!(target instanceof Element)) return null;
-    const media = target.closest('video, audio, img');
+    if (target.closest('img')) return null;
+    const media = target.closest('video, audio');
     const link = target.closest('a[href]');
     for (const raw of [media && (media.currentSrc || media.src), link?.href]) {
       if (!raw) continue;

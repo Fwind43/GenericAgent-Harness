@@ -55,7 +55,11 @@ function FileDiff({ f, force }: { f: FileChange; force?: boolean }) {
   const message = f.skipped ? SKIPPED[f.skipped]?.() ?? f.skipped : rows.length ? '' : T('内容没有变化', 'No content change');
   return <Disclosure className="fc-file" chevron="start" title={title} initial={force ?? false}>
     {message ? <div className="fc-msg">{message}</div> : <div className="fc-body">
-      <div className="fc-tools"><CopyButton text={f.diff || ''} label={T('复制差异', 'Copy diff')} /></div>
+      <div className="fc-tools">
+        <button type="button" className="output-copy fc-open" onClick={event => { void window.GAHFiles?.open(f.path, event.nativeEvent); }}
+          title={T('\u67e5\u770b\u6587\u4ef6', 'View file')}><span>{T('\u67e5\u770b\u6587\u4ef6', 'View file')}</span></button>
+        <CopyButton text={f.diff || ''} label={T('复制差异', 'Copy diff')} />
+      </div>
       <div className="fc-diff">{rows.map((r, i) => <div key={i} className={'fc-row ' + r.kind}>
         {r.kind === 'hunk' || r.kind === 'meta' ? <span className="fc-code">{r.text}</span> : <>
           <span className="fc-ln" style={{ width }}>{r.old ?? ''}</span>

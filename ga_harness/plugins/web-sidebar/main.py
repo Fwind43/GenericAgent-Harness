@@ -14,7 +14,9 @@ GET  /api/p/web-sidebar/diff?sid=&path=FILE  -> {path, diff, truncated}
 
 Inspired by omdsh-dev/DSH-better-sidebar (MIT); see NOTICE.md. Written for GA Harness, no code shared.
 """
+from collections import deque
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -145,13 +147,16 @@ def list_dir(root, target, status):
         rel = f"{base}/{entry.name}" if base else entry.name
         is_dir = entry.is_dir()
         try:
-            size = 0 if is_dir else entry.stat().st_size
+            st = entry.stat()
+            size = 0 if is_dir else st.st_size
+            mtime = st.st_mtime
         except OSError:
-            size = 0
+            size, mtime = 0, 0.0
         code = ""
         if status:
             code = (dir_status(status, rel) if is_dir else status.get(rel, "")) or under_untracked(status, rel)
-        entries.append({"name": entry.name, "type": "dir" if is_dir else "file", "size": size, "status": code})
+        entries.append({"name": entry.name, "type": "dir" if is_dir else "file",
+                        "size": size, "mtime": mtime, "status": code})
     return entries, truncated
 
 
@@ -216,23 +221,120 @@ def write_file(root, target, text, mtime, eol="\n", bom=False):
     return {"path": relpath(root, target), "size": st.st_size, "mtime": str(st.st_mtime_ns)}
 
 
+def _no_git(root, target):
+    if target != root and ".git" in target.relative_to(root).parts:
+        raise Fence(403, "refusing to modify inside .git")
+
+
+def create_entry(root, rel, kind, content=""):
+    rel = str(rel or "").replace("\\", "/").strip("/")
+    if not rel:
+        raise Fence(400, "path is required")
+    if kind not in ("file", "dir"):
+        raise Fence(400, "type must be file or dir")
+    root, target = inside(root, rel, must_exist=False)
+    if target == root:
+        raise Fence(400, "invalid path")
+    _no_git(root, target)
+    if not target.parent.exists():
+        raise Fence(404, "parent folder not found")
+    if not target.parent.is_dir():
+        raise Fence(400, "parent is not a folder")
+    if target.exists() or target.is_symlink():
+        raise Fence(409, "already exists")
+    if kind == "dir":
+        target.mkdir()
+        st = target.stat()
+        return {"path": relpath(root, target), "type": "dir", "size": 0, "mtime": st.st_mtime}
+    if not isinstance(content, str):
+        raise Fence(400, "content must be text")
+    data = content.encode("utf-8")
+    if len(data) > TEXT_LIMIT:
+        raise Fence(413, "file too large")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    try:
+        fd = os.open(str(target), flags, 0o666)
+    except FileExistsError:
+        raise Fence(409, "already exists")
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+    st = target.stat()
+    return {"path": relpath(root, target), "type": "file", "size": st.st_size, "mtime": st.st_mtime}
+
+
+def rename_entry(root, rel, target_rel):
+    rel = str(rel or "").replace("\\", "/").strip("/")
+    target_rel = str(target_rel or "").replace("\\", "/").strip("/")
+    if not rel or not target_rel:
+        raise Fence(400, "path and target are required")
+    root, src = inside(root, rel, must_exist=True)
+    _, dst = inside(root, target_rel, must_exist=False)
+    if src == root or dst == root:
+        raise Fence(400, "cannot rename workspace root")
+    _no_git(root, src)
+    _no_git(root, dst)
+    if not dst.parent.is_dir():
+        raise Fence(404, "destination folder not found")
+    if src.is_dir() and dst != src and dst.is_relative_to(src):
+        raise Fence(400, "cannot move a folder into itself")
+    if dst.exists() or dst.is_symlink():
+        try:
+            same = os.path.samefile(src, dst)
+        except OSError:
+            same = False
+        if not same:
+            raise Fence(409, "destination already exists")
+    if str(src) != str(dst):
+        os.rename(src, dst)
+    return {"from": relpath(root, src), "to": relpath(root, dst)}
+
+
+def delete_entry(root, rel):
+    rel = str(rel or "").replace("\\", "/").strip("/")
+    if not rel:
+        raise Fence(400, "path is required")
+    root, target = inside(root, rel, must_exist=True)
+    if target == root:
+        raise Fence(400, "cannot delete workspace root")
+    _no_git(root, target)
+    deleted = relpath(root, target)
+    if target.is_dir() and not target.is_symlink():
+        shutil.rmtree(target)
+    else:
+        target.unlink()
+    return {"deleted": deleted}
+
+
 def search(root, query):
     words = [w for w in query.lower().split() if w]
-    files, scanned, deadline = [], 0, time.monotonic() + SEARCH_SECONDS
+    entries, scanned, deadline = [], 0, time.monotonic() + SEARCH_SECONDS
     if not words:
-        return files, False
-    for base, dirs, names in os.walk(root):
-        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
-        prefix = relpath(root, Path(base))
-        for name in sorted(names):
+        return entries, False
+    root_path = Path(root)
+    queue = deque([root_path])
+    while queue:
+        base = queue.popleft()
+        try:
+            with os.scandir(base) as it:
+                children = sorted(it, key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower()))
+        except OSError:
+            continue
+        prefix = relpath(root_path, base)
+        for entry in children:
+            name = entry.name
+            is_dir = entry.is_dir(follow_symlinks=False)
+            if is_dir and name in SKIP_DIRS:
+                continue
             scanned += 1
             rel = f"{prefix}/{name}" if prefix else name
             low = rel.lower()
             if all(w in low for w in words):
-                files.append(rel)
-            if len(files) >= SEARCH_LIMIT or scanned >= SEARCH_SCAN or time.monotonic() > deadline:
-                return files, True
-    return files, False
+                entries.append({"path": rel, "type": "dir" if is_dir else "file"})
+            if is_dir:
+                queue.append(Path(entry.path))
+            if len(entries) >= SEARCH_LIMIT or scanned >= SEARCH_SCAN or time.monotonic() > deadline:
+                return entries, True
+    return entries, False
 
 
 def diff(root, target, status):
@@ -325,8 +427,21 @@ def apply(ctx, config):
 
     def find(req):
         root, _ = inside(workspace(req), "")
-        files, truncated = search(root, str(req["query"].get("q") or "")[:200])
-        return {"files": files, "truncated": truncated}
+        entries, truncated = search(root, str(req["query"].get("q") or "")[:200])
+        files = [e["path"] for e in entries if e["type"] == "file"]
+        return {"files": files, "entries": entries, "truncated": truncated}
+
+    def create(req):
+        body = req.get("body") or {}
+        return create_entry(workspace(req, "body"), body.get("path"), body.get("type") or "file", body.get("content", ""))
+
+    def rename(req):
+        body = req.get("body") or {}
+        return rename_entry(workspace(req, "body"), body.get("path"), body.get("target"))
+
+    def delete(req):
+        body = req.get("body") or {}
+        return delete_entry(workspace(req, "body"), body.get("path"))
 
     def changes(req):
         root, _ = inside(workspace(req), "")
@@ -372,6 +487,7 @@ def apply(ctx, config):
             raise Fence(422, str(e))
 
     routes = {("GET", "tree"): tree, ("GET", "file"): file_get, ("POST", "file"): file_post,
+              ("POST", "create"): create, ("POST", "rename"): rename, ("POST", "delete"): delete,
               ("GET", "search"): find, ("GET", "git"): changes, ("GET", "diff"): file_diff,
               ("GET", "site"): site, ("GET", "office"): office_get}
     ctx.scope.add(host.register("web-sidebar", script=HERE / "client.js", style=HERE / "client.css", order=60,

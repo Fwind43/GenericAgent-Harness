@@ -341,7 +341,7 @@ class _Handler(BaseHTTPRequestHandler):
                                 "truncated": start > 0, "text": data.decode("utf-8", "replace")})
 
     def _file(self):
-        """GET /api/file?path=P[&info=1][&download=1]: read a referenced local file."""
+        """GET /api/file?path=P[&info=1][&download=1][&site=1]: read a referenced local file."""
         query = parse_qs(urlsplit(self.path).query)
         try:
             target, root = self.frontend.resolve_file(query.get("path", [""])[0])
@@ -358,6 +358,14 @@ class _Handler(BaseHTTPRequestHandler):
         if query.get("info", [""])[0]:
             return self._json(200, {"path": str(target), "name": target.name, "size": size,
                                     "mime": mime, "root": str(root)})
+        if query.get("site", [""])[0]:
+            if target.suffix.lower() not in (".html", ".htm"):
+                return self._json(415, {"error": "only HTML files support site preview"})
+            anchor = Path(target.anchor) if target.anchor else None
+            site_dir = root if (root != anchor and root.is_dir() and target.is_relative_to(root)) else target.parent
+            url = self.frontend.web.site(site_dir) + quote(target.relative_to(site_dir).as_posix())
+            return self._json(200, {"url": url, "path": str(target), "name": target.name,
+                                    "size": size, "root": str(site_dir)})
         inline = mime.startswith(self.frontend.INLINE_TYPES)
         media = mime.startswith(("video/", "audio/"))
         if size > self.frontend.FILE_LIMIT and not media:   # media streams by range, any size
