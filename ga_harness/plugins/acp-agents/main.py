@@ -20,9 +20,12 @@ import threading
 import time
 from types import SimpleNamespace
 
-from ga_harness.worker import WorkerUserError
+from ga_harness.worker import RpcError, WorkerUserError
 
 DIRECT_RPC = 'acp-agents.direct'
+# The host answers the binding lookup on a busy shared lock (big transcripts, many
+# concurrent runs); a slow answer must degrade to a plain GA turn, never fail the run.
+DIRECT_RPC_TIMEOUT = 30
 SLUG = r'[A-Za-z0-9][A-Za-z0-9._:/\[\]@+-]{0,255}'
 # "@claude fix the tests" / "@codex:gpt-5.5 review this" at the start of a user message.
 MENTION = re.compile(r'\s*@([a-z0-9][a-z0-9_-]{0,31})(?::(\S+))?(?:\s+|$)', re.I)
@@ -1698,6 +1701,17 @@ def conductor_of(ctx):
         return None
 
 
+def _direct_call(bridge, body):
+    """Ask the host's direct-chat service; None when the host did not answer in time."""
+    try:
+        return bridge.call(DIRECT_RPC, body, timeout=DIRECT_RPC_TIMEOUT)
+    except RpcError as exc:
+        if 'did not answer' not in str(exc):
+            raise  # cancelled runs and handler errors keep their meaning
+        logging.getLogger('gah.acp').warning('%s; continuing without the ACP binding', exc)
+        return None
+
+
 def direct_request(ctx, config, request, nxt):
     bridge = ctx.get('run.host')
     query = request.get('query') if isinstance(request.get('query'), str) else ''
@@ -1714,7 +1728,11 @@ def direct_request(ctx, config, request, nxt):
         if mention.group(1).lower() not in known or (mention.group(2) and not re.fullmatch(SLUG, mention.group(2))):
             mention = None  # "@someone" that is not an agent stays ordinary text
     ask = {'mention': mention.group(1).lower()} if mention else {}
-    binding = bridge.call(DIRECT_RPC, ask, timeout=10)
+    binding = _direct_call(bridge, ask)
+    if binding is None:
+        if mention:
+            raise WorkerUserError('The host is busy and did not route this @agent message. Please retry.')
+        return nxt(request)
     if not binding.get('enabled'):
         handoff = binding.get('handoff')
         if isinstance(handoff, dict) and handoff.get('text'):
@@ -1824,7 +1842,7 @@ def direct_request(ctx, config, request, nxt):
                                         'resumed': resumed, 'resume_failed': resume_failed}}
         if client.session != binding.get('acp_session'):
             after_ask['acp_session'] = client.session
-        after = bridge.call(DIRECT_RPC, after_ask, timeout=10)
+        after = _direct_call(bridge, after_ask)
         handoff = after.get('handoff') if isinstance(after, dict) else None
         preset_ctx = after.get('preset') if isinstance(after, dict) else None
         found = options_of(result)

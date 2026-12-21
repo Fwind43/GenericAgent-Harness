@@ -181,3 +181,50 @@ def test_turn_finish_still_notes_non_error_stop_reason(acp):
     turn.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "partial"}})
     reply = turn.finish("max_tokens", None, None)
     assert reply == "partial\n\n[Antigravity · gemini-4-neon] 已达到输出上限"
+
+
+def _direct_ctx(call):
+    class Bridge:
+        cancelled = threading.Event()
+
+    bridge = Bridge()
+    bridge.call = call
+
+    class Ctx:
+        def get(self, key):
+            return {"run.host": bridge}.get(key)
+
+        def emit(self, name, data):
+            pass
+
+    return Ctx()
+
+
+def test_direct_request_falls_back_to_ga_when_host_rpc_times_out(acp):
+    from ga_harness.worker import RpcError
+
+    seen = []
+
+    def call(service, body=None, timeout=None):
+        seen.append(timeout)
+        raise RpcError(f"host did not answer {service!r} within {timeout}s")
+
+    reply = acp.direct_request(_direct_ctx(call), {}, {"query": "hi", "source": "user"}, lambda r: "ga-native")
+    assert reply == "ga-native"
+    assert seen == [acp.DIRECT_RPC_TIMEOUT] and acp.DIRECT_RPC_TIMEOUT >= 30
+
+
+def test_direct_request_timeout_on_mention_is_user_error_and_cancel_still_raises(acp):
+    from ga_harness.worker import RpcError
+
+    def slow(service, body=None, timeout=None):
+        raise RpcError(f"host did not answer {service!r} within {timeout}s")
+
+    with pytest.raises(WorkerUserError):
+        acp.direct_request(_direct_ctx(slow), {}, {"query": "@claude hi", "source": "user"}, lambda r: "ga")
+
+    def cancelled(service, body=None, timeout=None):
+        raise RpcError("run was cancelled")
+
+    with pytest.raises(RpcError, match="cancelled"):
+        acp.direct_request(_direct_ctx(cancelled), {}, {"query": "hi", "source": "user"}, lambda r: "ga")
