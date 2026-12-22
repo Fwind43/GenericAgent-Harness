@@ -101,7 +101,7 @@ jobs:
           npm run build
 
       - name: Stage Python runtime and backend
-        working-directory: desktop
+        working-directory: desktop-tauri
         run: node scripts/prepare.mjs
 
       - name: Pack server tarball
