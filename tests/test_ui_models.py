@@ -96,6 +96,9 @@ def test_parallel_page_settings_and_queued_model_survive_reorder(tmp_path):
         agent.llmclients.reverse()
         assert _req(base + "api/state", headers=page)[1]["queued"] == {"model": 1, "effort": "low"}
         assert "queued" not in _req(base + "api/state")[1]
+        # A follow-up run already took the session: the picks wait for its end.
+        fe._apply_queued(second)
+        assert _req(base + "api/state", headers=page)[1]["queued"] == {"model": 1, "effort": "low"}
         store.active.remove(second)
         fe._apply_queued(second)
         assert store.state_of(second)["model_key"] == host._gah_key

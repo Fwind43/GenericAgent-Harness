@@ -172,6 +172,31 @@ def test_run_finish_preserves_session_preset(stores):
     assert saved["preset"] == "creative"
 
 
+def test_error_raised_while_cancelling_is_not_reported(stores):
+    sessions, scope = stores
+    runs = Runs(sessions, scope, lambda *mode: [])
+    sid = sessions.current()["id"]
+    reserve(sessions, sid, "stopped-run")
+    with sessions._db() as db:
+        db.execute("UPDATE runs SET status='cancelling' WHERE id='stopped-run'")
+    runs.live["stopped-run"] = {
+        "messages": [{"role": "user", "text": "hi"},
+                     {"role": "assistant", "text": "", "status": "running", "turns": []}],
+        "state": dict(sessions.get(sid)["state"]),
+        "seq": 0,
+        "calls": {},
+        "finished": SimpleNamespace(set=lambda: None),
+        "process": None,
+        "thread": None,
+        "cancelled": True,
+        "last_checkpoint": 0.0,
+    }
+    runs._finish("stopped-run", "error", "Worker failed (RpcError)")
+    record, message = runs.get("stopped-run"), sessions.get(sid)["messages"][-1]
+    assert record["status"] == message["status"] == "aborted"
+    assert not record["error"] and not message.get("error")
+
+
 def test_request_id_is_durable_scoped_and_preserves_message_metadata(stores):
     sessions, scope = stores
     sid = sessions.current()["id"]

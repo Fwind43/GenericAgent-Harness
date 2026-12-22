@@ -405,7 +405,7 @@ function liveWorkLabel(turns: Turn[], swarm: boolean): string {
 const isAmbientNote = (note: MessageNote) => note.kind === 'files' || (note.kind === 'steer' && !!note.text?.startsWith(SWARM_HEAD));
 function hasTalkItems(
   m: Message, turns: Turn[], running: boolean, hideClosing: boolean,
-  quietChat: boolean, last: boolean, queue: QueueItem[] | undefined,
+  quietChat: boolean, last: boolean, queue: QueueItem[] | undefined, swarm = false,
 ): boolean {
   const effectiveHide = hideClosing && !hasUserSteer(m, queue, quietChat, running, last);
   if (!effectiveHide && running && last) return true;
@@ -420,6 +420,7 @@ function hasTalkItems(
     if (closing && index < turns.length - 1 && turn.tools.length && turn.tools.every(tool => tool.name === FINISH_TOOL)) {
       return true;
     }
+    if (swarm && !effectiveHide && closing && turn.tools.length) return true;
   }
   if (m.notes?.some(note => !effectiveHide || !isAmbientNote(note))) return true;
   const fin = turns.at(-1);
@@ -427,7 +428,7 @@ function hasTalkItems(
   if (quietChat && running && last && (queue ?? []).some(q => q.state === 'steering' && (!!q.text || !!q.attachments?.length))) return true;
   return false;
 }
-function talkItems(m: Message, turns: Turn[], running: boolean, fate: AskFate, hideClosing = false, swarm = false, last = false): TalkItem[] {
+function talkItems(m: Message, turns: Turn[], running: boolean, fate: AskFate, hideClosing = false, swarm = false, last = false, wake = false): TalkItem[] {
   const items: TalkItem[] = [];
   const asks: { at: number; turn: Turn; tool: ToolCall; i: number }[] = [];
   const norm = (t: string) => t.split(/\s+/).filter(Boolean).join(' ');
@@ -472,11 +473,25 @@ function talkItems(m: Message, turns: Turn[], running: boolean, fate: AskFate, h
   // ending this turn"). It stays in the process view, unless real work, a question or a user
   // message came after the report.
   const lastReport = report as { index: number; at: number; length: number } | undefined;
-  const recap = swarm && !!fin && !!lastReport && lastReport.index < turns.length - 1
-    && turns.slice(lastReport.index + 1).every(turn => turn.tools.every(tool => tool.name.startsWith('swarm_')))
-    && norm(fin.reply || '').length < lastReport.length && !/[?\uff1f]/.test(fin.reply || '')
+  const isRecap = (index: number, text: string) => swarm && !!lastReport && lastReport.index < index
+    && turns.slice(lastReport.index + 1, index + 1).every(turn => turn.tools.every(tool => tool.name.startsWith('swarm_')))
+    && norm(text).length < lastReport.length && !/[?\uff1f]/.test(text)
     && !items.some(item => item.user && item.at >= lastReport.at);
-  const muteClosing = hideClosing || recap;
+  const muteClosing = hideClosing || (!!fin && isRecap(turns.length - 1, fin.reply || ''));
+  // The boss often answers the user in the same turn that hands out the work, then ends silently
+  // with swarm_end_turn. Those words are the reply. In a background wake-up only what follows the
+  // user's own message counts; the rest stays in the process view.
+  if (swarm && !hideClosing) {
+    const since = wake ? Math.min(Infinity, ...items.filter(item => item.user).map(item => item.at)) : -Infinity;
+    turns.forEach((turn, index) => {
+      const at = turn.turn ?? index + 1;
+      const text = turn.reply?.trim() || '';
+      if (!text || !turn.tools.length || at <= since || (index === turns.length - 1 && !running)) return;
+      if (turn.tools.some(tool => deliveredSay(tool)) || said.has(norm(text)) || isRecap(index, text)) return;
+      said.add(norm(text));
+      items.push({ at, order: 0, key: `mid-${at}`, copy: text, node: <Markdown text={text} className="body talk-say" /> });
+    });
+  }
   // Stream the closing reply live on user-facing turns (when no tools are attached to the final turn);
   // keep background Swarm wake-ups quiet unless the user steered into them.
   const streamingReply = !muteClosing && running && !!fin && !fin.tools.length && !!fin.reply?.trim() && !said.has(norm(fin.reply));
@@ -556,7 +571,7 @@ export function useChatMessageHidden() {
     if (talk && (turns.length > 0 || running || !!m.notes?.length)) {
       const prevMsg = index > 0 ? messages[index - 1] : undefined;
       const swarmBgWake = swarmBossChat && !!prevMsg && isSwarmWake(prevMsg);
-      return !hasTalkItems(m, turns, running, swarmBgWake, quietChat, index === messages.length - 1, queue);
+      return !hasTalkItems(m, turns, running, swarmBgWake, quietChat, index === messages.length - 1, queue, swarmBossChat);
     }
     return !turns.length && running && !m.text?.trim();
   }, [conductorChat, swarmBossChat, describe, queue]);
@@ -644,7 +659,7 @@ const MessageView = memo(function MessageView({ message: m, last, foldKey, foldC
   const swarmBgWake = swarmBossChat && !!prevMsg && isSwarmWake(prevMsg);
   const hideClosing = swarmBgWake && !hasUserSteer(m, queue, quietChat, running, last);
   const talk = quietChat || turns.some(t => t.tools.some(tool => SAY_TOOLS.has(tool.name)));
-  const items = talk && m.role === 'assistant' && (turns.length > 0 || running || !!m.notes?.length) ? talkItems(m, turns, running, fate, hideClosing, swarmBossChat, last) : null;
+  const items = talk && m.role === 'assistant' && (turns.length > 0 || running || !!m.notes?.length) ? talkItems(m, turns, running, fate, hideClosing, swarmBossChat, last, swarmBgWake) : null;
   // In a conductor/boss chat a message sent mid-run shows at once; steering it in is background work.
   if (items && quietChat && running && last) (queue ?? []).forEach(q => {
     const received = m.notes?.some(note => note.kind === 'steer' && (note.data as { steer_id?: string } | null)?.steer_id === q.id);

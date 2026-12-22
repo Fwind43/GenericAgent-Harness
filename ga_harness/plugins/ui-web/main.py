@@ -1188,7 +1188,8 @@ class WebFrontend:
         if sid is None:
             return
         with self.lock:
-            pending = self._resolved_picks(self.queued.pop(sid, None))
+            queued = self.queued.pop(sid, None)
+            pending = self._resolved_picks(queued)
             if not pending:
                 return
             try:
@@ -1207,7 +1208,14 @@ class WebFrontend:
                 if "effort" in pending:
                     values["effort"] = pending["effort"]
                 if values:
-                    self.sessions.remember_for(sid, **values)
+                    try:
+                        self.sessions.remember_for(sid, **values)
+                    except RuntimeError:
+                        # A follow-up run (swarm wake-up, queued message) already started: keep
+                        # the picks for its end. That run.finished waits on self.lock, so it
+                        # cannot slip past this.
+                        self.queued[sid] = queued
+                        return
                     self._broadcast("snapshot", self.snapshot())
             except Exception:
                 logging.getLogger(__name__).exception("applying queued model/effort failed")

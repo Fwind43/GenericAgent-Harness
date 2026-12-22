@@ -692,9 +692,10 @@ class Runs:
             record = self.get(rid)
             if record["status"] not in ACTIVE:
                 return
-            log.info("run %s finish status=%s error=%s", rid, status, error)
             if record["status"] == "cancelling":
-                status = "aborted"
+                # Whatever the worker raised while being stopped is not a failure of the run.
+                status, error = "aborted", None
+            log.info("run %s finish status=%s error=%s", rid, status, error)
             messages = copy.deepcopy(live["messages"])
             if text is not None and messages and not messages[-1].get("turns"):
                 messages[-1]["text"] = text

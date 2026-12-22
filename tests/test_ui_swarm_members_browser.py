@@ -884,3 +884,61 @@ def test_boss_chat_hides_recap_after_report_and_undelivered_report(output_app, b
         assert not errors, errors
     finally:
         page.close()
+
+
+def test_boss_chat_shows_words_spoken_while_handing_out_work(output_app, browser):
+    """An answer written next to tool calls stays visible when the boss then ends silently."""
+    fe, _, base = output_app
+    sid = fe.sessions.current(light=True)["id"]
+    swarm_dir = PLUGINS / "swarm"
+    state = _mock_swarm_snapshot(sid)
+    state["view"]["questions"] = []
+    fe.web.register("swarm", script=swarm_dir / "client.js", style=swarm_dir / "client.css", order=37, routes={})
+    fe.ctx.on("web.snapshot", lambda data, nxt: nxt({**data, "swarm": state}))
+
+    def tool(name, **args):
+        return {"id": name, "name": name, "args": args, "status": "done", "ok": True, "data": "ok"}
+
+    def user(text):
+        return {"role": "user", "status": "done", "text": text}
+
+    def wake(n):
+        return {"role": "user", "status": "done", "source": "swarm",
+                "text": f"[Swarm] 1 new message(s) for boss\n#{n} From 下载员: ok"}
+
+    def boss(*turns, notes=(), status="done"):
+        return {"role": "assistant", "status": status, "text": "", "notes": list(notes), "turns": [
+            {"turn": i, "status": "done", "reply": reply, "tools": list(tools)}
+            for i, (reply, tools) in enumerate(turns, 1)]}
+
+    send, end = tool("swarm_send", to="下载员", message="换选题"), tool("swarm_end_turn")
+    report = tool("swarm_report", text="这是一段足够长的正式汇报内容，用来和后面的复述区分 REPORT")
+    files = {"kind": "files", "turn": 2, "text": "~ RULES.md", "data": {"base": "/tmp", "files": [
+        {"path": "/tmp/RULES.md", "display": "RULES.md", "added": 1, "removed": 0, "diff": "@@ -1 +1,2 @@\n a\n+b"}]}}
+    fe.messages = [
+        user("都不发，换选题"), boss(("ANSWER-MID", [send]), ("", [tool("code_run")]), ("", [end]), notes=[files]),
+        wake(1), boss(("WAKE-QUIET", [send]), ("", [end])),
+        wake(2), boss(("BEFORE-STEER", [send]), ("AFTER-STEER", [send]), ("", [end]),
+                      notes=[{"kind": "steer", "turn": 1, "text": "先别发"}]),
+        user("进度"), boss(("NARRATE", [report]), ("RECAP", [send]), ("", [end])),
+        user("继续"), boss(("LIVE-MID", [send]), status="running"),
+    ]
+
+    page = browser.new_page(locale="zh-CN", viewport={"width": 1280, "height": 860})
+    errors = []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    try:
+        page.goto(base)
+        page.wait_for_selector("header .gah-sw-chip")
+        thread = page.locator("#thread")
+        for shown in ("ANSWER-MID", "AFTER-STEER", "REPORT", "LIVE-MID"):
+            pw.expect(thread).to_contain_text(shown)
+        for hidden in ("WAKE-QUIET", "BEFORE-STEER", "NARRATE", "RECAP"):
+            pw.expect(thread).not_to_contain_text(hidden)
+        first = thread.locator(".msg.assistant").first
+        text = first.inner_text()
+        assert text.count("ANSWER-MID") == 1
+        assert text.index("ANSWER-MID") < text.index("修改的文件")
+        assert not errors, errors
+    finally:
+        page.close()
