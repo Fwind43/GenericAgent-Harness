@@ -4,7 +4,7 @@
 
 ## 安装
 
-在 [GitHub Releases](https://github.com/Fwind43/GenericAgent-Harness/releases) 中，选择文件名与当前 Release 版本相符的安装包。下表中的 `<版本>` 省略标签开头的 `v`。同页的 `0.1.5` 版 Electron 安装包供旧客户端过渡使用。已有 Electron 用户请先看下方的迁移步骤。
+在 [GitHub Releases](https://github.com/Fwind43/GenericAgent-Harness/releases) 中，选择文件名与当前 Release 版本相符的安装包。下表中的 `<版本>` 省略标签开头的 `v`。同页的 `0.1.5` 版 Electron 安装包供旧客户端过渡使用。Electron 版已停止维护，源码已从仓库移除；已有 Electron 用户请先看下方的迁移步骤。
 
 | 平台 | 安装包 | 打开方式 |
 | --- | --- | --- |
@@ -54,4 +54,4 @@ cargo run --locked --manifest-path desktop-tauri/Cargo.toml
 
 可用 `GAH_TAURI_PYTHON` 选择 Python，`GAH_TAURI_REPO` 选择 Harness 源码目录，`GAH_TAURI_HOME` 选择开发用 Harness 数据目录。交接导入使用安装版的默认路径，启动迁移前请清除开发用目录覆盖。
 
-本地打包先构建共享 Web 前端，在仓库根目录运行 `node desktop/scripts/prepare.mjs`，再进入 `desktop-tauri` 运行 `node scripts/bundle-config.mjs`。Windows 使用 `npx --yes @tauri-apps/cli@2 build --config .bundle-config.json --bundles nsis -- --locked`，macOS 使用 `--bundles app,dmg`，Linux 使用 `--bundles appimage`。安装包在 Cargo 目标目录的 `release/bundle` 下。
+本地打包先构建共享 Web 前端，在仓库根目录运行 `node desktop-tauri/scripts/prepare.mjs`，再进入 `desktop-tauri` 运行 `node scripts/bundle-config.mjs`。Windows 使用 `npx --yes @tauri-apps/cli@2 build --config .bundle-config.json --bundles nsis -- --locked`，macOS 使用 `--bundles app,dmg`，Linux 使用 `--bundles appimage`。安装包在 Cargo 目标目录的 `release/bundle` 下。

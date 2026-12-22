@@ -7,7 +7,6 @@ on:
     branches: [main, desktop]
     tags: ["v*"]
     paths:
-      - "desktop/**"
       - "desktop-tauri/**"
       - ".github/workflows/desktop-tauri.yml"
       - "frontend/**"
@@ -16,7 +15,6 @@ on:
       - ".github/workflows/desktop.yml"
   pull_request:
     paths:
-      - "desktop/**"
       - "desktop-tauri/**"
       - ".github/workflows/desktop-tauri.yml"
       - "frontend/**"
@@ -48,7 +46,7 @@ jobs:
 
       - name: Set version from tag
         if: startsWith(github.ref, 'refs/tags/v')
-        run: node desktop/scripts/set-version.mjs "${{ github.ref_name }}"
+        run: node desktop-tauri/scripts/set-version.mjs "${{ github.ref_name }}"
 
       - name: Build web frontend
         working-directory: frontend
@@ -59,7 +57,7 @@ jobs:
       - name: Build code package and update.json
         run: |
           version=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' ga_harness/__init__.py)
-          python3 desktop/scripts/app_bundle.py "$version" out
+          python3 desktop-tauri/scripts/app_bundle.py "$version" out
 
       - uses: actions/upload-artifact@v4
         with:
@@ -94,7 +92,7 @@ jobs:
 
       - name: Set version from tag
         if: startsWith(github.ref, 'refs/tags/v')
-        run: node desktop/scripts/set-version.mjs "${{ github.ref_name }}"
+        run: node desktop-tauri/scripts/set-version.mjs "${{ github.ref_name }}"
 
       - name: Build web frontend
         working-directory: frontend

@@ -1,11 +1,11 @@
 """Build the code-only update package for a release.
 
-    python desktop/scripts/app_bundle.py <version> <out-dir>
+    python desktop-tauri/scripts/app_bundle.py <version> <out-dir>
 
 Writes <out-dir>/ga-harness-app-<version>.zip (root: ga_harness/) and <out-dir>/update.json,
-read by desktop/src/updater.js. GenericAgent is excluded so updates never overwrite the user's
+read by the desktop shell updaters. GenericAgent is excluded so updates never overwrite the user's
 local GenericAgent directory (which may hold custom optimizations or Agent-managed updates).
-Shell requirements come from desktop/shell.json, per platform:
+Shell requirements come from desktop-tauri/shell.json, per platform:
   required     below it the code package is not applied and a reinstall is needed. Raise it
                only when the code cannot run on older shells (backend.js launch contract,
                bundled Python or its dependencies -- including Python deps the pinned GA adds)

@@ -1,6 +1,6 @@
-"""Fetch the pinned GenericAgent source (desktop/GA_REF) for bundling.
+"""Fetch the pinned GenericAgent source (desktop-tauri/GA_REF) for bundling.
 
-    python desktop/scripts/fetch_ga.py <dest-dir> [--requirements <file>]
+    python desktop-tauri/scripts/fetch_ga.py <dest-dir> [--requirements <file>]
 
 Writes <dest-dir>/genericagent/ (agentmain.py at its root) plus .gah-ga-ref holding the
 commit, which the desktop shell compares to decide whether to refresh the user's copy.
@@ -35,7 +35,7 @@ def read_pin():
             k, v = (s.strip() for s in line.split("=", 1))
             pin[k] = v
     if not pin.get("repo") or not pin.get("ref"):
-        sys.exit("desktop/GA_REF needs `repo = owner/name` and `ref = <commit>`")
+        sys.exit("desktop-tauri/GA_REF needs `repo = owner/name` and `ref = <commit>`")
     return pin["repo"], pin["ref"]
 
 

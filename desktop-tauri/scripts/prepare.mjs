@@ -1,7 +1,7 @@
-// Stages what electron-builder ships as extraResources:
+// Stages what the Tauri bundle ships as resources:
 //   stage/python  standalone CPython (python-build-standalone via `uv python install`)
 //   stage/py      the ga_harness package, including the built ui-web dist and plugin bundles,
-//                 plus stage/py/genericagent: the GA source pinned in desktop/GA_REF
+//                 plus stage/py/genericagent: the GA source pinned in desktop-tauri/GA_REF
 // Requires uv on PATH and a prior `npm run build` in ../frontend.
 // GAH_DESKTOP_PYTHON_VERSION picks the CPython minor (default 3.12).
 import { spawnSync } from 'node:child_process';

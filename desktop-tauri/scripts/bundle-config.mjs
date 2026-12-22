@@ -4,11 +4,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const shell = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const stage = path.join(shell, '..', 'desktop', 'stage');
+const stage = path.join(shell, 'stage');
 const python = process.platform === 'win32' ? 'python/python.exe' : 'python/bin/python3';
 for (const name of [python, 'py/ga_harness/plugins/ui-web/dist/index.html', 'py/genericagent/agentmain.py']) {
   if (!fs.statSync(path.join(stage, name), { throwIfNoEntry: false })?.isFile()) {
-    throw new Error(`Missing staged resource: ${name}. Run desktop/scripts/prepare.mjs first.`);
+    throw new Error(`Missing staged resource: ${name}. Run desktop-tauri/scripts/prepare.mjs first.`);
   }
 }
 
@@ -27,7 +27,7 @@ const config = {
   bundle: {
     active: true,
     createUpdaterArtifacts: signing && installMode === 'both',
-    resources: { '../desktop/stage/python/': 'runtime/python/', '../desktop/stage/py/': 'runtime/py/' },
+    resources: { 'stage/python/': 'runtime/python/', 'stage/py/': 'runtime/py/' },
     windows: { nsis: { installMode, languages: ['SimpChinese', 'English'], displayLanguageSelector: false, template: 'windows/installer.nsi', installerHooks: 'windows/hooks.nsh' } },
   },
 };

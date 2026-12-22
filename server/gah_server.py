@@ -1,12 +1,12 @@
 """Headless launcher for the ga-harness server package (no desktop shell).
 
-Package layout (built by server/build.sh from desktop/stage):
+Package layout (built by server/build.sh from desktop-tauri/stage):
   python/        standalone CPython with ga_harness's and GenericAgent's dependencies
   py/            the ga_harness package (+ built web UI) and py/genericagent (pinned GA source)
   gah-server     shell entry point that runs this file with the bundled interpreter
 
 GenericAgent writes its state next to its code (mykey.py, memory/, temp/), so, like the
-desktop app (desktop/src/backend.js syncBundledGa), the shipped GA is copied once to a
+desktop app, the shipped GA is copied once to a
 writable directory, $GAH_HOME/genericagent by default, when that directory does not exist
 yet. Existing GenericAgent directories are never overwritten so user or Agent-managed
 customizations and updates are preserved.

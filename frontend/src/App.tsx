@@ -12,6 +12,7 @@ import type { RunEvent, WebManifest } from './types';
 import { Settings } from './components/Settings';
 import { GeneralSettings } from './components/GeneralSettings';
 import { UpdateSettings } from './components/UpdateSettings';
+import { ElectronRetiredBanner } from './components/ElectronRetiredBanner';
 import { LogSettings } from './components/LogSettings';
 import { GaRootSettings } from './components/GaRootSettings';
 import { ChatMessage, isHiddenMessage, useChatMessageHidden } from './components/ChatMessage';
@@ -367,6 +368,7 @@ export function App() {
     </aside>
     <div className="scrim" data-gah-close />
     <div className={'main-col' + (page ? ' gah-on-page' : '')}>
+      <ElectronRetiredBanner />
       <header><button type="button" className="icon-btn" id="sideOpen" aria-controls="sidebar" aria-expanded={sidebar} aria-label={T('打开侧边栏', 'Open sidebar')} title={T('展开侧边栏', 'Expand sidebar')} onClick={() => toggleSide(true)}>☰</button>
         {page ? <h2 className="session-title gah-page-title" title={page.label}>{page.label}</h2> : null}
         <span className="gah-chat-head" hidden={!!page}>{sessionTitle ? <h2 className="session-title" title={sessionTitle}>{sessionTitle}</h2> : null}{sessionTitle ? <ModePicker disabled={busy} head /> : null}</span><span className="spacer" />
