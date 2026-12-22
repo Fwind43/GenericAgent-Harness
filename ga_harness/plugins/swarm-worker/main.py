@@ -71,6 +71,7 @@ SHARED_TOOLS = {
                 "message": {"type": "string", "description": "Concrete handoff, request, feedback, or result (include file paths/evidence)."},
                 "thread": {"type": "string", "description": "Optional task-board thread id (e.g. '0614-live'). Employees usually omit this to stay on the active thread they were woken for, or specify it when replying to a particular thread."},
                 "thread_title": {"type": "string", "description": "Optional short human-readable title when starting a new task thread."},
+                "fyi": {"type": "boolean", "description": "Only for messages to 'boss' that need no decision or action (progress, receipts, routine status). They are delivered with the boss's next wake instead of waking it now. Never set it for final results, blockers, questions, or anything urgent."},
             },
             ["to", "message"],
         ),
@@ -294,7 +295,7 @@ You manage an autonomous team of employees for the user.
 MEMBER_PROMPT = """### Swarm Mode — You are employee "{name}"
 Team directory: `{team_dir}`
 - **Your role SOP file**: `{sop_path}` (your current role title, active thread, and SOP are delivered in `[Swarm live state]` at turn start).
-- **Direct collaboration**: Hand off work, ask questions, or request fixes **directly** from teammates with `swarm_send(to="<teammate>", message="...")`. Do NOT bounce routine handoffs through `boss`. Message `boss` only when the full chain/deliverable is complete or you are genuinely blocked. Keep the matching `thread` id when replying across workstreams.
+- **Direct collaboration**: Hand off work, ask questions, or request fixes **directly** from teammates with `swarm_send(to="<teammate>", message="...")`. Do NOT bounce routine handoffs through `boss`. Message `boss` only when the full chain/deliverable is complete or you are genuinely blocked. If you must send `boss` a progress note or receipt that needs no action, set `fyi=true` so it does not interrupt; never use it for final results, blockers, or questions. Keep the matching `thread` id when replying across workstreams.
 - **Concrete handoffs & file identity**: Always include exact file paths, outputs, and requested next action in `swarm_send`. When handing off or reviewing local files, call `artifact_stat(path)` and include its canonical `md5_16`, `size`, and `mtime_iso`.
 - **Authoritative time**: Every turn includes `[Authoritative Time] now = <ISO8601+tz>` from the host clock. Use this timestamp for deadlines, schedules, and time-sensitive receipts.
 - **Self-improvement**: You may record reusable lessons in your personal notes file `{notes_path}`.

@@ -45,6 +45,7 @@ MAX_MESSAGES = 1000
 MAX_DELIVERED_IDS = 500
 INBOX_BATCH = 10
 SEND_BATCH_SECONDS = 0.002
+FYI_HOLD_SECONDS = 600  # longest an FYI-only boss inbox waits while the team works
 SNAPSHOT_INTERVAL = 0.1
 SNAPSHOT_MESSAGES = 120
 THREAD_STATUSES = ("todo", "in_progress", "blocked", "done")
@@ -911,7 +912,8 @@ def apply(ctx, config):
             elif m["kind"] == "system":
                 lines.append(f"#{m['id']} [System] {tag} {m['text']}")
             else:
-                lines.append(f"#{m['id']} From {m['from']} {tag}:\n{m['text']}")
+                note = " (FYI)" if m.get("fyi") else ""
+                lines.append(f"#{m['id']} From {m['from']} {tag}{note}:\n{m['text']}")
         picked_threads = list(dict.fromkeys(
             (m.get("thread") or "main") for m in picked if isinstance(m, dict)
         ))
@@ -1042,6 +1044,30 @@ def apply(ctx, config):
                     thread=eff_tid or "main", kind="system", to_session=team["id"],
                 )
                 _enqueue_inbox(team["boss"], note["id"])
+
+    def _boss_can_wait(team):
+        """True while the boss inbox holds only fresh FYIs and a teammate is still working.
+
+        Any other message, an idle team, or the hold limit releases the whole inbox,
+        so FYIs ride along with the next real wake and can never strand the team.
+        """
+        slot = team["boss"]
+        inbox = set(slot.get("pending_inbox") or ())
+        if not inbox or slot.get("assignment"):
+            return False
+        overflow = slot.get("pending_overflow") or {}
+        queued = [m for m in team["messages"] if m["id"] in inbox]
+        queued += [m for key, m in overflow.items() if int(key) in inbox]
+        if not queued or not all(m.get("fyi") for m in queued):
+            return False
+        if time.time() - min(m["created"] for m in queued) >= FYI_HOLD_SECONDS:
+            return False
+        for member in team["members"].values():
+            mslot = None if member.get("removed") else _member_slot(member)
+            if mslot and (mslot.get("status") in ("running", "starting", "recovering")
+                          or mslot.get("pending_inbox") or mslot.get("assignment")):
+                return True
+        return False
 
     def _reserve(team, actor, thread_id, slot):
         job = slot.get("assignment")
@@ -1205,6 +1231,8 @@ def apply(ctx, config):
                 if actor == BOSS:
                     # User messages always take priority over background [Swarm] wakes.
                     if _user_waiting(slot["session"]):
+                        continue
+                    if _boss_can_wait(team):
                         continue
                 else:
                     # A completion wakes another pass. Don't recount a saturated
@@ -1958,6 +1986,9 @@ def apply(ctx, config):
                 thread=tid, kind="message",
                 from_session=sid, to_session=target_slot["session"],
             )
+            fyi = target_name == BOSS and str(body.get("fyi") or "").strip().lower() in ("true", "1", "yes")
+            if fyi:
+                entry["fyi"] = True
             _enqueue_inbox(target_slot, entry["id"])
 
             # Anti-ping-pong guardrail: alert boss if employees loop too many hops without boss.
@@ -1984,6 +2015,7 @@ def apply(ctx, config):
             "thread": tid,
             "to": target_name,
             "to_session": target_slot["session"],
+            **({"fyi": True} if fyi else {}),
         }
 
     def report_to_user(body):

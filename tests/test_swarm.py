@@ -1348,3 +1348,66 @@ def test_boss_background_wake_yields_to_waiting_user_message(env):
     assert _wait_until(lambda: any(r["session_id"] == boss_id for r in env.runs.started))
     boss_run = next(r for r in env.runs.started if r["session_id"] == boss_id)
     assert "background status" in boss_run["text"]
+
+
+def _fyi_team(env):
+    boss_id = env.boss_id
+    env.ctx.get("swarm.mode").toggle(boss_id, True)
+    runs = {}
+    for name in ("ann", "ben"):
+        env.rpc({"op": "hire", "session_id": boss_id, "name": name, "role": "Worker", "sop": "Work"})
+        sid = env.rpc({"op": "send", "session_id": boss_id, "to": name, "message": f"start {name}"})["to_session"]
+        assert _wait_until(lambda: any(r["session_id"] == sid for r in env.runs.started))
+        runs[name] = next(r for r in env.runs.started if r["session_id"] == sid)
+    return runs, lambda: [r for r in env.runs.started if r["session_id"] == boss_id]
+
+
+def _tell_boss(env, run, text, **extra):
+    return env.rpc({"op": "send", "session_id": run["session_id"], "to": "boss", "message": text, **extra})
+
+
+def test_fyi_waits_while_team_works_and_rides_with_next_real_message(env):
+    runs, boss_runs = _fyi_team(env)
+    assert _tell_boss(env, runs["ann"], "halfway there", fyi=True)["fyi"] is True
+    time.sleep(0.4)
+    assert boss_runs() == []
+
+    assert "fyi" not in _tell_boss(env, runs["ben"], "blocked on login")
+    assert _wait_until(lambda: len(boss_runs()) == 1)
+    text = boss_runs()[0]["text"]
+    assert "(FYI):\nhalfway there" in text and "blocked on login" in text
+    assert text.count("(FYI)") == 1
+
+
+def test_fyi_is_delivered_once_the_whole_team_is_idle(env):
+    runs, boss_runs = _fyi_team(env)
+    _tell_boss(env, runs["ann"], "note one", fyi=True)
+    _tell_boss(env, runs["ben"], "note two", fyi=True)
+    env.runs.finish(env.ctx, runs["ann"]["id"])
+    time.sleep(0.4)
+    assert boss_runs() == []  # ben is still working
+
+    env.runs.finish(env.ctx, runs["ben"]["id"])
+    assert _wait_until(lambda: len(boss_runs()) == 1, timeout=5.0)
+    assert "note one" in boss_runs()[0]["text"] and "note two" in boss_runs()[0]["text"]
+
+
+def test_fyi_hold_limit_releases_inbox_while_team_still_works(env, monkeypatch):
+    runs, boss_runs = _fyi_team(env)
+    real_time = time.time
+    _tell_boss(env, runs["ann"], "long job note", fyi=True)
+    time.sleep(0.4)
+    assert boss_runs() == []
+    monkeypatch.setattr(time, "time", lambda: real_time() + 601)
+    assert _wait_until(lambda: len(boss_runs()) == 1, timeout=5.0)
+    assert "long job note" in boss_runs()[0]["text"]
+
+
+def test_fyi_between_employees_still_wakes_the_teammate(env):
+    runs, _ = _fyi_team(env)
+    env.runs.finish(env.ctx, runs["ben"]["id"])
+    sent = env.rpc({"op": "send", "session_id": runs["ann"]["session_id"], "to": "ben",
+                    "message": "please review", "fyi": True})
+    assert "fyi" not in sent
+    ben = runs["ben"]["session_id"]
+    assert _wait_until(lambda: sum(r["session_id"] == ben for r in env.runs.started) == 2, timeout=5.0)
