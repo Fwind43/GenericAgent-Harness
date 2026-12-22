@@ -62,7 +62,8 @@ from ga_harness.startup import progress
 
 from .handler import _Handler, _asset_url, _clip
 
-EVENTS = ("turn.start", "assistant.delta", "assistant.text", "tool.call", "tool.result", "turn.end", "usage", "usage.total", "llm.start", "llm.timed", "llm.prompt")
+EVENTS = ("turn.start", "assistant.delta", "assistant.text", "tool.call", "tool.result", "turn.end", "usage", "usage.total", "llm.start", "llm.timed", "llm.prompt",
+          "assistant.audience")
 USAGE_KEYS = ("input", "cache_read", "cache_write", "output")
 PROMPT_KEYS = ("kind", "chars", "injected", "text")
 
@@ -1366,6 +1367,8 @@ class WebFrontend:
                 t["summary"] = d.get("summary") or ""
                 t["reply"] = d.get("reply") or ""
                 t["thinking"] = d.get("thinking") or ""
+            elif name == "assistant.audience":
+                t["audience"] = d.get("audience")
             elif name == "tool.call":
                 t["tools"].append({"id": d.get("id"), "name": d.get("name"), "args": d.get("args"),
                                    "status": "running"})

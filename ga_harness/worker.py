@@ -77,6 +77,8 @@ def _llm_failed(text):
     return text.startswith(LLM_ERROR_MARKS[0]) or any(mark in text[-400:] for mark in LLM_ERROR_MARKS)
 EVENTS = ("assistant.delta", "assistant.text", "tool.call", "tool.result", "turn.start", "turn.end",
           "usage", "usage.total", "llm.start", "llm.timed", "llm.prompt",
+          # Whether a turn's words are for the user or stay in the process view.
+          "assistant.audience",
           # Plugins that take over a reply (e.g. another CLI backend) correct the
           # message's display model after the host's initial metadata.
           "assistant.metadata")

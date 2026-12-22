@@ -420,11 +420,12 @@ function hasTalkItems(
     if (closing && index < turns.length - 1 && turn.tools.length && turn.tools.every(tool => tool.name === FINISH_TOOL)) {
       return true;
     }
-    if (swarm && !effectiveHide && closing && turn.tools.length) return true;
+    if (swarm && closing && turn.tools.length && (turn.audience ? turn.audience === 'user' : !effectiveHide)) return true;
   }
   if (m.notes?.some(note => !effectiveHide || !isAmbientNote(note))) return true;
   const fin = turns.at(-1);
-  if (!effectiveHide && fin && !running && fin.reply?.trim()) return true;
+  const finHidden = swarm && fin?.audience ? fin.audience === 'process' : effectiveHide;
+  if (!finHidden && fin && !running && fin.reply?.trim()) return true;
   if (quietChat && running && last && (queue ?? []).some(q => q.state === 'steering' && (!!q.text || !!q.attachments?.length))) return true;
   return false;
 }
@@ -477,17 +478,21 @@ function talkItems(m: Message, turns: Turn[], running: boolean, fate: AskFate, h
     && turns.slice(lastReport.index + 1, index + 1).every(turn => turn.tools.every(tool => tool.name.startsWith('swarm_')))
     && norm(text).length < lastReport.length && !/[?\uff1f]/.test(text)
     && !items.some(item => item.user && item.at >= lastReport.at);
-  const muteClosing = hideClosing || (!!fin && isRecap(turns.length - 1, fin.reply || ''));
+  // The worker marks each turn's words as for the user or not; the rules here only serve turns
+  // recorded before that mark existed (and a reply still streaming).
+  const muteClosing = swarm && fin?.audience ? fin.audience === 'process'
+    : hideClosing || (!!fin && isRecap(turns.length - 1, fin.reply || ''));
   // The boss often answers the user in the same turn that hands out the work, then ends silently
   // with swarm_end_turn. Those words are the reply. In a background wake-up only what follows the
   // user's own message counts; the rest stays in the process view.
-  if (swarm && !hideClosing) {
+  if (swarm) {
     const since = wake ? Math.min(Infinity, ...items.filter(item => item.user).map(item => item.at)) : -Infinity;
     turns.forEach((turn, index) => {
       const at = turn.turn ?? index + 1;
       const text = turn.reply?.trim() || '';
-      if (!text || !turn.tools.length || at <= since || (index === turns.length - 1 && !running)) return;
-      if (turn.tools.some(tool => deliveredSay(tool)) || said.has(norm(text)) || isRecap(index, text)) return;
+      if (!text || !turn.tools.length || (index === turns.length - 1 && !running)) return;
+      if (turn.audience ? turn.audience === 'process' : hideClosing || at <= since || isRecap(index, text)) return;
+      if (turn.tools.some(tool => deliveredSay(tool)) || said.has(norm(text))) return;
       said.add(norm(text));
       items.push({ at, order: 0, key: `mid-${at}`, copy: text, node: <Markdown text={text} className="body talk-say" /> });
     });

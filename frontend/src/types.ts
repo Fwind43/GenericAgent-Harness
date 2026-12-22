@@ -9,6 +9,8 @@ export interface ToolCall {
 export interface Turn {
   turn: number; summary?: string; thinking?: string; reply?: string;
   status?: Status; tools: ToolCall[]; usage?: Usage; llm?: LlmTiming;
+  /** Set by the swarm worker: whether ``reply`` is for the user. Absent on older turns. */
+  audience?: 'user' | 'process';
 }
 /** ``started`` (Unix seconds) is set while the call is in flight; ``seconds``/``ttft`` once it ends. */
 export interface LlmTiming { seconds?: number; ttft?: number | null; started?: number }

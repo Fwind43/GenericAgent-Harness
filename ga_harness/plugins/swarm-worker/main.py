@@ -24,7 +24,8 @@ log = logging.getLogger("gah.swarm-worker")
 WAKE_TAG = "[Swarm]"
 TIME_TAG = "[Authoritative Time] now ="
 STEER_TAG = "[User message sent while you were working"
-_HIDDEN = re.compile(r"<(summary|thinking|think)>.*?</\1>", re.S | re.I)
+# An unclosed block hides the rest, as the transcript shows it.
+_HIDDEN = re.compile(r"<(summary|thinking|think)>.*?(?:</\1>|\Z)", re.S | re.I)
 
 END_ALONE = (
     "[Swarm] Not ended yet: swarm_end_turn was batched with other tool calls. "
@@ -341,6 +342,10 @@ def apply(ctx, config):
         "user_turn": False,
         "replied": False,
         "reported": False,
+        "report_text": "",
+        "worked": False,
+        "turn": None,
+        "audience": None,
         "sent": False,
         "nudged": 0,
         "member_nudged": 0,
@@ -352,7 +357,24 @@ def apply(ctx, config):
 
     def _visible(response):
         text = getattr(response, "content", None)
-        return bool(isinstance(text, str) and _HIDDEN.sub("", text).strip())
+        return _HIDDEN.sub("", text).strip() if isinstance(text, str) else ""
+
+    def _mark(audience):
+        """Record who this turn's words are for; the chat page shows exactly that."""
+        state["audience"] = audience
+        ctx.emit("assistant.audience", {"turn": state["turn"], "audience": audience})
+
+    def _audience(text):
+        """The single rule for "did the boss answer the user": "user" or "process"."""
+        if not state["user_turn"]:
+            return "process"  # background wake-up: only swarm_report speaks to the user
+        report = state["report_text"]
+        if report and not state["worked"]:
+            # A shorter internal recap right after swarm_report is not another reply.
+            words = " ".join(text.split())
+            if words == report or (len(words) < len(report) and not re.search("[?\uff1f]", words)):
+                return "process"
+        return "user"
 
     def rpc(op, args):
         body = {k: v for k, v in (args if isinstance(args, dict) else {}).items() if v is not None}
@@ -363,6 +385,11 @@ def apply(ctx, config):
                 state["sent"] = True
             if op in ("report", "ask_user"):
                 state["reported"] = True
+            if op == "report":
+                state["report_text"] = " ".join(str(body.get("text") or "").split())
+                state["worked"] = False
+                if state["audience"] == "user":
+                    _mark("process")  # the report itself is what the user reads
             return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
         except Exception as exc:
             return f"[Error] swarm {op}: {exc}"
@@ -407,7 +434,7 @@ def apply(ctx, config):
             state["batched"] = True
             return _end_reject("batched_with_other_tools", END_ALONE)
         if (state["role"] == "boss" and state["user_turn"] and state["nudged"] < REPLY_NUDGES
-                and not (state["replied"] or state["reported"] or _visible(response))):
+                and not (state["replied"] or state["reported"] or state["audience"] == "user")):
             state["nudged"] += 1
             return _end_reject("reply_required", REPLY_FIRST)
         if (state["role"] == "member" and not state["user_turn"]
@@ -467,6 +494,8 @@ def apply(ctx, config):
         text = gactx.get("user_input") if isinstance(gactx, dict) else None
         state["user_turn"] = isinstance(text, str) and not text.lstrip().startswith(WAKE_TAG)
         state["replied"] = state["reported"] = state["sent"] = state["batched"] = False
+        state["report_text"], state["worked"] = "", False
+        state["turn"] = state["audience"] = None
         state["nudged"] = state["member_nudged"] = 0
         state["ended_tool_result"] = None
         state["context_injected"] = False
@@ -492,6 +521,7 @@ def apply(ctx, config):
         if STEER_TAG in flat_text:
             state["user_turn"] = True
             state["replied"] = state["reported"] = False
+            state["report_text"] = ""
             state["nudged"] = 0
         if state["role"] in ("boss", "member") and last.get("role") == "user":
             if not state["context_injected"] and any(isinstance(m, dict) and m.get("role") == "system" for m in msgs):
@@ -504,8 +534,18 @@ def apply(ctx, config):
         return nxt(gactx)
 
     def llm_after(gactx, nxt):
-        if isinstance(gactx, dict) and _visible(gactx.get("response")):
-            state["replied"] = True
+        if isinstance(gactx, dict) and state["role"] == "boss":
+            response = gactx.get("response")
+            state["turn"], state["audience"] = gactx.get("turn"), None
+            for call in getattr(response, "tool_calls", None) or ():
+                name = getattr(getattr(call, "function", None), "name", "") or ""
+                if not name.startswith("swarm_"):
+                    state["worked"] = True
+            text = _visible(response)
+            if text:
+                _mark(_audience(text))
+                if state["audience"] == "user":
+                    state["replied"] = True
         return nxt(gactx)
 
     def agent_after(gactx, nxt):

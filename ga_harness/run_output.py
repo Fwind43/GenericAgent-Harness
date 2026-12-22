@@ -41,6 +41,8 @@ def apply_event(messages, name, data):
     elif name == "assistant.text":
         turn.update({k: data.get(k) or "" for k in ("summary", "reply", "thinking")})
         # The completion text is authoritative; chunks are retained as fallback.
+    elif name == "assistant.audience":
+        turn["audience"] = data.get("audience")
     elif name == "tool.call":
         turn["tools"].append({"id": data.get("id"), "name": data.get("name"),
                               "args": copy.deepcopy(data.get("args")), "status": "running"})
