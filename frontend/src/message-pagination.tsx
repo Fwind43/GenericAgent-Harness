@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { T } from './i18n';
-import { host, useHost } from './store';
+import { host, useHostSelector } from './store';
 import type { Message } from './types';
 
 const PAGE = 12, WINDOW = PAGE * 3, ESTIMATE = 160;
@@ -36,7 +36,7 @@ export function useMessageWindow(
   sid: string | undefined, messages: Message[], root: RefObject<HTMLElement | null>, stick: RefObject<boolean>,
   position?: RefObject<MessageWindowPosition | null>, hidden?: MessageHiddenFn,
 ) {
-  const switching = !!useHost().switchingSession;
+  const switching = useHostSelector(s => !!s.switchingSession);
   const tail = Math.max(0, messages.length - PAGE);
   const saved = position?.current?.win.sid === sid ? position?.current : null;
   const [win, setWin] = useState<Window | undefined>(saved?.win);

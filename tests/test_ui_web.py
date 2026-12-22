@@ -939,3 +939,94 @@ def test_ui_web_upload_and_site_etag_revalidation(tmp_path, monkeypatch):
     finally:
         off()
         rt.dispose()
+
+
+def test_ui_web_sse_filters_run_events_by_view_and_no_deltas(tmp_path):
+    rt, fe, off, base = _start(tmp_path)
+    try:
+        sid_a, sid_b = "sid-a", "sid-b"
+
+        def _open_custom(qs):
+            sse = _SSE(urllib.request.urlopen(base + "api/events?" + qs, timeout=5))
+            while True:
+                line = sse.readline()
+                if not line:
+                    raise AssertionError("SSE closed before first event")
+                if line.strip() and not line.startswith(b":"):
+                    return sse, line.strip()
+
+        # Tab1 views sid_a; island connects with no_deltas=1
+        sse_tab, first_tab = _open_custom(f"gah_view={sid_a}&cid=tab-1")
+        assert first_tab == b"event: snapshot"
+        sse_tab.readline(); sse_tab.readline()
+        tab_snap_id = sse_tab.ids[-1]
+
+        sse_island, first_island = _open_custom("no_deltas=1")
+        assert first_island == b"event: snapshot"
+        sse_island.readline(); sse_island.readline()
+
+        # Emit run.event on sid_b (unviewed by tab-1):
+        # 1) delta -> neither tab-1 nor island should receive it (and sid_b marked unbuffered)
+        fe._on_run_event({
+            "session_id": sid_b, "run_id": "r-b", "seq": 1,
+            "name": "assistant.delta", "data": {"turn": 0, "part": "reply", "text": "hidden"},
+        })
+        # 2) tool.call on sid_b -> island receives it, tab-1 does not
+        fe._on_run_event({
+            "session_id": sid_b, "run_id": "r-b", "seq": 2,
+            "name": "tool.call", "data": {"turn": 0, "call_id": "c1", "name": "code_run", "args": {}},
+        })
+        # 3) delta on sid_a -> tab-1 receives it, island skips it
+        fe._on_run_event({
+            "session_id": sid_a, "run_id": "r-a", "seq": 1,
+            "name": "assistant.delta", "data": {"turn": 0, "part": "reply", "text": "visible"},
+        })
+        # 4) tool.call on sid_a -> both receive it
+        fe._on_run_event({
+            "session_id": sid_a, "run_id": "r-a", "seq": 2,
+            "name": "tool.call", "data": {"turn": 0, "call_id": "c2", "name": "code_run", "args": {}},
+        })
+
+        # Tab-1 should see only sid_a's delta + tool.call (sid_b skipped)
+        k1, d1 = _read_event(sse_tab)
+        k2, d2 = _read_event(sse_tab)
+        assert (k1, d1["session_id"], d1["name"]) == (b"event: run.event", sid_a, "assistant.delta")
+        assert (k2, d2["session_id"], d2["name"]) == (b"event: run.event", sid_a, "tool.call")
+
+        # Island should see only tool.call for sid_b then sid_a (both deltas skipped)
+        ik1, id1 = _read_event(sse_island)
+        ik2, id2 = _read_event(sse_island)
+        assert (ik1, id1["session_id"], id1["name"]) == (b"event: run.event", sid_b, "tool.call")
+        assert (ik2, id2["session_id"], id2["name"]) == (b"event: run.event", sid_a, "tool.call")
+
+        # Switch tab-1's viewed session to sid_b via HTTP header X-GAH-Client + X-GAH-Session
+        req = urllib.request.Request(
+            base + "api/state",
+            headers={"X-GAH-Session": sid_b, "X-GAH-Client": "tab-1"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as r:
+            assert r.status == 200
+
+        # Emit on sid_a (now unviewed by tab-1) then sid_b (now viewed by tab-1)
+        fe._on_run_event({
+            "session_id": sid_a, "run_id": "r-a", "seq": 3,
+            "name": "assistant.delta", "data": {"turn": 0, "part": "reply", "text": "skip-a"},
+        })
+        fe._on_run_event({
+            "session_id": sid_b, "run_id": "r-b", "seq": 3,
+            "name": "assistant.delta", "data": {"turn": 0, "part": "reply", "text": "now-b"},
+        })
+        k3, d3 = _read_event(sse_tab)
+        assert (k3, d3["session_id"], d3["data"]["text"]) == (b"event: run.event", sid_b, "now-b")
+
+        sse_tab.close()
+        sse_island.close()
+
+        # Reconnect to sid_b with old last id must fall back to full snapshot because
+        # sid_b had unbuffered events while nobody watched it.
+        sse_re, first_re = _open_custom(f"last={urllib.parse.quote(tab_snap_id)}&gah_view={sid_b}&cid=tab-1")
+        assert first_re == b"event: snapshot"
+        sse_re.close()
+    finally:
+        off()
+        rt.dispose()

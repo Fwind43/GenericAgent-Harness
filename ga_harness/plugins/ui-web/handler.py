@@ -155,6 +155,10 @@ class ClientQueue(queue.Queue):
     def _init(self, maxsize):
         super()._init(maxsize)
         self.pending_bytes = 0
+        # Optional client-side SSE filters (None / False = receive everything, legacy default).
+        self.view_sid = None
+        self.client_id = None
+        self.skip_deltas = False
 
     def _put(self, item):
         super()._put(item)
@@ -585,11 +589,15 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _viewing(self, serve):
         """Serve one request as the client that sent it: each page names the chat it shows."""
+        qs = parse_qs(urlsplit(self.path).query)
+        sid = (self.headers.get("X-GAH-Session") or qs.get("gah_view", [""])[0]).strip()
+        cid = (self.headers.get("X-GAH-Client") or qs.get("cid", [""])[0]).strip()
+        if cid and sid and hasattr(self.frontend, "set_client_view"):
+            self.frontend.set_client_view(cid, sid)
         sessions = getattr(self.frontend, "sessions", None)
         if sessions is None or not hasattr(sessions, "view"):
             return serve()
-        sid = self.headers.get("X-GAH-Session") or parse_qs(urlsplit(self.path).query).get("gah_view", [""])[0]
-        sessions.view(sid.strip() or None)
+        sessions.view(sid or None)
         try:
             return serve()
         finally:
@@ -764,7 +772,15 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(*self.frontend.submit(body.get("task"), session_id=body.get("session_id"), source=body.get("source", "user"),
                                           attachments=body.get("attachments")))
         elif path == "/api/sessions":
-            self._json(*self.frontend.session_action(body))
+            cid = (self.headers.get("X-GAH-Client") or "").strip()
+            if cid and body.get("action") == "select" and isinstance(body.get("id"), str) and body["id"].strip():
+                if hasattr(self.frontend, "set_client_view"):
+                    self.frontend.set_client_view(cid, body["id"].strip())
+            status, payload = self.frontend.session_action(body)
+            if cid and status == 200 and isinstance(payload, dict) and payload.get("session_id"):
+                if hasattr(self.frontend, "set_client_view"):
+                    self.frontend.set_client_view(cid, payload["session_id"])
+            self._json(status, payload)
         elif path == "/api/plugins/import":
             self._json(*self.frontend.plugin_import(
                 {k: body[k] for k in ("url", "ref", "subdir") if body.get(k)},
@@ -796,11 +812,19 @@ class _Handler(BaseHTTPRequestHandler):
         # A reconnecting page passes the id of the last event it applied; if the backlog still
         # covers it, replay only the gap. The browser's own Last-Event-ID is ignored on purpose:
         # the page may have reloaded state over HTTP since, and replaying onto that duplicates.
-        last = parse_qs(urlsplit(self.path).query).get("last", [""])[0].strip()
+        qs = parse_qs(urlsplit(self.path).query)
+        last = qs.get("last", [""])[0].strip()
+        cid = qs.get("cid", [""])[0].strip() or None
+        view_sid = qs.get("gah_view", [""])[0].strip() or None
+        q.client_id = cid
+        q.view_sid = view_sid
+        q.skip_deltas = qs.get("no_deltas", [""])[0].strip().lower() in ("1", "true")
         try:
             with fe.lock:  # snapshot + subscribe atomically: no chunk lost or duplicated
                 base = fe.subscribe(q, last)
                 snap = None if base is None else fe.snapshot()
+                if snap is not None and cid and not q.view_sid and snap.get("session_id"):
+                    fe.set_client_view(cid, snap["session_id"])
             # Serialize outside the lock, like /api/state: the snapshot is a private copy, and
             # encoding a long transcript would otherwise stall every other request and run event.
             if base is None:

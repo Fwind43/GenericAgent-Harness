@@ -1,5 +1,5 @@
-import { useSyncExternalStore } from 'react';
-import { isServerSnapshot, markServerSnapshot, request, setViewing, viewing } from './api';
+import { useRef, useSyncExternalStore } from 'react';
+import { clientId, isServerSnapshot, markServerSnapshot, request, setViewing, viewing } from './api';
 import { T, errorText } from './i18n';
 import type { HostSnapshot, HostState, Message, NoticeAction, Session, Turn, Usage, WebManifest, RunEvent } from './types';
 
@@ -210,14 +210,22 @@ export class HostStore {
     this.runSeq.set(event.run_id, event.seq);
     ++this.refreshVersion;
     const previous = state.runs?.find(run => run.id === event.run_id);
-    if (!current && kind === 'run.event' && previous && previous.status === (event.run?.status ?? previous.status)) {
+    const sameRunStatus = !!(previous && previous.status === (event.run?.status ?? previous.status));
+    if (!current && kind === 'run.event' && sameRunStatus) {
       if (typeof previous.seq !== 'number' || event.seq > previous.seq) previous.seq = event.seq;
       this.emit(kind, event);
       return;
     }
-    const record = event.run ?? (previous ? { ...previous, seq: event.seq } : undefined);
-    const runs = record ? [record, ...(state.runs ?? []).filter(run => run.id !== record.id)] : state.runs;
-    let next: HostState = { ...state, runs };
+    let runs = state.runs;
+    if (kind === 'run.event' && sameRunStatus && !event.run) {
+      // Keep state.runs reference stable across high-frequency streaming deltas so memoized
+      // sidebar / plugin views subscribed to runs do not re-render on every token.
+      if (typeof previous.seq !== 'number' || event.seq > previous.seq) previous.seq = event.seq;
+    } else {
+      const record = event.run ?? (previous ? { ...previous, seq: event.seq } : undefined);
+      runs = record ? [record, ...(state.runs ?? []).filter(run => run.id !== record.id)] : state.runs;
+    }
+    let next: HostState = runs === state.runs ? { ...state } : { ...state, runs };
     if (current) {
       if (event.messages) {
         const windowed = event.messages_total !== undefined && event.messages_total === (event.messages_start ?? 0) + event.messages.length;
@@ -327,7 +335,8 @@ export class HostStore {
       const query = new URLSearchParams();
       if (this.lastId) query.set('last', this.lastId);
       if (viewing()) query.set('gah_view', viewing());
-      const es = this.source = new EventSource(query.size ? `/api/events?${query}` : '/api/events');
+      query.set('cid', clientId());
+      const es = this.source = new EventSource(`/api/events?${query}`);
       seen = Date.now();
       const alive = () => { if (this.source === es) seen = Date.now(); };
       const listen = <D,>(name: string, fn: (data: D) => void) => es.addEventListener(name, event => {
@@ -515,3 +524,16 @@ export class HostStore {
 }
 export const host = new HostStore();
 export const useHost = () => useSyncExternalStore(host.subscribe, host.getSnapshot, host.getSnapshot);
+export function useHostSelector<T>(
+  selector: (snapshot: HostSnapshot) => T,
+  equals: (a: T, b: T) => boolean = Object.is,
+): T {
+  const cache = useRef<{ init: boolean; value: T }>({ init: false, value: undefined as T });
+  const get = () => {
+    const next = selector(host.getSnapshot());
+    if (cache.current.init && equals(cache.current.value, next)) return cache.current.value;
+    cache.current = { init: true, value: next };
+    return next;
+  };
+  return useSyncExternalStore(host.subscribe, get, get);
+}

@@ -3,11 +3,11 @@ import { createPortal } from 'react-dom';
 import { T } from '../i18n';
 import { Icon } from '../plugin-kit';
 import { settings, useSettings } from '../settings';
-import { useHost } from '../store';
+import { useHostSelector } from '../store';
 
 export function Settings({ children }: { children: ReactNode }) {
   const { open, active, sections } = useSettings();
-  const { changing } = useHost();
+  const changing = useHostSelector(s => s.changing);
   const ref = useRef<HTMLDialogElement>(null);
   useLayoutEffect(() => {
     const dialog = ref.current;

@@ -284,3 +284,71 @@ def test_fold_notes_keeps_attachment_only_steer_notes():
     assert notes[1]["text"] == "好好看看这个" and notes[1]["turn"] == 2
     assert notes[1]["data"]["steer_id"] == "text-and-img"
     assert notes[1]["data"]["attachments"] == [att]
+
+
+def test_runs_monitor_coalesces_consecutive_same_part_deltas(stores):
+    import threading
+    import time
+    sessions, scope = stores
+    received = []
+    runs = Runs(
+        sessions, scope, recipe=lambda: None,
+        emit=lambda name, data: received.append((data["name"], data["data"])) if name == "run.event" else None,
+        event_retention=0,
+    )
+
+    class _FakeConn:
+        def __init__(self, packets):
+            self._packets = list(packets)
+
+        def poll(self, _timeout=0):
+            return bool(self._packets)
+
+        def recv(self):
+            return self._packets.pop(0)
+
+        def close(self):
+            pass
+
+    class _FakeProc:
+        def is_alive(self):
+            return False
+
+        def join(self, timeout=None):
+            pass
+
+    sid = sessions.current()["id"]
+    rid = "coalesce-run"
+    now = time.time()
+    with sessions._db() as db:
+        db.execute(
+            "INSERT INTO runs(id, session_id, source, status, workspace, project_id, created, seq) "
+            "VALUES(?, ?, 'test', 'running', '', '', ?, 0)",
+            (rid, sid, now),
+        )
+    live = {
+        "session_id": sid, "seq": 0, "dirty": False, "state": {}, "calls": {},
+        "messages": [{"role": "user", "text": "hi"}, {"role": "assistant", "run_id": rid, "status": "running", "turns": []}],
+        "flushed": time.monotonic(), "timeout": 0, "started": time.monotonic(), "cancel_at": None,
+        "finished": threading.Event(), "send_lock": threading.Lock(),
+        "process": _FakeProc(),
+        "connection": _FakeConn([
+            {"kind": "event", "name": "assistant.delta", "data": {"turn": 0, "part": "thinking", "text": "a"}},
+            {"kind": "event", "name": "assistant.delta", "data": {"turn": 0, "part": "thinking", "text": "b"}},
+            {"kind": "event", "name": "assistant.delta", "data": {"turn": 0, "part": "reply", "text": "hel"}},
+            {"kind": "event", "name": "assistant.delta", "data": {"turn": 0, "part": "reply", "text": "lo"}},
+            {"kind": "event", "name": "assistant.delta", "data": {"turn": 0, "part": "reply", "text": "!"}},
+            {"kind": "event", "name": "tool.call", "data": {"turn": 0, "call_id": "c1", "name": "code_run", "args": {}}},
+            {"kind": "done", "text": "hello!", "state": None},
+        ]),
+    }
+    runs.live[rid] = live
+    try:
+        runs._monitor(rid, live)
+        assert received == [
+            ("assistant.delta", {"turn": 0, "part": "thinking", "text": "ab"}),
+            ("assistant.delta", {"turn": 0, "part": "reply", "text": "hello!"}),
+            ("tool.call", {"turn": 0, "call_id": "c1", "name": "code_run", "args": {}}),
+        ]
+    finally:
+        runs.close()

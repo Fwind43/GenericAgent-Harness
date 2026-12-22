@@ -7,6 +7,7 @@ import multiprocessing
 import os
 import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -379,9 +380,57 @@ def run_worker(connection, recipe, payload):
     runtime = Runtime()
     send_lock = threading.Lock()
     started = False
+    delta_buf = None      # [turn, part, [chunks...], base_data]
+    delta_timer = None
+    delta_sent_at = 0.0
+    DELTA_COALESCE_SEC = 0.04  # coalesce consecutive assistant.delta bursts (first chunk immediate)
+
+    def _flush_delta_locked():
+        nonlocal delta_buf, delta_timer, delta_sent_at
+        if delta_timer is not None:
+            delta_timer.cancel()
+            delta_timer = None
+        if delta_buf is None:
+            return
+        turn, part, chunks, base_data = delta_buf
+        delta_buf = None
+        delta_sent_at = time.monotonic()
+        merged = {**base_data, "turn": turn, "part": part, "text": "".join(chunks)}
+        connection.send({"kind": "event", "name": "assistant.delta", "data": merged})
+
+    def _flush_delta_timer():
+        with send_lock:
+            try:
+                _flush_delta_locked()
+            except (EOFError, OSError):
+                pass
 
     def send(kind, **data):
+        nonlocal delta_buf, delta_timer, delta_sent_at
         with send_lock:
+            if (kind == "event" and data.get("name") == "assistant.delta"
+                    and isinstance(data.get("data"), dict)):
+                payload_d = data["data"]
+                turn, part = payload_d.get("turn"), payload_d.get("part")
+                text = payload_d.get("text") or ""
+                now = time.monotonic()
+                if delta_buf is not None and (delta_buf[0] != turn or delta_buf[1] != part):
+                    _flush_delta_locked()
+                if delta_buf is None and now - delta_sent_at >= DELTA_COALESCE_SEC:
+                    delta_sent_at = now
+                    connection.send(dict(kind=kind, **data))
+                    return
+                if delta_buf is None:
+                    delta_buf = [turn, part, [text], payload_d]
+                    delay = max(0.005, DELTA_COALESCE_SEC - (now - delta_sent_at))
+                    delta_timer = threading.Timer(delay, _flush_delta_timer)
+                    delta_timer.daemon = True
+                    delta_timer.start()
+                else:
+                    delta_buf[2].append(text)
+                return
+            if delta_buf is not None:
+                _flush_delta_locked()
             connection.send(dict(kind=kind, **data))
 
     try:
@@ -556,5 +605,9 @@ def run_worker(connection, recipe, payload):
                    else f"Worker failed ({type(error).__name__})")
         send("error", error=message, state=state)
     finally:
+        with send_lock:
+            if delta_timer is not None:
+                delta_timer.cancel()
+                delta_timer = None
         runtime.dispose()
         connection.close()

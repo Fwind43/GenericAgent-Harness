@@ -754,15 +754,42 @@ class WebFrontend:
         self._seq = 0
         self._backlog = collections.deque()
         self._backlog_bytes = 0
+        # Highest _seq skipped from _backlog per session_id when no SSE client was viewing it.
+        # Lets subscribe() safely fall back to a snapshot if a reconnecting client missed skipped events.
+        self._unbuffered_sids = {}
         self.server = None
         self.url = None
         self.stopped = threading.Event()
         self._timeout = None
         self.web = WebHost(self)
         if self.runs:
-            for kind in ("run.started", "run.event", "run.cancelling", "run.finished"):
+            for kind in ("run.started", "run.cancelling", "run.finished"):
                 ctx.on(kind, lambda data, kind=kind: self.broadcast(kind, _slim_event(data)))
+            ctx.on("run.event", self._on_run_event)
             ctx.on("run.finished", lambda data: self._apply_queued((data or {}).get("session_id")))
+
+    def _on_run_event(self, data):
+        self._broadcast("run.event", data, slim=True)
+
+    @staticmethod
+    def _wants_event(q, kind, event_sid, is_delta):
+        if kind != "run.event":
+            return True
+        if is_delta and getattr(q, "skip_deltas", False):
+            return False
+        view_sid = getattr(q, "view_sid", None)
+        if view_sid is None or not event_sid:
+            return True
+        return view_sid == event_sid
+
+    def set_client_view(self, client_id, session_id):
+        """Update the viewed session for an SSE client so only its run.event stream is pushed."""
+        if not client_id or not session_id:
+            return
+        with self._clients_lock:
+            for q in self.clients:
+                if getattr(q, "client_id", None) == client_id:
+                    q.view_sid = session_id
 
     def broadcast(self, kind, data):
         self._broadcast(kind, data)
@@ -771,19 +798,30 @@ class WebFrontend:
         self.broadcast("web.plugins", self.web.manifest())
 
     # ---- state + fan-out ----
-    def _broadcast(self, kind, data):
-        body = f"event: {kind}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+    def _broadcast(self, kind, data, *, slim=False):
+        event_sid = data.get("session_id") if kind == "run.event" and isinstance(data, dict) else None
+        is_delta = kind == "run.event" and isinstance(data, dict) and data.get("name") == "assistant.delta"
+        if kind == "run.event":
+            with self._clients_lock:
+                has_target = any(self._wants_event(q, kind, event_sid, is_delta) for q in self.clients)
+                if not has_target:
+                    self._seq += 1
+                    if event_sid:
+                        self._unbuffered_sids[event_sid] = self._seq
+                    return
+        payload = _slim_event(data) if slim else data
+        body = f"event: {kind}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
         # Number, buffer and fan out under one lock so a resuming stream (see subscribe) gets
         # every event after its last id exactly once, in order.
         with self._clients_lock:
             self._seq += 1
             msg = f"id: {self._epoch}-{self._seq}\n{body}"
-            self._backlog.append((self._seq, msg))
+            self._backlog.append((self._seq, kind, event_sid, is_delta, msg))
             self._backlog_bytes += len(msg)
             while self._backlog and (len(self._backlog) > BACKLOG_EVENTS
                                      or self._backlog_bytes > BACKLOG_BYTES):
-                self._backlog_bytes -= len(self._backlog.popleft()[1])
-            clients = list(self.clients)
+                self._backlog_bytes -= len(self._backlog.popleft()[4])
+            clients = [q for q in self.clients if self._wants_event(q, kind, event_sid, is_delta)]
             stalled = [q for q in clients
                        if q.qsize() >= CLIENT_QUEUE_EVENTS
                        or getattr(q, "pending_bytes", 0) >= CLIENT_QUEUE_BYTES]
@@ -817,10 +855,15 @@ class WebFrontend:
             epoch, _, seq = (last_id or "").partition("-")
             if epoch == self._epoch and seq.isdigit():
                 seq = int(seq)
+                view_sid = getattr(q, "view_sid", None)
+                if view_sid is None:
+                    unbuffered_after = any(n > seq for n in self._unbuffered_sids.values())
+                else:
+                    unbuffered_after = self._unbuffered_sids.get(view_sid, 0) > seq
                 first = self._backlog[0][0] if self._backlog else self._seq + 1
-                if first - 1 <= seq <= self._seq:
-                    for n, msg in self._backlog:
-                        if n > seq:
+                if not unbuffered_after and first - 1 <= seq <= self._seq:
+                    for n, kind, event_sid, is_delta, msg in self._backlog:
+                        if n > seq and self._wants_event(q, kind, event_sid, is_delta):
                             q.put(msg)
                     return None
             return f"{self._epoch}-{self._seq}"

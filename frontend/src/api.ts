@@ -14,13 +14,19 @@ export const isServerSnapshot = (value: object) => serverSnapshots.has(value);
 const VIEW_KEY = 'gah.view';
 let viewed = '';
 try { viewed = sessionStorage.getItem(VIEW_KEY) ?? ''; } catch { /* storage unavailable */ }
+const CLIENT_ID = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+  ? crypto.randomUUID()
+  : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+export const clientId = () => CLIENT_ID;
 export const viewing = () => viewed;
 export function setViewing(id: string | null | undefined) {
   if (!id || id === viewed) return;
   viewed = id;
   try { sessionStorage.setItem(VIEW_KEY, id); } catch { /* storage unavailable */ }
 }
-export const viewHeaders = (): Record<string, string> => (viewed ? { 'X-GAH-Session': viewed } : {});
+export const viewHeaders = (): Record<string, string> => (
+  viewed ? { 'X-GAH-Session': viewed, 'X-GAH-Client': CLIENT_ID } : { 'X-GAH-Client': CLIENT_ID }
+);
 
 export const REQUEST_TIMEOUT_MS = 30000;
 /** Definite HTTP error returned by the server (as opposed to an ambiguous timeout or network drop). */

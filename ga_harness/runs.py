@@ -71,6 +71,10 @@ class Runs:
         self.rpc = {}
         self.worker_plugins = {}
         self.lock = sessions.lock
+        # Serializes SQLite writes from parallel run monitors without holding
+        # ``self.lock``, avoiding WAL SQLITE_BUSY backoff sleeps while keeping
+        # concurrent WAL readers (API snapshots, session switches) lock-free.
+        self._db_write_lock = threading.Lock()
         self.emit = emit or (lambda name, data: None)
         self.cancel_grace = max(0.1, float(cancel_grace))
         self.process_context = process_context or multiprocessing.get_context("spawn")
@@ -233,6 +237,14 @@ class Runs:
         if deleted:
             log.info("pruned %d run events of %d runs ended before the retention window", deleted, len(ids))
         return deleted
+
+    def _append_seq(self, rid, seq, kind, data):
+        payload = json.dumps(data, ensure_ascii=False, allow_nan=False)
+        with self._db_write_lock:
+            with self.sessions._db() as db:
+                db.execute("INSERT INTO run_events VALUES(?,?,?,?,?)",
+                           (rid, seq, kind, payload, time.time()))
+                db.execute("UPDATE runs SET seq=MAX(seq, ?) WHERE id=?", (seq, rid))
 
     def _append(self, db, rid, kind, data):
         seq = self._next_seq(db, rid)
@@ -469,14 +481,15 @@ class Runs:
                 if live is None:
                     return
                 noted = self._fold_notes(live["messages"], data)
-                with self.sessions._db() as db:
-                    seq = self._append(db, rid, "run.event", {"name": name, "data": data})
+                live["seq"] = seq = live["seq"] + 1
                 if noted:
                     # Saved by the regular checkpoint, never under ``self.lock``.
                     live["dirty"] = True
                 flush = noted and self._flush_due(live)
                 record = {"id": rid, "session_id": live["session_id"], "seq": seq}
                 message = live["messages"][-1]
+            # Commit outside ``self.lock`` so parallel runs never stall API reads or each other.
+            self._append_seq(rid, seq, "run.event", {"name": name, "data": data})
             self._notify("run.event", record, name=name, data=data, message=message)
             if flush:
                 self._flush(rid, live)
@@ -489,22 +502,20 @@ class Runs:
             messages = live["messages"]
             now = time.monotonic()
             apply_event(messages, name, data)
-            if name in STREAM_EVENTS:
-                # Stream fragments are broadcast with a live sequence number but are
-                # not stored as event rows.
-                live["seq"] = seq = live["seq"] + 1
-                patch = None
-            else:
-                # Only the small event row is committed under ``self.lock``.
-                # Rewriting the whole transcript here, once per event, held the
-                # lock shared by every session, run and API request and made
-                # session and model switches wait behind busy runs.
-                with self.sessions._db() as db:
-                    seq = self._append(db, rid, "run.event", {"name": name, "data": data})
-                patch = self._patch(messages, name, data)
+            live["seq"] = seq = live["seq"] + 1
             live["dirty"] = True
             flush = self._flush_due(live, now)
             record = {"id": rid, "session_id": live["session_id"], "seq": seq}
+        if name in STREAM_EVENTS:
+            # Stream fragments are broadcast with a live sequence number but are
+            # not stored as event rows.
+            patch = None
+        else:
+            # Persist the durable event row outside ``self.lock`` (shared by every
+            # session, run and API request) so SQLite commits across parallel runs
+            # cannot serialize /api/state, session switches, or other monitors.
+            self._append_seq(rid, seq, "run.event", {"name": name, "data": data})
+            patch = self._patch(messages, name, data)
         # Never ship the whole (often hundreds of KB) message per event: stream
         # fragments carry only their delta and durable events carry the one turn
         # they touched. Clients fold them in order and resync on a seq gap.
@@ -525,8 +536,9 @@ class Runs:
         final save afterwards.
         """
         try:
-            with self.sessions._db() as db:
-                self._checkpoint(db, live)
+            with self._db_write_lock:
+                with self.sessions._db() as db:
+                    self._checkpoint(db, live)
         except Exception:
             # Skipping one checkpoint loses nothing: the transcript stays in memory
             # and the next checkpoint or completion saves it in full. Ending the
@@ -734,11 +746,35 @@ class Runs:
 
     def _monitor(self, rid, live):
         connection, process = live["connection"], live["process"]
+        pending = None
         try:
             while True:
-                if connection.poll(0.1):
+                packet = pending
+                pending = None
+                if packet is None and connection.poll(0.1):
                     packet = connection.recv()
+                if packet is not None:
                     if packet.get("kind") == "event":
+                        if (packet.get("name") == "assistant.delta"
+                                and isinstance(packet.get("data"), dict)):
+                            data = packet["data"]
+                            turn, part = data.get("turn"), data.get("part")
+                            chunks = [data.get("text") or ""]
+                            drained = 0
+                            while drained < 64 and connection.poll(0):
+                                nxt = connection.recv()
+                                if (nxt.get("kind") == "event"
+                                        and nxt.get("name") == "assistant.delta"
+                                        and isinstance(nxt.get("data"), dict)
+                                        and nxt["data"].get("turn") == turn
+                                        and nxt["data"].get("part") == part):
+                                    chunks.append(nxt["data"].get("text") or "")
+                                    drained += 1
+                                else:
+                                    pending = nxt
+                                    break
+                            if drained:
+                                packet = {**packet, "data": {**data, "text": "".join(chunks)}}
                         self._event(rid, packet)
                     elif packet.get("kind") in ("rpc", "plugin"):
                         self._rpc_request(rid, live, packet)

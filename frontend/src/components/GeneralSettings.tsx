@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useState } from 'react';
 import { language, save, T } from '../i18n';
 import { settings, useSettings } from '../settings';
-import { useHost } from '../store';
+import { useHostSelector } from '../store';
 
 // Built-in "General" settings section (host-owned, listed first). Holds the UI
 // language choice that used to live in the header; changing it reloads the page
@@ -16,7 +16,7 @@ const LANGS = [{ id: 'zh', label: '\u4e2d\u6587' }, { id: 'en', label: 'English'
 
 export function GeneralSettings() {
   const { open, active } = useSettings();
-  const local = useHost().state.local;
+  const local = useHostSelector(s => s.state.local);
   const [copied, setCopied] = useState(false);
   const copy = () => { if (!local) return;
     navigator.clipboard?.writeText(local.url).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500); }, () => undefined); };
