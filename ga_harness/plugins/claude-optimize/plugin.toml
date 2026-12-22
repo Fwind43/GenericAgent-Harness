@@ -1,0 +1,25 @@
+name = "claude-optimize"
+category = "extension"
+entry = "main:apply"
+description = "Fewer max_tokens truncations on native Claude models: higher output limit, automatic step-up after a truncation, fallback when the relay rejects the limit, and clear feedback for cut-off tool calls."
+description_zh = "减少 Claude 原生接口的 max_tokens 截断：提高输出上限、截断后自动升档、中转拒绝时自动回退，并对被截断的工具调用给出明确提示。"
+inject = ["ga.agent"]
+provides = []
+
+[settings.max_tokens]
+type = "integer"
+default = 32000
+min = 4096
+max = 128000
+label = "Minimum output limit"
+label_zh = "输出上限下限值"
+description = "Claude requests below this max_tokens are raised to it, capped by what the model supports. Larger configured values are kept."
+description_zh = "Claude 请求的 max_tokens 低于此值时提高到此值（不超过模型支持的上限）；已配置更大的值则保留。"
+
+[settings.auto_escalate]
+type = "boolean"
+default = true
+label = "Step up after truncation"
+label_zh = "截断后自动升档"
+description = "After a truncated reply, the next request uses the model's full output limit."
+description_zh = "回复被截断后，下一次请求使用该模型的最大输出上限。"

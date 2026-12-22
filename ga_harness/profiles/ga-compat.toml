@@ -37,6 +37,10 @@ disabled = true
 [[plugins]]
 name = "ga-core"
 
+# native Claude sessions: higher max_tokens, step-up after a truncation, no half-written tool calls
+[[plugins]]
+name = "claude-optimize"
+
 # system prompt / tool set overrides (no-op until configured)
 [[plugins]]
 name = "ga-prompt"
