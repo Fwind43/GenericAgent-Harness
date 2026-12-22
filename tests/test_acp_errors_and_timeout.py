@@ -108,6 +108,40 @@ def test_request_refreshes_deadline_while_busy_and_supports_unlimited_timeout(ac
     assert unlimited.request("session/prompt", {"sessionId": "sess-1", "prompt": []}) == {"stopReason": "end_turn"}
 
 
+def _tool_update(kind, status):
+    return {"method": "session/update", "params": {"sessionId": "sess-1", "update": {
+        "sessionUpdate": kind, "toolCallId": "bg-1", "status": status}}}
+
+
+def test_silent_background_tool_call_keeps_the_prompt_alive(acp):
+    client = _bare_client(acp, timeout=0.15)
+    client.inbox.put(_tool_update("tool_call", "in_progress"))
+    client.inbox.put({"method": "session/update", "params": {"sessionId": "sess-1", "update": {
+        "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "waiting"}}}})
+    threading.Timer(0.4, lambda: client.inbox.put({"id": 1, "result": {"stopReason": "end_turn"}})).start()
+    assert client.request("session/prompt", {}) == {"stopReason": "end_turn"}
+    assert not any(m.get("method") == "session/cancel" for m in client.sent)
+
+
+@pytest.mark.parametrize("status", ["completed", "failed"])
+def test_finished_tool_call_restores_the_inactivity_timeout(acp, status):
+    client = _bare_client(acp, timeout=0.05)
+    client.inbox.put(_tool_update("tool_call", "in_progress"))
+    client.inbox.put(_tool_update("tool_call_update", status))
+    with pytest.raises(acp.AcpError, match="without progress"):
+        client.request("session/prompt", {})
+
+
+def test_unfinished_tool_call_silence_is_bounded(acp, monkeypatch):
+    monkeypatch.setattr(acp, "TOOL_SILENCE_LIMIT", 0.2)
+    client = _bare_client(acp, timeout=0.05)
+    client.inbox.put(_tool_update("tool_call", "in_progress"))
+    started = time.monotonic()
+    with pytest.raises(acp.AcpError, match="without progress"):
+        client.request("session/prompt", {})
+    assert time.monotonic() - started >= 0.2
+
+
 def test_direct_request_surfaces_worker_user_error_without_polluting_reply(acp, monkeypatch, tmp_path):
     events = []
 

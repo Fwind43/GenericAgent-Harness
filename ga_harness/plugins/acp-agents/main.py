@@ -365,6 +365,11 @@ def _sanitize_user_detail(text, limit=240):
     return cleaned
 
 
+# Longest silence tolerated while a tool call is unfinished, so a lost final status
+# cannot hold a turn forever.
+TOOL_SILENCE_LIMIT = 6 * 3600
+
+
 class AcpError(RuntimeError):
     def __init__(self, message, *, user_message=None):
         super().__init__(message)
@@ -446,6 +451,9 @@ class Acp:
         limit = self.timeout if timeout is None else timeout
         deadline = (time.monotonic() + limit) if limit and limit > 0 else None
         cancelled = False
+        # Tool calls without a terminal status: an agent waiting on its own background
+        # command sends nothing until that command ends (#39).
+        running, heard = set(), time.monotonic()
         while True:
             if self.stopped() and not cancelled:
                 cancelled = True
@@ -454,7 +462,9 @@ class Acp:
                     deadline = time.monotonic() + 10
                 else:
                     raise AcpError('canceled', user_message='canceled')
-            if not cancelled and deadline is not None and self.is_busy and self.is_busy():
+            if not cancelled and deadline is not None and (
+                    (self.is_busy and self.is_busy())
+                    or (running and time.monotonic() - heard < TOOL_SILENCE_LIMIT)):
                 deadline = time.monotonic() + limit
             if deadline is not None and time.monotonic() >= deadline:
                 if cancelled:
@@ -493,7 +503,16 @@ class Acp:
             body = msg.get('params') or {}
             if not cancelled and deadline is not None:
                 deadline = time.monotonic() + limit
+            heard = time.monotonic()
             if op == 'session/update':
+                update = body.get('update') or {}
+                if (body.get('sessionId') == self.session
+                        and update.get('sessionUpdate') in ('tool_call', 'tool_call_update')):
+                    status, tid = update.get('status'), update.get('toolCallId')
+                    if status in Turn.DONE:
+                        running.discard(tid)
+                    elif status or update['sessionUpdate'] == 'tool_call':
+                        running.add(tid)
                 if not self.mute and self.on_update and body.get('sessionId') == self.session:
                     self.on_update(body.get('update') or {})
             elif op == 'session/request_permission' and 'id' in msg:
