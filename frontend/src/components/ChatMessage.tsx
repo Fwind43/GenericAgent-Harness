@@ -334,6 +334,11 @@ function sayText(tool: ToolCall): string {
   const text = args ? args.text : null;
   return typeof text === 'string' ? text : '';
 }
+/** Speech that reached the user: a failed conductor_say / swarm_report was never delivered. */
+function deliveredSay(tool: ToolCall): string {
+  if (!SAY_TOOLS.has(tool.name) || (tool.status === 'done' && tool.ok === false)) return '';
+  return sayText(tool).trim();
+}
 function swarmAskText(tool: ToolCall): string {
   const args = toolObjArgs(tool);
   const q = args ? args.question : null;
@@ -357,7 +362,7 @@ function SteerBubble({ text, received, swarm = false, attachments }: { text?: st
     <small>{receipt}</small>
   </div>;
 }
-type TalkItem = { at: number; order: number; key: string; node: ReactNode; user?: boolean };
+type TalkItem = { at: number; order: number; key: string; node: ReactNode; user?: boolean; ambient?: boolean; copy?: string };
 /** A question the user is meant to answer: ask_user that has not failed. */
 const isQuestion = (tool: ToolCall) => !!window?.GAHOutput?.isAskUser?.(tool.name) && (tool.status !== 'done' || tool.ok);
 const asksUser = (m?: Message) => m?.role === 'assistant' && (m.turns ?? []).some(turn => turn?.tools.some(isQuestion));
@@ -396,6 +401,8 @@ function liveWorkLabel(turns: Turn[], swarm: boolean): string {
   if (turns.length > 1) return T(`${who}正在处理（第 ${turns.length} 步）…`, `${who} is working (step ${turns.length})…`);
   return T(`${who}正在思考…`, `${who} is thinking…`);
 }
+/** Run by-products (changed files, team updates delivered mid-run): shown beside speech, never speech themselves. */
+const isAmbientNote = (note: MessageNote) => note.kind === 'files' || (note.kind === 'steer' && !!note.text?.startsWith(SWARM_HEAD));
 function hasTalkItems(
   m: Message, turns: Turn[], running: boolean, hideClosing: boolean,
   quietChat: boolean, last: boolean, queue: QueueItem[] | undefined,
@@ -405,7 +412,7 @@ function hasTalkItems(
   for (let index = 0; index < turns.length; index++) {
     const turn = turns[index];
     for (const tool of turn.tools) {
-      if (SAY_TOOLS.has(tool.name) && sayText(tool).trim()) return true;
+      if (deliveredSay(tool)) return true;
       if (tool.name === SWARM_ASK_TOOL && (tool.status !== 'done' || tool.ok) && swarmAskText(tool)) return true;
       if (isQuestion(tool)) return true;
     }
@@ -414,7 +421,7 @@ function hasTalkItems(
       return true;
     }
   }
-  if (m.notes?.length) return true;
+  if (m.notes?.some(note => !effectiveHide || !isAmbientNote(note))) return true;
   const fin = turns.at(-1);
   if (!effectiveHide && fin && !running && fin.reply?.trim()) return true;
   if (quietChat && running && last && (queue ?? []).some(q => q.state === 'steering' && (!!q.text || !!q.attachments?.length))) return true;
@@ -425,16 +432,18 @@ function talkItems(m: Message, turns: Turn[], running: boolean, fate: AskFate, h
   const asks: { at: number; turn: Turn; tool: ToolCall; i: number }[] = [];
   const norm = (t: string) => t.split(/\s+/).filter(Boolean).join(' ');
   const said = new Set<string>();
+  let report: { index: number; at: number; length: number } | undefined;
   turns.forEach((turn, index) => {
     const at = turn.turn ?? index + 1;
     turn.tools.forEach((tool, i) => {
-      const text = SAY_TOOLS.has(tool.name) ? sayText(tool).trim() : '';
+      const text = deliveredSay(tool);
       if (text) said.add(norm(text));
-      if (text) items.push({ at, order: 1, key: `say-${at}-${i}`, node: <Markdown text={spokenText(text)} className="body talk-say" /> });
+      if (text && tool.name === 'swarm_report') report = { index, at, length: norm(text).length };
+      if (text) items.push({ at, order: 1, key: `say-${at}-${i}`, copy: spokenText(text), node: <Markdown text={spokenText(text)} className="body talk-say" /> });
       if (tool.name === SWARM_ASK_TOOL && (tool.status !== 'done' || tool.ok)) {
         const q = swarmAskText(tool);
         if (q) items.push({
-          at, order: 1, key: `swask-${at}-${i}`,
+          at, order: 1, key: `swask-${at}-${i}`, copy: q,
           node: <div className="body talk-say talk-ask">
             <div className="talk-ask-label">{T('老板请示', 'Boss asks')}</div>
             <Markdown text={q} />
@@ -448,24 +457,33 @@ function talkItems(m: Message, turns: Turn[], running: boolean, fate: AskFate, h
     if (closing && index < turns.length - 1 && turn.tools.length && turn.tools.every(tool => tool.name === FINISH_TOOL)
       && !said.has(norm(closing))) {
       said.add(norm(closing));
-      items.push({ at, order: 1, key: `finish-${at}`, node: <Markdown text={closing} className="body talk-say" /> });
+      items.push({ at, order: 1, key: `finish-${at}`, copy: closing, node: <Markdown text={closing} className="body talk-say" /> });
     }
   });
   (m.notes ?? []).forEach((note, i) => {
     const at = typeof note.turn === 'number' ? note.turn : Infinity;
     const atts = noteAttachments(note);
     const user = note.kind === 'steer' && !note.text?.startsWith(SWARM_HEAD) && (!!note.text || atts.length > 0);
-    items.push({ at, order: 3, key: `note-${i}`, user, node: user
+    items.push({ at, order: 3, key: `note-${i}`, user, ambient: isAmbientNote(note), node: user
       ? <SteerBubble text={note.text} received swarm={swarm} attachments={atts} /> : <Note note={note} /> });
   });
   const fin = turns.at(-1);
+  // After swarm_report the boss often ends with a shorter internal recap ("reported to the user,
+  // ending this turn"). It stays in the process view, unless real work, a question or a user
+  // message came after the report.
+  const lastReport = report as { index: number; at: number; length: number } | undefined;
+  const recap = swarm && !!fin && !!lastReport && lastReport.index < turns.length - 1
+    && turns.slice(lastReport.index + 1).every(turn => turn.tools.every(tool => tool.name.startsWith('swarm_')))
+    && norm(fin.reply || '').length < lastReport.length && !/[?\uff1f]/.test(fin.reply || '')
+    && !items.some(item => item.user && item.at >= lastReport.at);
+  const muteClosing = hideClosing || recap;
   // Stream the closing reply live on user-facing turns (when no tools are attached to the final turn);
   // keep background Swarm wake-ups quiet unless the user steered into them.
-  const streamingReply = !hideClosing && running && !!fin && !fin.tools.length && !!fin.reply?.trim() && !said.has(norm(fin.reply));
+  const streamingReply = !muteClosing && running && !!fin && !fin.tools.length && !!fin.reply?.trim() && !said.has(norm(fin.reply));
   if (streamingReply && fin) {
     items.push({ at: fin.turn ?? turns.length, order: 2, key: 'final-live', node: <Markdown text={fin.reply!} stream className="body talk-say cursor" /> });
-  } else if (!hideClosing && fin && !running && fin.reply?.trim() && !said.has(norm(fin.reply))) {
-    items.push({ at: fin.turn ?? turns.length, order: 2, key: 'final', node: <Markdown text={fin.reply} className="body talk-say" /> });
+  } else if (!muteClosing && fin && !running && fin.reply?.trim() && !said.has(norm(fin.reply))) {
+    items.push({ at: fin.turn ?? turns.length, order: 2, key: 'final', copy: fin.reply, node: <Markdown text={fin.reply} className="body talk-say" /> });
   }
   if (running && last && !hideClosing && !streamingReply) {
     items.push({
@@ -484,6 +502,8 @@ function talkItems(m: Message, turns: Turn[], running: boolean, fate: AskFate, h
     items.push({ at, order: 2, key: `ask-${at}-${i}`,
       node: <Tool tool={tool} turn={turn.turn} position={i} awaiting={awaiting} answered={answered} /> });
   });
+  // A background wake-up that said nothing must not leave a header over a lone file list.
+  if (hideClosing && !failed && items.every(item => item.ambient)) return [];
   items.sort((a, b) => (a.at === b.at ? 0 : a.at - b.at) || a.order - b.order);
   return items;
 }
@@ -547,6 +567,7 @@ export const ProcessLog = memo(function ProcessLog({ message: m }: { message: Me
   // Totals also live here; a conductor chat drops them from under the reply.
   return <div className="process-log">{turns.map((turn, index) =>
     <Step key={turn.turn ?? index} turn={turn} live={running && index === turns.length - 1} />)}
+    {(m.notes ?? []).map((note, i) => note.kind === 'files' ? <Note key={`note-${i}`} note={note} /> : null)}
     <MessageStats m={m} turns={turns} /></div>;
 });
 /** Ordinary (non-conductor) chats keep the run's steps inline, folded above the final turn. */
@@ -618,7 +639,6 @@ const MessageView = memo(function MessageView({ message: m, last, foldKey, foldC
   // A terminal question is user-facing output, not a hidden execution step.
   const finalQuestion = !!fin && !['aborted', 'error'].includes(m.status ?? '')
     && fin.tools.some(t => window.GAHOutput.isAskUser(t.name) && (t.status !== 'done' || t.ok));
-  const reply = (fin ? fin.reply : text) || '';
   const awaiting = last && finalQuestion;
   const prevMsg = index != null && index > 0 ? (host.getSnapshot().state as unknown as { messages?: Message[] }).messages?.[index - 1] : undefined;
   const swarmBgWake = swarmBossChat && !!prevMsg && isSwarmWake(prevMsg);
@@ -631,6 +651,8 @@ const MessageView = memo(function MessageView({ message: m, last, foldKey, foldC
     if (!received && q.state === 'steering' && (q.text || q.attachments?.length)) items.push({ at: Infinity, order: 4, key: `queued-${q.id}`, user: true,
       node: <SteerBubble text={q.text} received={false} swarm={swarmBossChat} attachments={q.attachments} /> });
   });
+  // Copy what the chat shows, not a closing reply it left out.
+  const reply = items ? items.map(item => item.copy).filter(Boolean).join('\n\n') : (fin ? fin.reply : text) || '';
   if (items) items.sort((a, b) => (a.at === b.at ? 0 : a.at - b.at) || a.order - b.order);
   // No bubble until the agent actually says something; the work itself lives in the workbench.
   if (items && !items.length && m.status !== 'aborted' && m.status !== 'error') return null;

@@ -442,6 +442,21 @@ def test_activity_windows_long_feeds_and_follows_only_at_tail(output_app, browse
         page.locator(".gah-sw-trow-all").click()
         wait_at_tail(448)
         assert 0 < feed.locator(".gah-sw-msg-body").count() < 40
+
+        # Rows swapping with placeholders can clamp the scroll position for a
+        # moment. Without reader input that must not stop following the tail.
+        feed.evaluate("el => el.scrollTop -= 27")
+        wait_at_tail(448)
+        feed.hover()
+        page.mouse.wheel(0, -60)
+        page.wait_for_function("""() => {
+            const feed = document.querySelector('.gah-sw-feed');
+            return feed.scrollHeight - feed.scrollTop - feed.clientHeight >= 40;
+        }""")
+        append(1)
+        page.evaluate("() => GAH.host.refresh()")
+        feed.locator('[data-feed-id="449"]').wait_for(state="attached")
+        assert feed.evaluate("el => el.scrollHeight - el.scrollTop - el.clientHeight") >= 40
         assert not errors, errors
     finally:
         page.close()
@@ -756,6 +771,116 @@ def test_boss_chat_keeps_attachment_only_steer_after_receipt(output_app, browser
         pw.expect(page.locator("#thread .talk-user small")).to_have_text("老板已接收")
         pw.expect(page.locator("#thread .talk-user .gah-msg-img img")).to_have_count(1)
         pw.expect(page.locator("#thread .talk-working")).to_have_count(1)
+        assert not errors, errors
+    finally:
+        page.close()
+
+
+def test_boss_chat_hides_silent_wake_that_only_changed_files(output_app, browser):
+    """Changed files or mid-run team updates alone never leave an empty reply in the Boss chat."""
+    fe, _, base = output_app
+    sid = fe.sessions.current(light=True)["id"]
+    swarm_dir = PLUGINS / "swarm"
+    state = _mock_swarm_snapshot(sid)
+    state["view"]["questions"] = []
+    fe.web.register("swarm", script=swarm_dir / "client.js", style=swarm_dir / "client.css", order=37, routes={})
+    fe.ctx.on("web.snapshot", lambda data, nxt: nxt({**data, "swarm": state}))
+
+    def files(name):
+        return {"kind": "files", "turn": 1, "text": f"~ {name}", "data": {"base": "/tmp", "files": [
+            {"path": f"/tmp/{name}", "display": name, "added": 1, "removed": 1, "diff": "@@ -1 +1 @@\n-a\n+b"}]}}
+
+    def wake(n):
+        return {"role": "user", "status": "done", "source": "swarm",
+                "text": f"[Swarm] 1 new message(s) for boss\n#{n} From 下载员: ok"}
+
+    def boss(reply, notes, tools=()):
+        return {"role": "assistant", "status": "done", "text": reply, "notes": notes,
+                "turns": [{"turn": 1, "status": "done", "reply": reply, "tools": list(tools)}]}
+
+    report = {"id": "r1", "name": "swarm_report", "args": {"text": "里程碑已完成"}, "status": "done", "ok": True, "data": "sent"}
+    fe.messages = [
+        {"role": "user", "status": "done", "text": "开始吧"},
+        boss("已经开工", [files("user.md")]),
+        wake(1), boss("", [files("spoken.md")], [report]),
+        wake(2), boss("internal quiet note", [files("RULES.md")]),
+        wake(3), boss("internal quiet note", [
+            {"kind": "steer", "turn": 1, "text": "[Swarm] 1 new message(s) for boss\n#4 From 剪辑师: ready"}]),
+    ]
+
+    page = browser.new_page(locale="zh-CN", viewport={"width": 1280, "height": 860})
+    errors = []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    try:
+        page.goto(base)
+        page.wait_for_selector("header .gah-sw-chip")
+        replies = page.locator("#thread .msg.assistant")
+        pw.expect(replies).to_have_count(2)
+        # Turns that did speak keep their file list.
+        pw.expect(replies.nth(0)).to_contain_text("已经开工")
+        pw.expect(replies.nth(0)).to_contain_text("修改的文件")
+        pw.expect(replies.nth(1)).to_contain_text("里程碑已完成")
+        pw.expect(replies.nth(1)).to_contain_text("修改的文件")
+        assert "internal quiet note" not in page.locator("#thread").inner_text()
+        assert not errors, errors
+    finally:
+        page.close()
+
+
+def test_boss_chat_hides_recap_after_report_and_undelivered_report(output_app, browser):
+    """A short recap after swarm_report stays internal; real closings survive and failed reports do not show."""
+    fe, _, base = output_app
+    sid = fe.sessions.current(light=True)["id"]
+    swarm_dir = PLUGINS / "swarm"
+    state = _mock_swarm_snapshot(sid)
+    state["view"]["questions"] = []
+    fe.web.register("swarm", script=swarm_dir / "client.js", style=swarm_dir / "client.css", order=37, routes={})
+    fe.ctx.on("web.snapshot", lambda data, nxt: nxt({**data, "swarm": state}))
+
+    def tool(name, args=None, ok=True):
+        return {"id": f"{name}-1", "name": name, "args": args or {}, "status": "done", "ok": ok, "data": "x"}
+
+    def report(text, ok=True):
+        return tool("swarm_report", {"text": text}, ok)
+
+    def boss(closing, *steps):
+        turns = [{"turn": i, "status": "done", "reply": "", "tools": list(tools)} for i, tools in enumerate(steps, 1)]
+        turns.append({"turn": len(turns) + 1, "status": "done", "reply": closing, "tools": []})
+        return {"role": "assistant", "status": "done", "text": closing, "turns": turns}
+
+    def user(text):
+        return {"role": "user", "status": "done", "text": text}
+
+    long = "这是一份给用户看的完整进展汇报，内容明显比收尾复述更长，"
+    fe.messages = [
+        user("问一"), boss("RECAP-HIDDEN", [report(long + "REPORT-A"), tool("swarm_send")]),
+        user("问二"), boss("CLOSING-AFTER-WORK", [report(long + "REPORT-B")], [tool("code_run")]),
+        user("问三"), boss(long * 3 + "CLOSING-LONGER", [report(long + "REPORT-C")]),
+        user("问四"), boss("CLOSING-QUESTION？", [report(long + "REPORT-D")]),
+        user("问五"), boss("CLOSING-AFTER-FAILURE", [report(long + "REPORT-FAILED", ok=False)]),
+    ]
+
+    page = browser.new_page(locale="zh-CN", viewport={"width": 1280, "height": 860})
+    errors = []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    try:
+        page.goto(base)
+        page.wait_for_selector("header .gah-sw-chip")
+        thread = page.locator("#thread")
+        for shown in ("REPORT-A", "REPORT-B", "CLOSING-AFTER-WORK", "REPORT-C", "CLOSING-LONGER",
+                      "REPORT-D", "CLOSING-QUESTION", "CLOSING-AFTER-FAILURE"):
+            pw.expect(thread).to_contain_text(shown)
+        pw.expect(thread).not_to_contain_text("RECAP-HIDDEN")
+        pw.expect(thread).not_to_contain_text("REPORT-FAILED")
+        # Copy yields what the chat shows, not the recap it left out.
+        page.evaluate("""() => Object.defineProperty(navigator, 'clipboard', {configurable: true,
+            value: {writeText: async text => { window.__copied = text; }}})""")
+        first = thread.locator(".msg.assistant").first
+        first.hover()
+        first.get_by_role("button", name="复制回复").click()
+        page.wait_for_function("() => !!window.__copied")
+        copied = page.evaluate("window.__copied")
+        assert "REPORT-A" in copied and "RECAP-HIDDEN" not in copied
         assert not errors, errors
     finally:
         page.close()

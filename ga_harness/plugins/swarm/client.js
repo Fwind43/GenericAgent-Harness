@@ -800,6 +800,7 @@ ${line}`;
     const feedRef = react.useRef(null);
     const follow = react.useRef(true);
     const pinnedTop = react.useRef(0);
+    const input = react.useRef({ at: -Infinity, held: false });
     const setFollow = (value) => {
       follow.current = value;
       feedRef.current.style.overflowAnchor = value ? "none" : "auto";
@@ -848,10 +849,47 @@ ${line}`;
       boxes.forEach((box) => observer.observe(box));
       return () => observer.disconnect();
     }, [first, last, messages.length]);
+    react.useEffect(() => {
+      const feed = feedRef.current;
+      const mark = () => {
+        input.current.at = performance.now();
+      };
+      const press = () => {
+        input.current.held = true;
+      };
+      const release = () => {
+        input.current.held = false;
+      };
+      const key = (event) => {
+        var _a2, _b2;
+        if ((_b2 = (_a2 = event.target) == null ? void 0 : _a2.closest) == null ? void 0 : _b2.call(_a2, "input, textarea, select, [contenteditable]")) return;
+        if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key)) mark();
+      };
+      feed.addEventListener("wheel", mark, { passive: true });
+      feed.addEventListener("touchmove", mark, { passive: true });
+      feed.addEventListener("pointerdown", press);
+      window.addEventListener("pointerup", release);
+      window.addEventListener("pointercancel", release);
+      window.addEventListener("keydown", key);
+      return () => {
+        feed.removeEventListener("wheel", mark);
+        feed.removeEventListener("touchmove", mark);
+        feed.removeEventListener("pointerdown", press);
+        window.removeEventListener("pointerup", release);
+        window.removeEventListener("pointercancel", release);
+        window.removeEventListener("keydown", key);
+      };
+    }, []);
     const onScroll = () => {
       const feed = feedRef.current;
       if (follow.current && feed.scrollTop === pinnedTop.current) return;
-      const atBottom = feed.scrollHeight - feed.clientHeight - feed.scrollTop < 24;
+      const gap = feed.scrollHeight - feed.clientHeight - feed.scrollTop;
+      const atBottom = gap < 24;
+      if (follow.current && !atBottom && gap < feed.clientHeight && !input.current.held && performance.now() - input.current.at > 500) {
+        feed.scrollTop = feed.scrollHeight;
+        pinnedTop.current = feed.scrollTop;
+        return;
+      }
       if (atBottom !== follow.current) setFollow(atBottom);
     };
     return { feedRef, follow, setFollow, visible, heights, onScroll };

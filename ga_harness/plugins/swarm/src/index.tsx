@@ -999,6 +999,7 @@ function useFeedWindow(messages: FeedMessage[]) {
   const feedRef = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
   const pinnedTop = useRef(0);
+  const input = useRef({ at: -Infinity, held: false });
   const setFollow = (value: boolean) => {
     follow.current = value;
     // Native anchoring preserves the reader's position in history. At the
@@ -1052,12 +1053,48 @@ function useFeedWindow(messages: FeedMessage[]) {
     return () => observer.disconnect();
   }, [first, last, messages.length]);
 
+  useEffect(() => {
+    const feed = feedRef.current!;
+    const mark = () => { input.current.at = performance.now(); };
+    const press = () => { input.current.held = true; };
+    // Releasing is not scrolling: a click on a fold button must not count.
+    const release = () => { input.current.held = false; };
+    const key = (event: KeyboardEvent) => {
+      if ((event.target as HTMLElement | null)?.closest?.('input, textarea, select, [contenteditable]')) return;
+      if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) mark();
+    };
+    feed.addEventListener('wheel', mark, { passive: true });
+    feed.addEventListener('touchmove', mark, { passive: true });
+    feed.addEventListener('pointerdown', press);
+    window.addEventListener('pointerup', release);
+    window.addEventListener('pointercancel', release);
+    window.addEventListener('keydown', key);
+    return () => {
+      feed.removeEventListener('wheel', mark);
+      feed.removeEventListener('touchmove', mark);
+      feed.removeEventListener('pointerdown', press);
+      window.removeEventListener('pointerup', release);
+      window.removeEventListener('pointercancel', release);
+      window.removeEventListener('keydown', key);
+    };
+  }, []);
+
   const onScroll = () => {
     const feed = feedRef.current!;
     // A delayed scroll event from pin() can arrive after the fold controls
     // grow but before the next resize notification. The reader hasn't moved.
     if (follow.current && feed.scrollTop === pinnedTop.current) return;
-    const atBottom = feed.scrollHeight - feed.clientHeight - feed.scrollTop < 24;
+    const gap = feed.scrollHeight - feed.clientHeight - feed.scrollTop;
+    const atBottom = gap < 24;
+    // Swapping rows for placeholders can shrink the list for one layout, and
+    // the browser clamps scrollTop. Only the reader (or a long jump, such as
+    // find in page) stops following; otherwise return to the tail.
+    if (follow.current && !atBottom && gap < feed.clientHeight
+      && !input.current.held && performance.now() - input.current.at > 500) {
+      feed.scrollTop = feed.scrollHeight;
+      pinnedTop.current = feed.scrollTop;
+      return;
+    }
     if (atBottom !== follow.current) setFollow(atBottom);
   };
   return { feedRef, follow, setFollow, visible, heights, onScroll };
