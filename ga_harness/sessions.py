@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import hashlib
 import json
 import logging
+import re
 import sqlite3
 import threading
 import time
@@ -39,14 +40,49 @@ def capture(agent):
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 
+FALLBACK_EFFORT = "high"
+_CLAUDE_EFFORT = re.compile(r"claude-(?:opus-4-[5-9]|sonnet-4-[6-9]|(?:opus|sonnet|fable)-[5-9])(?!\d)")
+_GPT_EFFORT = re.compile(r"(?:^|[/:])(?:gpt-[5-9](?!\d)(?!.*chat)|o[134](?!\d)(?!-(?:mini-\d|preview))(?!.*chat))")
+_OTHER_EFFORT = re.compile(r"(?:^|[/:])(?:deepseek-v4|gemini-(?:[3-9](?!\d)|helium))")
+_EFFORT_IN_NAME = re.compile(r"-(?:none|minimal|low|medium|high|xhigh|max)$")
+
+
+def _fallback_effort(session):
+    """Effort for a model configured without one, or None when sending it could be rejected."""
+    model = str(getattr(session, "model", "") or "").lower()
+    if getattr(session, "thinking_type", None) == "disabled" or _EFFORT_IN_NAME.search(model):
+        return None
+    kind = type(session).__name__   # NativeOAISession subclasses NativeClaudeSession
+    if "Claude" in kind and "OAI" not in kind:
+        known = _CLAUDE_EFFORT.search(model)
+    elif _GPT_EFFORT.search(model):
+        # Newer GPT models reject effort together with tools on chat completions.
+        known = getattr(session, "api_mode", "") == "responses"
+    else:
+        known = _OTHER_EFFORT.search(model)
+    return FALLBACK_EFFORT if known else None
+
+
+def default_effort(backend):
+    """What applies when the conversation picks nothing: the model's config, then the fallback."""
+    if backend is None or not hasattr(backend, "reasoning_effort"):
+        return None
+    configured = getattr(backend, "_gah_effort_default", backend.reasoning_effort)
+    return configured or _fallback_effort(backend)
+
+
 def apply_effort(agent):
-    """Per-conversation override; None keeps the model's own config."""
+    """Per-conversation override; None keeps the model's own config or the fallback."""
     backend = getattr(getattr(agent, "llmclient", None), "backend", None)
     if backend is None or not hasattr(backend, "reasoning_effort"):
         return
-    if not hasattr(backend, "_gah_effort_default"):
-        backend._gah_effort_default = backend.reasoning_effort
-    backend.reasoning_effort = getattr(agent, "gah_reasoning_effort", None) or backend._gah_effort_default
+    chosen = getattr(agent, "gah_reasoning_effort", None)
+    # A failover group writes through to every member, so resolve each one separately.
+    members = getattr(backend, "_sessions", None)
+    for session in members if isinstance(members, list) and members else [backend]:
+        if not hasattr(session, "_gah_effort_default"):
+            session._gah_effort_default = session.reasoning_effort
+        session.reasoning_effort = chosen or default_effort(session)
 
 
 def restore(agent, state):

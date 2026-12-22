@@ -57,7 +57,7 @@ from ga_harness import model_keys, paths, presets, uploads
 from ga_harness.message_summary import (OUTLINE_TEXT, MessageTail, accumulate_stats as _accumulate_stats,
                                         clip_outline as _clip_outline, page_stub as _page_stub,
                                         text_digest as _text_digest)
-from ga_harness.sessions import EFFORTS, apply_effort
+from ga_harness.sessions import EFFORTS, apply_effort, default_effort
 from ga_harness.startup import progress
 
 from .handler import _Handler, _asset_url, _clip
@@ -923,7 +923,12 @@ class WebFrontend:
         agent = self.ctx.get("ga.agent")
         if self.sessions and agent is not None:
             effort = (selected_state or {}).get("effort", getattr(agent, "gah_reasoning_effort", None))
-            data["effort"] = {"current": effort, "options": list(EFFORTS)}
+            clients = getattr(agent, "llmclients", None) or []
+            index = (data.get("models") or {}).get("current")
+            client = clients[index] if isinstance(index, int) and 0 <= index < len(clients) \
+                else getattr(agent, "llmclient", None)
+            data["effort"] = {"current": effort, "options": list(EFFORTS),
+                              "default": default_effort(getattr(client, "backend", None))}
         pending = self._resolved_picks(self.queued.get(data.get("session_id", "")))
         if pending:
             data["queued"] = pending
@@ -1646,7 +1651,7 @@ class WebFrontend:
                 effort = backend.reasoning_effort
                 if self.sessions:
                     # Match apply_effort without mutating the client before the task is saved.
-                    effort = getattr(agent, "gah_reasoning_effort", None) or getattr(backend, "_gah_effort_default", effort)
+                    effort = getattr(agent, "gah_reasoning_effort", None) or default_effort(backend)
                 effort = effort or "default"
             created_at = time.time()
             metadata = {"model": model, "reasoning_effort": effort, "created_at": created_at}

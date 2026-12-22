@@ -15,6 +15,7 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
     const catalog = state.models, effort = state.effort, queued = state.queued;
     const shown = (pending == null ? void 0 : pending.model) ?? (queued && "model" in queued ? queued.model : catalog == null ? void 0 : catalog.current);
     const shownEffort = (pending == null ? void 0 : pending.effort) ?? (queued && "effort" in queued ? queued.effort || "" : (effort == null ? void 0 : effort.current) || "");
+    const defaultEffort = shown === (catalog == null ? void 0 : catalog.current) ? (effort == null ? void 0 : effort.default) || "" : "";
     const queuedText = sdk.T("下一条消息起生效", "Applies from the next message");
     const current = catalog == null ? void 0 : catalog.items.find((item) => item.id === shown);
     const groups = /* @__PURE__ */ new Map();
@@ -79,7 +80,7 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
         setOpen((value) => !value);
       }, children: [
         /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-model-name", children: (current == null ? void 0 : current.name) || (current == null ? void 0 : current.model) || sdk.T("选择模型", "Choose model") }),
-        effort && /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-model-effort", children: shownEffort || "default" }),
+        effort && /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-model-effort", children: shownEffort || defaultEffort || "default" }),
         queued && /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-model-queued", title: queuedText, children: sdk.T("待生效", "next") }),
         /* @__PURE__ */ jsxRuntime.jsx("svg", { className: "gah-model-caret", viewBox: "0 0 10 10", width: "10", height: "10", "aria-hidden": "true", children: /* @__PURE__ */ jsxRuntime.jsx("path", { d: "M2 3.5l3 3 3-3", fill: "none", stroke: "currentColor", strokeWidth: "1.4", strokeLinecap: "round", strokeLinejoin: "round" }) })
       ] }) }),
@@ -133,7 +134,7 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
         effort && !more && /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-picker-effort", children: [
           /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-picker-label", children: [
             sdk.T("推理强度", "Reasoning effort"),
-            /* @__PURE__ */ jsxRuntime.jsx("small", { children: sdk.T("仅当前对话", "This chat only") })
+            /* @__PURE__ */ jsxRuntime.jsx("small", { children: !shownEffort && defaultEffort ? sdk.T(`默认为 ${defaultEffort} · 仅当前对话`, `Default is ${defaultEffort} · This chat only`) : sdk.T("仅当前对话", "This chat only") })
           ] }),
           /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-effort-options", role: "group", "aria-label": sdk.T("推理强度", "Reasoning effort"), children: ["", ...effort.options].map((option) => /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", "aria-pressed": option === shownEffort, disabled: busy, onClick: () => select("/api/effort", { value: option }, { effort: option }), children: option || "default" }, option)) })
         ] })
@@ -264,7 +265,7 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
     { zh: "生成", en: "Generation", items: [
       { key: "max_tokens", kind: "int", zh: "最大输出 token", en: "Max output tokens", min: 1, ph: "Claude 8192" },
       { key: "temperature", kind: "float", zh: "温度", en: "Temperature", min: 0, max: 2, ph: "1" },
-      { key: "reasoning_effort", kind: "enum", zh: "推理强度", en: "Reasoning effort", choices: ["none", "minimal", "low", "medium", "high", "xhigh", "max"], choicesBy: { claude: ["low", "medium", "high", "xhigh", "max"] } },
+      { key: "reasoning_effort", kind: "enum", zh: "推理强度", en: "Reasoning effort", choices: ["none", "minimal", "low", "medium", "high", "xhigh", "max"], choicesBy: { claude: ["low", "medium", "high", "xhigh", "max"] }, hint: ["留空时，已知支持的推理模型使用 high", "When empty, known reasoning models use high"] },
       { key: "service_tier", kind: "enum", zh: "服务等级", en: "Service tier", choices: ["auto", "default", "priority", "flex"], only: "oai" },
       { key: "thinking_type", kind: "enum", zh: "思考模式", en: "Thinking mode", choices: ["adaptive", "enabled", "disabled"], only: "claude" },
       { key: "thinking_budget_tokens", kind: "int", zh: "思考预算 token", en: "Thinking budget tokens", min: 0, only: "claude" },

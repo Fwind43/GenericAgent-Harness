@@ -1848,7 +1848,8 @@ def direct_request(ctx, config, request, nxt):
         found = options_of(result)
         apply_choice(client, found, 'model', model)
         apply_choice(client, found, 'effort', effort)
-        shown = effort_label(found, effort)
+        # Nothing picked: record the level the agent reports it is using.
+        shown = effort_label(found, effort or (found.get('effort') or {}).get('current'))
         if shown and shown != effort:
             ctx.emit('assistant.metadata', {**display, 'reasoning_effort': shown})
         text = query

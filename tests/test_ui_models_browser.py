@@ -97,6 +97,28 @@ def assert_no_overflow(dialog):
     assert dialog.locator(".model-layout").evaluate("d => d.scrollWidth <= d.clientWidth + 1")
 
 
+@pytest.mark.parametrize("model,default", [("deepseek-v4-pro", "high"), ("some-local-model", None)])
+def test_picker_shows_the_level_used_when_effort_is_empty(browser, models_app, model, default):
+    store, base = models_app
+    backend = store.agent.llmclients[0].backend
+    backend.model, backend.reasoning_effort = model, None
+    page = browser.new_page(viewport={"width": 1280, "height": 844}, locale="en-US")
+    try:
+        effort = page.request.get(base + "api/state").json()["effort"]
+        assert effort["current"] is None and effort["default"] == default
+        page.goto(base)
+        pw.expect(page.locator(".gah-model-trigger .gah-model-effort")).to_have_text(default or "default")
+        page.locator(".gah-model-trigger").click()
+        effort = page.locator(".gah-model-popover .gah-picker-effort")
+        pw.expect(effort).to_contain_text("This chat only")
+        if default:
+            pw.expect(effort).to_contain_text("Default is high")
+        else:
+            pw.expect(effort).not_to_contain_text("Default is")
+    finally:
+        page.close()
+
+
 @pytest.mark.parametrize("width,locale", [(1280, "zh-CN"), (390, "zh-CN"), (1280, "en-US")])
 def test_searchable_picker_providers_effort_and_session_scope(browser, models_app, width, locale):
     store, base = models_app

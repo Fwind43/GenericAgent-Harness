@@ -24,6 +24,8 @@ function NativeModelPicker({ api }: { api: PluginAPI }) {
   // While this chat runs, picks are queued server-side and applied when the run ends.
   const shown = pending?.model ?? (queued && 'model' in queued ? queued.model : catalog?.current);
   const shownEffort = pending?.effort ?? (queued && 'effort' in queued ? queued.effort || '' : effort?.current || '');
+  // The server resolves the default for the current model only, not for a pick still in flight.
+  const defaultEffort = shown === catalog?.current ? effort?.default || '' : '';
   const queuedText = T('\u4e0b\u4e00\u6761\u6d88\u606f\u8d77\u751f\u6548', 'Applies from the next message');
   const current = catalog?.items.find(item => item.id === shown);
   const groups = new Map<string, { name: string; count: number }>();
@@ -69,7 +71,7 @@ function NativeModelPicker({ api }: { api: PluginAPI }) {
     <div className="gah-models">
       <button ref={trigger} type="button" className="gah-model-trigger" disabled={busy && !pending} aria-busy={!!pending || undefined} aria-haspopup="dialog" aria-controls="gah-model-picker" aria-expanded={open} onClick={() => { if (pending) return; setQuery(''); setProvider(''); setTab('models'); setOpen(value => !value); }}>
         <span className="gah-model-name">{current?.name || current?.model || T('\u9009\u62e9\u6a21\u578b', 'Choose model')}</span>
-        {effort && <span className="gah-model-effort">{shownEffort || 'default'}</span>}{queued && <span className="gah-model-queued" title={queuedText}>{T('\u5f85\u751f\u6548', 'next')}</span>}<svg className="gah-model-caret" viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M2 3.5l3 3 3-3" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" /></svg>
+        {effort && <span className="gah-model-effort">{shownEffort || defaultEffort || 'default'}</span>}{queued && <span className="gah-model-queued" title={queuedText}>{T('\u5f85\u751f\u6548', 'next')}</span>}<svg className="gah-model-caret" viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M2 3.5l3 3 3-3" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" /></svg>
       </button>
     </div>
     {open && createPortal(<div ref={popup} popover="auto" role="dialog" aria-label={T('\u6a21\u578b\u4e0e\u601d\u8003\u5f3a\u5ea6', 'Model and reasoning effort')} id="gah-model-picker" className="gah-model-popover" onToggle={event => { if (event.newState === 'closed') setOpen(false); }} onKeyDown={event => { if (event.key === 'Escape') close(true); }}>
@@ -82,7 +84,7 @@ function NativeModelPicker({ api }: { api: PluginAPI }) {
         {/* Extra choices from plugins (e.g. ACP agents); `close` dismisses the picker. */}
         <api.slots.Slot name="web-models/picker-menu" props={{ close: () => close(true), query }} />
       </div> : <div className="gah-picker-models">{items.map(item => <button type="button" className="gah-picker-option" key={item.id} data-model-id={item.id} aria-pressed={item.id === shown} disabled={busy} onClick={() => select('/api/models/select', { id: item.id }, { model: item.id })}><span className="gah-picker-option-copy"><span>{item.name || item.model}</span><small>{[item.provider || T('\u72ec\u7acb\u914d\u7f6e', 'Standalone'), item.name && item.model !== item.name ? item.model : ''].filter(Boolean).join(' \u00b7 ')}</small></span><span className="gah-picker-check" aria-hidden="true">{item.id === shown ? '\u2713' : ''}</span></button>)}{!items.length && <p className="gah-picker-empty">{T('\u6ca1\u6709\u5339\u914d\u7684\u6a21\u578b', 'No matching models')}</p>}</div>}
-      {effort && !more && <div className="gah-picker-effort"><div className="gah-picker-label">{T('\u63a8\u7406\u5f3a\u5ea6', 'Reasoning effort')}<small>{T('\u4ec5\u5f53\u524d\u5bf9\u8bdd', 'This chat only')}</small></div><div className="gah-effort-options" role="group" aria-label={T('\u63a8\u7406\u5f3a\u5ea6', 'Reasoning effort')}>{['', ...effort.options].map(option => <button key={option} type="button" aria-pressed={option === shownEffort} disabled={busy} onClick={() => select('/api/effort', { value: option }, { effort: option })}>{option || 'default'}</button>)}</div></div>}
+      {effort && !more && <div className="gah-picker-effort"><div className="gah-picker-label">{T('\u63a8\u7406\u5f3a\u5ea6', 'Reasoning effort')}<small>{!shownEffort && defaultEffort ? T(`\u9ed8\u8ba4\u4e3a ${defaultEffort} \u00b7 \u4ec5\u5f53\u524d\u5bf9\u8bdd`, `Default is ${defaultEffort} \u00b7 This chat only`) : T('\u4ec5\u5f53\u524d\u5bf9\u8bdd', 'This chat only')}</small></div><div className="gah-effort-options" role="group" aria-label={T('\u63a8\u7406\u5f3a\u5ea6', 'Reasoning effort')}>{['', ...effort.options].map(option => <button key={option} type="button" aria-pressed={option === shownEffort} disabled={busy} onClick={() => select('/api/effort', { value: option }, { effort: option })}>{option || 'default'}</button>)}</div></div>}
     </div>, document.body)}
   </>;
 }

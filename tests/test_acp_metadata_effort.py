@@ -122,18 +122,18 @@ def test_unknown_effort_value_is_shown_as_is(run):
     assert message["reasoning_effort"] == "turbo"
 
 
-def test_agent_default_effort_clears_host_effort(run):
+def test_agent_default_effort_replaces_host_effort(run):
     _, metadata, message = run({"agent": "agy", "enabled": True, "acp_session": None,
                                 "model": "", "effort": ""})
     assert metadata and metadata[0].get("reasoning_effort", "missing") is None
     assert message["model"] == "acp:agy"
-    assert message["reasoning_effort"] is None
+    assert message["reasoning_effort"] == "Medium"  # the level the agent reports
 
 
-def test_mention_clears_host_effort(run):
+def test_mention_replaces_host_effort(run):
     _, _, message = run({"agent": "", "enabled": False}, query="@agy:gemini-4-neon do it")
     assert message["model"] == "acp:agy:gemini-4-neon"
-    assert message["reasoning_effort"] is None
+    assert message["reasoning_effort"] == "Medium"
 
 
 def test_metadata_none_clears_and_missing_key_keeps():

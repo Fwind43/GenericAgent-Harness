@@ -11,7 +11,7 @@ const GROUPS: { zh: string; en: string; items: Spec[] }[] = [
   { zh: '\u751f\u6210', en: 'Generation', items: [
     { key: 'max_tokens', kind: 'int', zh: '\u6700\u5927\u8f93\u51fa token', en: 'Max output tokens', min: 1, ph: 'Claude 8192' },
     { key: 'temperature', kind: 'float', zh: '\u6e29\u5ea6', en: 'Temperature', min: 0, max: 2, ph: '1' },
-    { key: 'reasoning_effort', kind: 'enum', zh: '\u63a8\u7406\u5f3a\u5ea6', en: 'Reasoning effort', choices: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], choicesBy: { claude: ['low', 'medium', 'high', 'xhigh', 'max'] } },
+    { key: 'reasoning_effort', kind: 'enum', zh: '\u63a8\u7406\u5f3a\u5ea6', en: 'Reasoning effort', choices: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], choicesBy: { claude: ['low', 'medium', 'high', 'xhigh', 'max'] }, hint: ['\u7559\u7a7a\u65f6\uff0c\u5df2\u77e5\u652f\u6301\u7684\u63a8\u7406\u6a21\u578b\u4f7f\u7528 high', 'When empty, known reasoning models use high'] },
     { key: 'service_tier', kind: 'enum', zh: '\u670d\u52a1\u7b49\u7ea7', en: 'Service tier', choices: ['auto', 'default', 'priority', 'flex'], only: 'oai' },
     { key: 'thinking_type', kind: 'enum', zh: '\u601d\u8003\u6a21\u5f0f', en: 'Thinking mode', choices: ['adaptive', 'enabled', 'disabled'], only: 'claude' },
     { key: 'thinking_budget_tokens', kind: 'int', zh: '\u601d\u8003\u9884\u7b97 token', en: 'Thinking budget tokens', min: 0, only: 'claude' },

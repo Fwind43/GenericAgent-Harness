@@ -76,7 +76,7 @@ export interface RunEvent extends MessagePage {
 }
 export interface RuntimeModel { id: string; name?: string; model?: string; provider?: string; provider_id?: string }
 export interface RuntimeCatalog { current: string; items: RuntimeModel[] }
-export interface Effort { current: string; options: string[] }
+export interface Effort { current: string; options: string[]; /** Level used when nothing is picked. */ default?: string | null }
 export interface AgentPreset { id: string; name: string; name_zh?: string; description?: string; description_zh?: string; builtin?: boolean }
 export interface PresetCatalog { current: string | null; missing?: string | null; items: AgentPreset[]; errors?: string[] }
 // A desktop window a web plugin declares (register(desktop=[...])); only the desktop shell opens it.

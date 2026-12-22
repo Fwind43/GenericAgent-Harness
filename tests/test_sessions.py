@@ -171,6 +171,60 @@ def test_reasoning_effort_is_per_conversation():
     assert agent.gah_reasoning_effort is None
 
 
+class NativeClaudeSession(NS):
+    pass
+
+
+class NativeOAISession(NativeClaudeSession):
+    pass
+
+
+@pytest.mark.parametrize("kind, model, extra, expected", [
+    (NativeClaudeSession, "claude-opus-4-8", {}, "high"),
+    (NativeClaudeSession, "anthropic/claude-sonnet-5", {}, "high"),
+    (NativeClaudeSession, "claude-opus-4-8", {"thinking_type": "disabled"}, None),
+    (NativeClaudeSession, "claude-sonnet-4-20250514", {}, None),
+    (NativeClaudeSession, "claude-haiku-4-5", {}, None),
+    (NativeOAISession, "gpt-6.2-sol", {"api_mode": "responses"}, "high"),
+    (NativeOAISession, "gpt-6.2-sol", {"api_mode": "chat_completions"}, None),
+    (NativeOAISession, "gpt-5-chat-latest", {"api_mode": "responses"}, None),
+    (NativeOAISession, "gpt-4.1", {"api_mode": "responses"}, None),
+    (NativeOAISession, "deepseek-v4-pro", {"api_mode": "chat_completions"}, "high"),
+    (NativeOAISession, "gemini-3-pro", {"api_mode": "chat_completions"}, "high"),
+    (NativeOAISession, "gemini-3-pro-low", {"api_mode": "chat_completions"}, None),
+    (NativeOAISession, "some-local-model", {"api_mode": "chat_completions"}, None),
+])
+def test_empty_effort_falls_back_only_for_known_models(kind, model, extra, expected):
+    from ga_harness.sessions import apply_effort, default_effort
+    backend = kind(reasoning_effort=None, model=model, **extra)
+    agent = NS(llmclient=NS(backend=backend), gah_reasoning_effort=None)
+    apply_effort(agent)
+    assert backend.reasoning_effort == expected and default_effort(backend) == expected
+    agent.gah_reasoning_effort = "low"
+    apply_effort(agent)
+    assert backend.reasoning_effort == "low"
+    agent.gah_reasoning_effort = None  # clearing the pick restores the fallback, not "low"
+    apply_effort(agent)
+    assert backend.reasoning_effort == expected
+
+
+def test_empty_effort_resolves_each_failover_member():
+    from ga_harness.sessions import apply_effort
+    known = NativeClaudeSession(reasoning_effort=None, model="claude-opus-4-8")
+    unknown = NativeOAISession(reasoning_effort=None, model="some-local-model", api_mode="chat_completions")
+    configured = NativeOAISession(reasoning_effort="medium", model="gpt-6.2-sol", api_mode="responses")
+    group = NS(_sessions=[known, unknown, configured], reasoning_effort=None)
+    agent = NS(llmclient=NS(backend=group), gah_reasoning_effort=None)
+    apply_effort(agent)
+    assert [s.reasoning_effort for s in group._sessions] == ["high", None, "medium"]
+    agent.gah_reasoning_effort = "xhigh"
+    apply_effort(agent)
+    assert [s.reasoning_effort for s in group._sessions] == ["xhigh"] * 3
+    agent.gah_reasoning_effort = None
+    apply_effort(agent)
+    assert [s.reasoning_effort for s in group._sessions] == ["high", None, "medium"]
+
+
 def test_sessions_unread_tracking(tmp_path, monkeypatch):
     import sqlite3
     # Creation, selection and background writes can share a wall-clock tick.
