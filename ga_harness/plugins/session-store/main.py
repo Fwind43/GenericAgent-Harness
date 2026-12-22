@@ -46,5 +46,7 @@ def _migrate(sessions, stop, delay):
         return
     try:
         sessions.migrate_legacy(stop)
+        if not stop.is_set():
+            sessions.pack_history(stop)
     except Exception:
-        log.warning("legacy transcript migration stopped", exc_info=True)
+        log.warning("chat history migration stopped", exc_info=True)

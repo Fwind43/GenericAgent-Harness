@@ -7,6 +7,10 @@ import threading
 import time
 from pathlib import Path
 
+from ga_harness import startup
+from ga_harness.packed import MIN_BYTES, pack, unpack
+
+log = logging.getLogger(__name__)
 HERE = Path(__file__).resolve().parent
 
 
@@ -75,6 +79,74 @@ DROP TABLE branches_old;
             # messages/state (or sort them) just to populate the branch controls.
             db.execute("CREATE INDEX IF NOT EXISTS branch_listing ON branches "
                        "(session_id,created,id,idx,prefix,full)")
+        self._compact()
+
+    # PRAGMA user_version tracks compression of rows stored before it existed:
+    # 0 = not finished, 1 = finished, freed space not reclaimed yet, 2 = done.
+    _PACK_BATCH = 4 << 20      # text bytes compressed per write transaction
+    _COMPACT_MIN = 256 << 20   # free bytes worth a one-time VACUUM
+    _PACK_COLUMNS = {"checkpoints": ("state",), "branches": ("messages", "state", "origin_message")}
+
+    def _compact(self):
+        """Reclaim the space a finished compression freed: one VACUUM on the next start."""
+        db = self._db()
+        try:
+            if db.execute("PRAGMA user_version").fetchone()[0] != 1:
+                return
+            db.execute("PRAGMA user_version=2")   # one attempt only, whatever happens below
+            db.commit()
+            size, total, free = (db.execute(f"PRAGMA {name}").fetchone()[0]
+                                 for name in ("page_size", "page_count", "freelist_count"))
+            if free * size >= self._COMPACT_MIN and free * 4 >= total:
+                startup.progress("worldline", "compact")
+                db.execute("VACUUM")
+        except Exception:   # e.g. disk full: the database stays valid, only larger
+            log.warning("worldline database compaction failed", exc_info=True)
+        finally:
+            db.close()
+
+    def pack_history(self, stop=None, pause=0.05):
+        """Compress large rows stored before compression existed; returns rows changed.
+
+        Rows are never edited after insertion, so compressing outside the lock is safe.
+        An interrupted pass resumes on the next start.
+        """
+        with self.lock, self._db() as db:
+            if db.execute("PRAGMA user_version").fetchone()[0]:
+                return 0
+        changed = 0
+        for table, columns in self._PACK_COLUMNS.items():
+            todo = self._unpacked(table, columns)
+            while todo:
+                if stop is not None and stop.wait(pause):
+                    return changed
+                batch, size = [], 0
+                while todo and size < self._PACK_BATCH:
+                    rowid = todo.pop()
+                    with self.lock, self._db() as db:
+                        row = db.execute(f"SELECT {','.join(columns)} FROM {table} WHERE rowid=?", (rowid,)).fetchone()
+                    if row is None:
+                        continue
+                    size += sum(len(v) for v in row if isinstance(v, str))
+                    batch.append((*(pack(v, 6) for v in row), rowid))
+                with self.lock, self._db() as db:
+                    db.executemany(f"UPDATE {table} SET {','.join(c + '=?' for c in columns)} WHERE rowid=?", batch)
+                changed += len(batch)
+        with self.lock, self._db() as db:
+            db.execute("PRAGMA user_version=1")
+        return changed
+
+    def _unpacked(self, table, columns):
+        """Row ids that still hold large plain text."""
+        def query(size):   # octet_length (SQLite 3.43+) reads the size from the record header only
+            return f"SELECT rowid FROM {table} WHERE " + " OR ".join(
+                f"(typeof({c})='text' AND {size}({c})>={MIN_BYTES})" for c in columns)
+        # Read-only and possibly long, so it must not hold the store lock.
+        with self._db() as db:
+            try:
+                return [r[0] for r in db.execute(query("octet_length"))]
+            except sqlite3.OperationalError:
+                return [r[0] for r in db.execute(query("length"))]
 
     def _db(self):
         db = sqlite3.connect(self.path, timeout=10)
@@ -84,13 +156,13 @@ DROP TABLE branches_old;
     def checkpoint(self, sid, idx, prefix, state):
         with self.lock, self._db() as db:
             db.execute("INSERT OR IGNORE INTO checkpoints VALUES(?,?,?,?)",
-                       (sid, idx, prefix, json.dumps(state, ensure_ascii=False)))
+                       (sid, idx, prefix, pack(json.dumps(state, ensure_ascii=False))))
 
     def state_before(self, sid, idx, prefix):
         with self.lock, self._db() as db:
             row = db.execute("SELECT state FROM checkpoints WHERE session_id=? AND idx=? AND prefix=?",
                              (sid, idx, prefix)).fetchone()
-        return None if row is None else json.loads(row[0])
+        return None if row is None else json.loads(unpack(row[0]))
 
     def archive(self, sid, idx, messages, state):
         """Keep a conversation as a variant at user message ``idx`` (idempotent)."""
@@ -98,8 +170,8 @@ DROP TABLE branches_old;
             db.execute("INSERT OR IGNORE INTO branches(session_id,idx,prefix,full,messages,state,created,origin_message) "
                        "VALUES(?,?,?,?,?,?,?,?)",
                        (sid, idx, _hash(messages[:idx]), _full(messages),
-                        json.dumps(messages, ensure_ascii=False), json.dumps(state, ensure_ascii=False), time.time(),
-                        json.dumps(messages[idx], ensure_ascii=False)))
+                        pack(json.dumps(messages, ensure_ascii=False)), pack(json.dumps(state, ensure_ascii=False)),
+                        time.time(), pack(json.dumps(messages[idx], ensure_ascii=False))))
 
     def rows(self, sid):
         with self.lock, self._db() as db:
@@ -114,10 +186,10 @@ DROP TABLE branches_old;
                 found = db.execute("SELECT origin_message FROM branches WHERE id=?", (row["id"],)).fetchone()
                 try:
                     if found is not None and found[0] is not None:
-                        message = json.loads(found[0])
+                        message = json.loads(unpack(found[0]))
                     else:
                         found = db.execute("SELECT messages FROM branches WHERE id=?", (row["id"],)).fetchone()
-                        message = json.loads(found[0])[row["idx"]]
+                        message = json.loads(unpack(found[0]))[row["idx"]]
                 except (TypeError, ValueError, IndexError, KeyError):
                     message = None
             cache[row["id"]] = _origin(message, row)
@@ -128,7 +200,7 @@ DROP TABLE branches_old;
             row = db.execute("SELECT * FROM branches WHERE session_id=? AND id=?", (sid, branch_id)).fetchone()
         if row is None:
             raise ValueError("branch not found")
-        return json.loads(row["messages"]), json.loads(row["state"])
+        return json.loads(unpack(row["messages"])), json.loads(unpack(row["state"]))
 
     def copy_checkpoints(self, src, dst, limit):
         """Let a branched session edit/regenerate its inherited messages."""
@@ -227,6 +299,15 @@ def _keep_settings(state, live):
         else:
             state.pop(key, None)
     return state
+
+
+def _pack(store, stop, delay):
+    if stop.wait(delay):
+        return
+    try:
+        store.pack_history(stop)
+    except Exception:
+        log.warning("worldline history compression stopped", exc_info=True)
 
 
 def apply(ctx, config):
@@ -387,3 +468,13 @@ def apply(ctx, config):
     ctx.scope.add(host.register("worldline", script=(HERE / "client.js") if (HERE / "client.js").is_file() else None, style=HERE / "client.css", order=40,
         routes={("POST", "fork"): _guard(fork), ("POST", "switch"): _guard(switch), ("POST", "branch"): _guard(branch),
                 ("POST", "list"): _guard(listing)}))
+
+    # Old rows are compressed in the background, well after startup.
+    stop = threading.Event()
+    worker = threading.Thread(target=_pack, args=(store, stop, 90), name="worldline-pack", daemon=True)
+    worker.start()
+
+    def close():
+        stop.set()
+        worker.join(timeout=10)   # at most one batch to finish
+    return close

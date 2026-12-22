@@ -14,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from . import model_keys, startup
+from .packed import MIN_BYTES, pack, unpack
 from .message_summary import (MessageTail, SnapshotTail, accumulate_stats, add_stats,
                               empty_stats, finalize_stats, page_stub, subtract_stats)
 
@@ -324,6 +325,7 @@ class Sessions:
 
         SQLite matches the status tokens without Python decoding anything; a false hit (the
         token inside some text) only costs one decode at the next recovery, which clears it.
+        Such a database also predates compressed bodies, so every body is still searchable text.
         """
         startup.progress("sessions", "index")
 
@@ -370,10 +372,68 @@ class Sessions:
                 db.execute("INSERT OR REPLACE INTO meta VALUES ('compact', '1')")
         return moved
 
+    _PACK_BATCH = 4 << 20   # text bytes compressed per write transaction
+
+    def pack_history(self, stop=None, pause=0.05):
+        """Compress large message rows stored before compression existed; returns rows changed.
+
+        Runs once per database, in the background. Compression happens outside the store lock,
+        and a row is swapped only while its digest is unchanged, so a chat being written keeps
+        its newer content. An interrupted pass resumes on the next start.
+        """
+        if not self._ready:
+            return 0
+        with self._db() as db:
+            if db.execute("SELECT 1 FROM meta WHERE key='packed'").fetchone():
+                return 0
+            ids = [r[0] for r in db.execute("SELECT id FROM sessions")]
+        changed = failed = 0
+        for sid in ids:
+            try:
+                with self._db() as db:
+                    todo = self._unpacked(db, sid)
+                while todo:
+                    if stop is not None and stop.wait(pause):
+                        return changed
+                    batch, size = [], 0
+                    with self._db() as db:
+                        while todo and size < self._PACK_BATCH:
+                            idx, digest = todo.pop()
+                            row = db.execute("SELECT body, head FROM session_messages "
+                                             "WHERE session_id=? AND idx=? AND digest=?", (sid, idx, digest)).fetchone()
+                            if row is None:
+                                continue   # rewritten since the scan, so already stored packed
+                            size += sum(len(v) for v in row if isinstance(v, str))
+                            batch.append((pack(row[0], 6), pack(row[1], 6), sid, idx, digest))
+                    with self.lock, self._db() as db:
+                        db.executemany("UPDATE session_messages SET body=?, head=? "
+                                       "WHERE session_id=? AND idx=? AND digest=?", batch)
+                    changed += len(batch)
+            except Exception:
+                failed += 1   # left as-is; plain rows stay readable, retried on the next start
+                log.warning("history compression skipped chat %s", sid, exc_info=True)
+        with self.lock, self._db() as db:
+            db.execute("INSERT OR REPLACE INTO meta VALUES ('compact', '1')")
+            if not failed:
+                db.execute("INSERT OR REPLACE INTO meta VALUES ('packed', '1')")
+        return changed
+
+    @staticmethod
+    def _unpacked(db, sid):
+        """(idx, digest) of one chat's rows that still hold large plain text."""
+        def query(size):   # octet_length (SQLite 3.43+) reads the size from the record header only
+            return ("SELECT idx, digest FROM session_messages WHERE session_id=? AND ("
+                    f"(typeof(body)='text' AND {size}(body)>=?) OR (typeof(head)='text' AND {size}(head)>=?))")
+        args = (sid, MIN_BYTES, MIN_BYTES)
+        try:
+            return [tuple(r) for r in db.execute(query("octet_length"), args)]
+        except sqlite3.OperationalError:
+            return [tuple(r) for r in db.execute(query("length"), args)]
+
     _COMPACT_MIN = 256 << 20   # free bytes worth a one-time VACUUM
 
     def _compact(self):
-        """Reclaim the space a finished legacy migration freed: one VACUUM on the next start."""
+        """Reclaim the space a finished migration or compression freed: one VACUUM on the next start."""
         with self._db() as db:
             if not db.execute("SELECT 1 FROM meta WHERE key='compact'").fetchone():
                 return
@@ -497,7 +557,7 @@ class Sessions:
                         "FROM session_messages WHERE session_id=? ORDER BY idx",
                         (cut, sid),
                     )
-        return "[" + ",".join(r[0] for r in rows) + "]"
+        return "[" + ",".join(unpack(r[0]) for r in rows) + "]"
 
     @staticmethod
     def _preview(message):
@@ -529,7 +589,7 @@ class Sessions:
                 "SELECT idx,COALESCE(head,body) FROM session_messages "
                 f"WHERE session_id=? AND idx IN ({placeholders})", (sid, *digests_by_idx)
             ):
-                stub = page_stub(json.loads(raw))
+                stub = page_stub(json.loads(unpack(raw)))
                 add_stats(total, stub)
                 repairs.append((sid, idx, digests_by_idx[idx],
                                 json.dumps(stub, ensure_ascii=False, allow_nan=False, separators=(",", ":"))))
@@ -565,12 +625,12 @@ class Sessions:
                 f"WHERE session_id=? AND idx IN ({placeholders})", (sid, *positions)
             ):
                 digest, pos = positions[idx]
-                preview = cls._preview(json.loads(raw))
+                preview = cls._preview(json.loads(unpack(raw)))
                 parts[pos] = preview
                 repairs.append((sid, idx, digest, preview))
             db.executemany(cls._UPSERT_PREVIEW, repairs)
         if end is None:
-            parts.extend(row[0] for row in db.execute(
+            parts.extend(unpack(row[0]) for row in db.execute(
                 "SELECT body FROM session_messages WHERE session_id=? AND idx>=? ORDER BY idx", (sid, cut)
             ))
         return json.loads("[" + ",".join(parts) + "]")
@@ -644,9 +704,10 @@ class Sessions:
                             add_stats(total_stats, stub)
                         total_stats = finalize_stats(total_stats, keep_internal=True)
         if rows:
+            stored = [(s, i, digest, pack(body), pack(head)) for s, i, digest, body, head in rows]
             db.executemany(
                 "INSERT OR REPLACE INTO session_messages (session_id,idx,digest,body,head) VALUES (?,?,?,?,?)",
-                rows,
+                stored,
             )
             db.executemany(cls._UPSERT_PREVIEW, (
                 (sid, i, digest, json.dumps(stub, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
@@ -704,7 +765,7 @@ class Sessions:
                     tail_rows = db.execute(
                         "SELECT digest, body FROM session_messages WHERE session_id=? AND idx>=? AND idx<? ORDER BY idx",
                         (sid, start, total)).fetchall()
-                    tail_msgs = json.loads("[" + ",".join(r[1] for r in tail_rows) + "]")
+                    tail_msgs = json.loads("[" + ",".join(unpack(r[1]) for r in tail_rows) + "]")
                     result.update(messages_start=start, messages_total=total, messages=tail_msgs)
                     if start > 0:
                         if tail_rows:
@@ -789,7 +850,7 @@ class Sessions:
         rows = db.execute(
             "SELECT body FROM session_messages WHERE session_id=? AND idx>=? AND idx<? ORDER BY idx",
             (sid, start, end))
-        return json.loads("[" + ",".join(row[0] for row in rows) + "]")
+        return json.loads("[" + ",".join(unpack(row[0]) for row in rows) + "]")
 
     def message_range(self, sid, start, end, *, outlines=False):
         """Return (total_count, messages[start:end]); only touch previews on explicit request."""
@@ -832,7 +893,7 @@ class Sessions:
                     ).fetchone()
                     if mrow is None:
                         return None
-                    text = mrow[0]
+                    text = unpack(mrow[0])
                     single = True
         if single:
             return json.loads(text)
