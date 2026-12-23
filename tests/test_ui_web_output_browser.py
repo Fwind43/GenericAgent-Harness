@@ -1620,6 +1620,14 @@ def test_mobile_step_rows_use_two_lines(output_app, browser, width):
             assert box["ttl"]["width"] >= box["row"]["width"] * 0.6, box
             assert box["cnt"]["top"] >= box["ttl"]["bottom"] - 1, box
             assert abs(box["cnt"]["mid"] - box["tok"]["mid"]) <= 3, box
+            # The second line starts under the title, whatever the step number's width.
+            for n in (0, 11):
+                lefts = page.locator(".step > summary").nth(n).evaluate(
+                    "e => ['.ttl', '.cnt'].map(s => e.querySelector(s).getBoundingClientRect().left)")
+                assert abs(lefts[0] - lefts[1]) <= 1, (n, lefts)
+            final = page.locator(".final-step-label").evaluate(
+                "e => ['.ttl', '.tok'].map(s => e.querySelector(s).getBoundingClientRect().left)")
+            assert abs(final[0] - final[1]) <= 1, final
         else:
             assert abs(box["tok"]["mid"] - box["ttl"]["mid"]) <= 4, box
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
