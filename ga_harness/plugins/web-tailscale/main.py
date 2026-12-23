@@ -62,6 +62,7 @@ def _tailnet(ip):
 
 DEFAULT_PORT = 8766  # user-facing tailnet port; the web UI itself stays on 127.0.0.1:<random>
 CHECK_EVERY = 10  # seconds between health checks while forwarding is healthy
+STATUS_EVERY = 60  # seconds between tailscale CLI queries while those checks succeed
 
 
 class Tailscale:
@@ -82,6 +83,8 @@ class Tailscale:
         self.retry_at = 0.0
         self.restarts = 0
         self.last_ok = 0.0
+        self.status_due = 0.0
+        self._exe = None
         self.watchdog = Watchdog(self.heal, "tailscale")
 
     # ---- persisted state (token + enabled flag) ----
@@ -93,8 +96,11 @@ class Tailscale:
 
     # ---- tailscale cli ----
     def exe(self):
+        if self._exe and Path(self._exe).is_file():
+            return self._exe  # searching PATH again for every check is slow
         for cand in (self.exe_setting, shutil.which("tailscale"), str(WIN_DEFAULT) if os.name == "nt" else ""):
             if cand and Path(cand).is_file():
+                self._exe = cand
                 return cand
         return None
 
@@ -213,6 +219,15 @@ class Tailscale:
             except Exception:
                 pass
 
+    def _still_reachable(self):
+        """Whether our own tailnet address still leads to the web UI, found out without the CLI."""
+        with self.lock:
+            fwd, bound = self.forwarder, self.bound
+        if not fwd or not bound or bound[1] != self.host.access().get("port"):
+            return False
+        ip = next((ip for ip in bound[0] if ":" not in ip), None)
+        return bool(ip and fwd.probe(ip))
+
     def heal(self):
         """Watchdog step: keep forwarding up while enabled. Returns seconds until the next check."""
         if self.stopped:
@@ -229,6 +244,9 @@ class Tailscale:
             healthy = bool(self.forwarder and self.forwarder.alive())
         if not healthy and now < self.retry_at:
             return max(0.5, self.retry_at - now)
+        if healthy and now < self.status_due and self._still_reachable():
+            self.last_ok = time.time()
+            return CHECK_EVERY
         st = self.ts_status()
         try:
             if not st.get("running"):
@@ -244,6 +262,7 @@ class Tailscale:
                 self.restarts += 1
                 self._ensure(st)
             self.last_ok = time.time()
+            self.status_due = self.last_ok + STATUS_EVERY
             return CHECK_EVERY
         except ValueError as e:  # configuration problem: retrying will not help until settings change
             self.error = str(e)
