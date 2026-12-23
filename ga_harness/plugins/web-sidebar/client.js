@@ -1,5 +1,7 @@
 (function(jsxRuntime, react, sdk) {
   "use strict";
+  GAH.useHostMeta ?? (GAH.useHostMeta = GAH.useHost);
+  GAH.useHostSelector ?? (GAH.useHostSelector = (select) => select(GAH.useHost()));
   const K_OPEN = "gah.web-sidebar.open", K_WIDTH = "gah.web-sidebar.width", K_WRAP = "gah.web-sidebar.wrap", K_SPLIT = "gah.web-sidebar.split";
   const K_SORT = "gah.web-sidebar.sort", K_HIDDEN = "gah.web-sidebar.hidden";
   const MIN_W = 260, MAX_W = 960;
@@ -1261,7 +1263,7 @@
     ] });
   }
   function Sidebar({ api }) {
-    const { state } = sdk.useHost();
+    const { state } = sdk.useHostMeta();
     const sid = state.session_id || "";
     const scope = state.scope;
     const running = !!state.running;

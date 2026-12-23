@@ -1,12 +1,14 @@
 (function(jsxRuntime, react, sdk) {
   "use strict";
+  GAH.useHostMeta ?? (GAH.useHostMeta = GAH.useHost);
+  GAH.useHostSelector ?? (GAH.useHostSelector = (select) => select(GAH.useHost()));
   const errText = (error) => error instanceof Error ? error.message : String(error);
   const Icon = () => /* @__PURE__ */ jsxRuntime.jsxs("svg", { viewBox: "0 0 16 16", width: "14", height: "14", "aria-hidden": "true", fill: "none", stroke: "currentColor", strokeWidth: "1.4", strokeLinejoin: "round", children: [
     /* @__PURE__ */ jsxRuntime.jsx("path", { d: "M7 1.8 8.3 5.7 12.2 7 8.3 8.3 7 12.2 5.7 8.3 1.8 7 5.7 5.7Z" }),
     /* @__PURE__ */ jsxRuntime.jsx("path", { d: "M12.6 10.6l.6 1.6 1.6.6-1.6.6-.6 1.6-.6-1.6-1.6-.6 1.6-.6Z" })
   ] });
   function MenuItem({ api }) {
-    const { state } = sdk.useHost();
+    const { state } = sdk.useHostMeta();
     const sid = state.session_id;
     const [busy, setBusy] = react.useState(false);
     if (!sid) return null;

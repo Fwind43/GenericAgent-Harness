@@ -126,7 +126,12 @@ window.GAH.define('global-manager', api => {
     }
     return '';
   }
-  function ManagerMessage({ message, last, children }) {
+  // Ordinary chats must not subscribe to the full host state: it changes on every streamed token.
+  function ManagerMessage(props) {
+    const selected = React.useSyncExternalStore(subscribe, active);
+    return selected ? h(ManagerMessageBody, props) : props.children;
+  }
+  function ManagerMessageBody({ message, last, children }) {
     const selected = React.useSyncExternalStore(subscribe, active);
     const { state, connected } = window.GAH.useHost();
     const [recovery, setRecovery] = React.useState({ stalled: false, error: '', checking: false, retrying: false });

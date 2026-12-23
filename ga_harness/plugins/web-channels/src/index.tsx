@@ -1,5 +1,5 @@
 import { type FormEvent, useEffect, useRef, useState } from 'react';
-import { type PluginAPI, useHost, T, Icon, SettingsPanel, useOperation, confirmDialog, defineReact, QrCode } from '@gah/sdk';
+import { type PluginAPI, useHostMeta, T, Icon, SettingsPanel, useOperation, confirmDialog, defineReact, QrCode } from '@gah/sdk';
 
 // Channel management UI backed by the channel_manager service (see main.py).
 type Field = { key: string; label: string; label_zh?: string; secret?: boolean; required?: boolean; default?: string };
@@ -290,7 +290,7 @@ function ChannelDetail({ api, channel, provider, busy, onAct, onEdit, onRemove }
 }
 
 export function ChannelManager({ api }: { api: PluginAPI }) {
-  const { changing } = useHost();
+  const { changing } = useHostMeta();
   const { working, run } = useOperation(api, true);
   const [data, setData] = useState<Snapshot | null>(null);
   const [selected, setSelected] = useState<string | null>(null), [editing, setEditing] = useState<Editor | null>(null);

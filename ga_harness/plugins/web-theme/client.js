@@ -1,5 +1,7 @@
 (function(jsxRuntime, react, reactDom, sdk) {
   "use strict";
+  GAH.useHostMeta ?? (GAH.useHostMeta = GAH.useHost);
+  GAH.useHostSelector ?? (GAH.useHostSelector = (select) => select(GAH.useHost()));
   const themes = ["light", "dark", "warm"];
   function Theme({ api }) {
     const [container] = react.useState(() => document.createElement("span"));

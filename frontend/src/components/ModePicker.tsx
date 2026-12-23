@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { request } from '../api';
 import { T } from '../i18n';
-import { host, useHost } from '../store';
+import { host, useHostMeta } from '../store';
 import type { AgentPreset, HostState } from '../types';
 
 // Agent preset ("mode") chooser: in the chat header (every chat) and above the composer of an empty chat.
@@ -17,7 +17,7 @@ const MISSING_TIP = T('\u8be5\u6a21\u5f0f\u7684\u6587\u4ef6\u5df2\u5220\u9664\u6
 
 // ``head``: compact variant next to the session title (Standard included, so every chat tells its mode); menu opens downward.
 export function ModePicker({ disabled, head = false }: { disabled: boolean; head?: boolean }) {
-  const { state } = useHost();
+  const { state } = useHostMeta();
   const [open, setOpen] = useState(false), [saving, setSaving] = useState(false);
   const root = useRef<HTMLDivElement>(null), trigger = useRef<HTMLButtonElement>(null);
   const presets = state.presets;

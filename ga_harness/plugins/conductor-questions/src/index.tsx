@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { CHAT_VIEW, defineReact, errorText, host, Icon, PagePanel, pages, PluginSlot, registerMessageNotice, T, useHost, useOperation, usePages, useViews, views, type HostState, type PluginAPI } from '@gah/sdk';
+import { CHAT_VIEW, defineReact, errorText, host, Icon, PagePanel, pages, PluginSlot, registerMessageNotice, T, useHostMeta, useOperation, usePages, useViews, views, type HostState, type PluginAPI } from '@gah/sdk';
 
 type QuestionSummary = { pending: number; by_session: Record<string, number>; revision: string | number };
 const statuses = ['pending', 'answered', 'resolved'] as const;
@@ -70,7 +70,7 @@ type ChatLink = { open: (q: Question) => void; busy: boolean; current?: string }
 
 function QuestionCenter({ api, summary, parent }: Omit<BoardProps, 'replies'>) {
   const replies = useReplies(api);
-  const { state, switchingSession, changing } = useHost();
+  const { state, switchingSession, changing } = useHostMeta();
   const { busy, run } = useOperation(api, !!state.parallel_runs);
   const [target, setTarget] = useState<Question>();
   const page = pages.current(usePages());
@@ -328,7 +328,7 @@ type QuestionState = {
 };
 
 function QuestionsPlugin({ api }: { api: PluginAPI }) {
-  const { state } = useHost();
+  const { state } = useHostMeta();
   const { conductor, 'conductor-questions': questions } = state as QuestionState;
   const summary = questions?.question_summary;
   if (!summary) return null;

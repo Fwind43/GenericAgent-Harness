@@ -527,6 +527,19 @@ export class HostStore {
 }
 export const host = new HostStore();
 export const useHost = () => useSyncExternalStore(host.subscribe, host.getSnapshot, host.getSnapshot);
+/** The host snapshot without the transcript. */
+// Key remapping, not Omit: HostState has an index signature and Omit would drop its named fields.
+type WithoutTranscript<T> = { [K in keyof T as K extends 'messages' | 'history_stats' ? never : K]: T[K] };
+export type HostMeta = Omit<HostSnapshot, 'state'> & { state: WithoutTranscript<HostState> };
+const sameExcept = (a: object, b: object, skip: readonly string[]) => {
+  const x = a as Record<string, unknown>, y = b as Record<string, unknown>;
+  return [...new Set([...Object.keys(x), ...Object.keys(y)])].every(key => skip.includes(key) || Object.is(x[key], y[key]));
+};
+const sameMeta = (a: HostMeta, b: HostMeta) => a === b
+  || (sameExcept(a, b, ['state']) && (a.state === b.state || sameExcept(a.state, b.state, ['messages', 'history_stats'])));
+const readMeta = (snapshot: HostSnapshot): HostMeta => snapshot;
+/** Like useHost, but streamed reply text alone does not re-render the caller. */
+export const useHostMeta = () => useHostSelector(readMeta, sameMeta);
 export function useHostSelector<T>(
   selector: (snapshot: HostSnapshot) => T,
   equals: (a: T, b: T) => boolean = Object.is,

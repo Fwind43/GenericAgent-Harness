@@ -1,7 +1,10 @@
 var GAHPlugin_web_workspaces = (function(exports, jsxRuntime, react, sdk) {
   "use strict";
+  GAH.useHostMeta ?? (GAH.useHostMeta = GAH.useHost);
+  GAH.useHostSelector ?? (GAH.useHostSelector = (select) => select(GAH.useHost()));
   function Workspaces({ api }) {
-    const { state } = sdk.useHost(), { busy, working, run } = sdk.useOperation(api, !!state.parallel_runs), scope = state.scope;
+    const empty = sdk.useHostSelector((s) => !s.state.messages.length);
+    const { state } = sdk.useHostMeta(), { busy, working, run } = sdk.useOperation(api, !!state.parallel_runs), scope = state.scope;
     const [editing, setEditing] = react.useState(null), [error, setError] = react.useState("");
     const [draft, setDraft] = react.useState(""), [focused, setFocused] = react.useState(false), [active, setActive] = react.useState(0);
     const [dismissed, setDismissed] = react.useState(false);
@@ -100,7 +103,7 @@ var GAHPlugin_web_workspaces = (function(exports, jsxRuntime, react, sdk) {
     const field = (key, value) => setEditing((old) => old ? { ...old, [key]: value } : null);
     return /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
       /* @__PURE__ */ jsxRuntime.jsx(sdk.PluginSlot, { api, name: "composer-top", children: /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-scope-bar", children: [
-        scope && !state.messages.length && !state.running && /* @__PURE__ */ jsxRuntime.jsxs("label", { className: "gah-scope-pick", title: sdk.T("发送第一条消息前可以更改", "Can be changed until the first message is sent"), children: [
+        scope && empty && !state.running && /* @__PURE__ */ jsxRuntime.jsxs("label", { className: "gah-scope-pick", title: sdk.T("发送第一条消息前可以更改", "Can be changed until the first message is sent"), children: [
           /* @__PURE__ */ jsxRuntime.jsx(sdk.Icon, { name: "folder" }),
           /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("项目", "Project") }),
           /* @__PURE__ */ jsxRuntime.jsxs("select", { value: scope.project_id ?? "", disabled: busy, "aria-label": sdk.T("新对话所属项目", "Project for this new chat"), onChange: (event) => enter({ id: event.target.value }), children: [
@@ -108,7 +111,7 @@ var GAHPlugin_web_workspaces = (function(exports, jsxRuntime, react, sdk) {
             scope.projects.map((p) => /* @__PURE__ */ jsxRuntime.jsx("option", { value: p.id, children: p.name }, p.id))
           ] })
         ] }),
-        scope && !state.messages.length && !state.running && /* @__PURE__ */ jsxRuntime.jsxs("button", { type: "button", className: "gah-scope-dir", disabled: busy, title: `${scope.workspace ?? ""}
+        scope && empty && !state.running && /* @__PURE__ */ jsxRuntime.jsxs("button", { type: "button", className: "gah-scope-dir", disabled: busy, title: `${scope.workspace ?? ""}
 ${scope.project ? sdk.T("点击修改项目目录", "Click to change the project directory") : sdk.T("点击切换工作目录", "Click to switch directory")}`, onClick: () => open("workspace"), children: [
           /* @__PURE__ */ jsxRuntime.jsx("span", { children: sdk.T("目录", "Directory") }),
           /* @__PURE__ */ jsxRuntime.jsx("b", { children: (scope.workspace ?? "").replace(/[\\/]+$/, "").split(/[\\/]/).pop() || scope.workspace })

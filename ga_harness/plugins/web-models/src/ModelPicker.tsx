@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { type PluginAPI, type HostState, type RuntimeModel, useHost, T, PluginSlot, useOperation, matches, useSlotEntries } from '@gah/sdk';
+import { type PluginAPI, type HostState, type RuntimeModel, useHostMeta, T, PluginSlot, useOperation, matches, useSlotEntries } from '@gah/sdk';
 
 const providerId = (model: RuntimeModel) => model.provider_id || model.provider || '__standalone';
 export function ModelPicker({ api }: { api: PluginAPI }) {
@@ -11,7 +11,7 @@ export function ModelPicker({ api }: { api: PluginAPI }) {
 }
 
 function NativeModelPicker({ api }: { api: PluginAPI }) {
-  const { state } = useHost(), { busy, run } = useOperation(api, true);
+  const { state } = useHostMeta(), { busy, run } = useOperation(api, true);
   const [open, setOpen] = useState(false), [query, setQuery] = useState(''), [provider, setProvider] = useState('');
   // Plugin sections (e.g. ACP agents) get their own tab instead of sharing the model list's height.
   const extra = useSlotEntries('web-models/picker-menu').length > 0;

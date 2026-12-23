@@ -1,5 +1,5 @@
 import { useEffect, useState, type KeyboardEvent, type ReactNode } from 'react';
-import { T, defineReact, errorText, host, useHost, PluginSlot, type PluginAPI } from '@gah/sdk';
+import { T, defineReact, errorText, host, useHostMeta, PluginSlot, type PluginAPI } from '@gah/sdk';
 
 // ACP agents in the composer, the way codeg does it — no separate "direct chat" switch:
 //  * the native model menu has an "ACP channels" group below the models: one row per agent
@@ -152,7 +152,7 @@ function BoundPicker({ api, sid, running, children }: { api: PluginAPI; sid: str
 }
 
 function AcpPicker({ api, children }: { api: PluginAPI; children?: ReactNode }) {
-  const { state } = useHost();
+  const { state } = useHostMeta();
   return state.session_id
     ? <BoundPicker key={state.session_id} api={api} sid={state.session_id} running={!!state.running}>{children}</BoundPicker>
     : <>{children}</>;
@@ -263,7 +263,7 @@ function Channel({ api, agent, open, toggle, bound, locked, q, pick, setEffortNo
 
 /** "ACP channels" group in the native model menu: one row per agent, expanded to pick model + effort. */
 function AgentMenu({ api, close, query }: { api: PluginAPI; close?: () => void; query?: unknown }) {
-  const { state } = useHost();
+  const { state } = useHostMeta();
   const [retry, setRetry] = useState(0);
   const [busy, setBusy] = useState(false);
   const [bound, setBound] = useState<Binding | null>(null);

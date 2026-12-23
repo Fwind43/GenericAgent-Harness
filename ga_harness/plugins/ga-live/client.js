@@ -1,5 +1,7 @@
 (function(jsxRuntime, react, sdk) {
   "use strict";
+  GAH.useHostMeta ?? (GAH.useHostMeta = GAH.useHost);
+  GAH.useHostSelector ?? (GAH.useHostSelector = (select) => select(GAH.useHost()));
   function SourcePicker({ api, initial, busy, running, onClose, onStart }) {
     const demo = initial.demo;
     const [control, setControl] = react.useState(false);
@@ -196,7 +198,7 @@
     /* @__PURE__ */ jsxRuntime.jsx("circle", { cx: "8", cy: "7.5", r: "2", fill: on ? "currentColor" : "none" })
   ] });
   function MenuItem({ api }) {
-    const { state } = sdk.useHost();
+    const { state } = sdk.useHostMeta();
     const sid = state.session_id;
     return sid ? /* @__PURE__ */ jsxRuntime.jsx(SessionMenu, { sid, running: !!state.running, api }, sid) : null;
   }

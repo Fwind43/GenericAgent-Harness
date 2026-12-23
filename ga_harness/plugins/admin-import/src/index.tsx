@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { type PluginAPI, useHost, T, SettingsPanel, useOperation, defineReact } from '@gah/sdk';
+import { type PluginAPI, useHostMeta, T, SettingsPanel, useOperation, defineReact } from '@gah/sdk';
 
 // Import GA Admin chats as harness sessions. main.py only reads the Admin folder.
 type Chat = { id: string; title: string; updated: number; messages: number; imported: boolean; project?: string };
@@ -11,7 +11,7 @@ type Job<R> = { status: 'running' | 'done' | 'error'; log: Line[]; next: number;
 const when = (t: number) => (t ? new Date(t * 1000).toLocaleString() : '');
 
 export function ImportPanel({ api }: { api: PluginAPI }) {
-  const { changing } = useHost();
+  const { changing } = useHostMeta();
   const { working, run } = useOperation(api, true);
   const [path, setPath] = useState('');
   const [scan, setScan] = useState<Scan | null>(null);

@@ -1,5 +1,7 @@
 (function(jsxRuntime, react, sdk) {
   "use strict";
+  GAH.useHostMeta ?? (GAH.useHostMeta = GAH.useHost);
+  GAH.useHostSelector ?? (GAH.useHostSelector = (select) => select(GAH.useHost()));
   const modelId = (m) => m.key || m.name || "";
   function defaultModelLabel(models) {
     const key = models == null ? void 0 : models.default_model;

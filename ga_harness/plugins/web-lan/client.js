@@ -1,8 +1,10 @@
 var GAHPlugin_web_lan = (function(exports, jsxRuntime, react, sdk) {
   "use strict";
+  GAH.useHostMeta ?? (GAH.useHostMeta = GAH.useHost);
+  GAH.useHostSelector ?? (GAH.useHostSelector = (select) => select(GAH.useHost()));
   const ANY = "0.0.0.0";
   function LanPanel({ api }) {
-    const { changing } = sdk.useHost();
+    const { changing } = sdk.useHostMeta();
     const { working, run } = sdk.useOperation(api, true);
     const [data, setData] = react.useState(null);
     const [error, setError] = react.useState("");

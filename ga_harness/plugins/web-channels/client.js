@@ -1,5 +1,7 @@
 var GAHPlugin_web_channels = (function(exports, jsxRuntime, react, sdk) {
   "use strict";
+  GAH.useHostMeta ?? (GAH.useHostMeta = GAH.useHost);
+  GAH.useHostSelector ?? (GAH.useHostSelector = (select) => select(GAH.useHost()));
   const label = (x) => sdk.T(x.label_zh || x.label, x.label);
   const time = (t) => new Date(t * 1e3).toLocaleTimeString();
   const STATES = {
@@ -359,7 +361,7 @@ var GAHPlugin_web_channels = (function(exports, jsxRuntime, react, sdk) {
     ] });
   }
   function ChannelManager({ api }) {
-    const { changing } = sdk.useHost();
+    const { changing } = sdk.useHostMeta();
     const { working, run } = sdk.useOperation(api, true);
     const [data, setData] = react.useState(null);
     const [selected, setSelected] = react.useState(null), [editing, setEditing] = react.useState(null);

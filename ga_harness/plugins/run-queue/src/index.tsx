@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { useHost, T, defineReact, promptDialog, type PluginAPI } from '@gah/sdk';
+import { useHostMeta, T, defineReact, promptDialog, type PluginAPI } from '@gah/sdk';
 
 type QueuedFile = { name: string; image?: boolean };
 type Item = { id: string; text: string; state: 'queued' | 'steering' | 'unused'; attachments?: QueuedFile[] };
@@ -45,7 +45,7 @@ function QueueList({ api }: { api: PluginAPI }) {
     return true;
   }, { attachments: true }), [api]);
 
-  const { state } = useHost();
+  const { state } = useHostMeta();
   const [pending, setPending] = useState('');
   const sid = state.session_id;
   // In a conductor or swarm boss chat a sent message is simply sent: steering it into

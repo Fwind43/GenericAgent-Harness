@@ -1,4 +1,4 @@
-import { Component, createElement, useSyncExternalStore, type ComponentType, type ReactNode } from 'react';
+import { Component, createElement, memo, useSyncExternalStore, type ComponentType, type ReactNode } from 'react';
 import type { Message, ToolCall } from './types';
 
 // Typed extension slots. Unlike the DOM slots in sdk.ts (`api.slot` / `api.mount`), the host
@@ -147,8 +147,13 @@ class Boundary extends Component<{ entry: SlotEntry; fallback?: ReactNode; child
   componentDidCatch(error: unknown) { slots.failed(this.props.entry, error); }
   render() { return this.state.failed ? this.props.fallback ?? null : this.props.children; }
 }
+// Memoized: the app re-renders for every batch of streamed text, entries without changed props must not.
+const Entry = memo(function Entry({ entry, data, children }: { entry: SlotEntry; data: Record<string, unknown>; children?: ReactNode }) {
+  return <Boundary entry={entry} fallback={children}>{createElement(entry.component, data, children)}</Boundary>;
+});
+const NO_PROPS: Record<string, unknown> = {};
 const render = (entry: SlotEntry, props: Record<string, unknown>, children: ReactNode) =>
-  <Boundary key={entry.id} entry={entry} fallback={children}>{createElement(entry.component, props, children)}</Boundary>;
+  <Entry key={entry.id} entry={entry} data={props}>{children}</Entry>;
 
 /** Live entries of a slot, e.g. to show a tab or section only when some plugin fills it. */
 export function useSlotEntries(name: string): readonly SlotEntry[] {
@@ -159,7 +164,7 @@ export function useSlotEntries(name: string): readonly SlotEntry[] {
 export function Slot<N extends string>({ name, props, children }: { name: N; props?: SlotProps<N>; children?: ReactNode }) {
   const entries = useSyncExternalStore(slots.subscribe, () => slots.read(name));
   if (!entries.length) return <>{children}</>;
-  const data = (props ?? {}) as Record<string, unknown>;
+  const data = (props ?? NO_PROPS) as Record<string, unknown>;
   const kind = entries[0].kind;
   if (kind === 'list') return <>{children}{entries.map(entry => render(entry, data, undefined))}</>;
   if (kind === 'hoc') return <>{entries.reduceRight<ReactNode>((inner, entry) => render(entry, data, inner), children)}</>;

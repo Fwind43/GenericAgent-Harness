@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { type PluginAPI, useHost, T, SettingsPanel, useOperation, confirmDialog, defineReact, QrCode, copyText } from '@gah/sdk';
+import { type PluginAPI, useHostMeta, T, SettingsPanel, useOperation, confirmDialog, defineReact, QrCode, copyText } from '@gah/sdk';
 
 // Tailscale/Headscale remote access panel backed by main.py (TCP forwarder on tailnet IPs).
 type TsInfo = { installed: boolean; running: boolean; backend?: string; ips: string[]; dns?: string; hostname?: string; error?: string };
@@ -10,7 +10,7 @@ type Status = {
 };
 
 export function TailscalePanel({ api }: { api: PluginAPI }) {
-  const { changing } = useHost();
+  const { changing } = useHostMeta();
   const { working, run } = useOperation(api, true);
   const [data, setData] = useState<Status | null>(null);
   const [error, setError] = useState('');

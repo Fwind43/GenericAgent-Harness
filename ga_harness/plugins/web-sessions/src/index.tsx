@@ -1,5 +1,5 @@
 import { type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode, useEffect, useRef, useState } from 'react';
-import { type PluginAPI, type HostState, type Session, useHost, useDraftSessions, saved, save, T, Icon, confirmDialog, promptDialog, PluginSlot, PageNav, pages, host, useOperation, defineReact } from '@gah/sdk';
+import { type PluginAPI, type HostState, type Session, useHostMeta, useDraftSessions, saved, save, T, Icon, confirmDialog, promptDialog, PluginSlot, PageNav, pages, host, useOperation, defineReact } from '@gah/sdk';
 
 // Sidebar layout: projects first (each a collapsible group of its chats), then Recent:
 // every chat by recency, project chats tagged with their project name. A project is a durable identity; the workspace is
@@ -68,7 +68,7 @@ function nest(items: Session[]) {
 const pinFirst = (items: Session[]) => [...items].sort((a, b) => (b.pinned || 0) - (a.pinned || 0));
 
 export function Sessions({ api }: { api: PluginAPI }) {
-  const { state } = useHost(), { busy, run } = useOperation(api, !!state.parallel_runs);
+  const { state } = useHostMeta(), { busy, run } = useOperation(api, !!state.parallel_runs);
   const drafts = useDraftSessions();
   const [toggled, setToggled] = useState(loadToggles), [more, setMore] = useState<Record<string, number>>({});
   const [projectMore, setProjectMore] = useState(0), projectsRef = useRef<HTMLDivElement | null>(null);

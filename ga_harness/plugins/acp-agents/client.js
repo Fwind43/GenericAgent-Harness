@@ -1,5 +1,7 @@
 (function(jsxRuntime, react, sdk) {
   "use strict";
+  GAH.useHostMeta ?? (GAH.useHostMeta = GAH.useHost);
+  GAH.useHostSelector ?? (GAH.useHostSelector = (select) => select(GAH.useHost()));
   let agentList = null;
   function loadAgents(api, refresh = false) {
     if (!agentList || refresh) {
@@ -184,7 +186,7 @@
     ] });
   }
   function AcpPicker({ api, children }) {
-    const { state } = sdk.useHost();
+    const { state } = sdk.useHostMeta();
     return state.session_id ? /* @__PURE__ */ jsxRuntime.jsx(BoundPicker, { api, sid: state.session_id, running: !!state.running, children }, state.session_id) : /* @__PURE__ */ jsxRuntime.jsx(jsxRuntime.Fragment, { children });
   }
   const ICONS = { claude: "C", codex: "X", agy: "A", opencode: "O", gemini: "G", kiro: "K" };
@@ -324,7 +326,7 @@
     ] });
   }
   function AgentMenu({ api, close, query }) {
-    const { state } = sdk.useHost();
+    const { state } = sdk.useHostMeta();
     const [retry, setRetry] = react.useState(0);
     const [busy, setBusy] = react.useState(false);
     const [bound, setBound] = react.useState(null);

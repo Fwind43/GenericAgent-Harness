@@ -15,6 +15,8 @@ const globals = {
   'react-dom': 'GAH.ReactDOM',
   'react/jsx-runtime': 'GAH.jsxRuntime',
 };
+// Plugins can be installed on an older host: fall back to its useHost there.
+const intro = 'GAH.useHostMeta ??= GAH.useHost; GAH.useHostSelector ??= select => select(GAH.useHost());';
 const ENTRY_CANDIDATES = ['src/index.tsx', 'src/index.ts', 'src/index.jsx', 'src/index.js'];
 
 function findEntry(dir) {
@@ -68,7 +70,7 @@ for (const { name, dir, entry } of targets) {
       emptyOutDir: false,
       minify: false,
       lib: { entry, formats: ['iife'], name: `GAHPlugin_${name.replace(/\W/g, '_')}`, fileName: () => 'client.js' },
-      rollupOptions: { external: Object.keys(globals), output: { globals } },
+      rollupOptions: { external: Object.keys(globals), output: { globals, intro } },
     },
   });
   console.log(`built ${name}/client.js`);

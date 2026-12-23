@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { useHost, T, defineReact, type PluginAPI } from '@gah/sdk';
+import { useHostMeta, T, defineReact, type PluginAPI } from '@gah/sdk';
 
 const errText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
@@ -11,7 +11,7 @@ const Icon = () => (
 
 // "AI title" entry in the composer's session menu; retitles the current session.
 function MenuItem({ api }: { api: PluginAPI }) {
-  const { state } = useHost();
+  const { state } = useHostMeta();
   const sid = state.session_id as string | undefined;
   const [busy, setBusy] = useState(false);
   if (!sid) return null;

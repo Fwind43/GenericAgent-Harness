@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { useHost, T, defineReact, type PluginAPI } from '@gah/sdk';
+import { useHostMeta, T, defineReact, type PluginAPI } from '@gah/sdk';
 import { SourcePicker, type Sources } from './SourcePicker';
 
 type LiveState = Sources & { control_supported?: boolean; control_run?: string | null; enabled: boolean; live: boolean; demo?: boolean; path?: string | null; error?: string | null;
@@ -15,7 +15,7 @@ const Icon = ({ on }: { on: boolean }) => (
 );
 
 function MenuItem({ api }: { api: PluginAPI }) {
-  const { state } = useHost();
+  const { state } = useHostMeta();
   const sid = state.session_id as string | undefined;
   // Switching sessions must discard the old dialog, including outstanding async results.
   return sid ? <SessionMenu key={sid} sid={sid} running={!!state.running} api={api} /> : null;

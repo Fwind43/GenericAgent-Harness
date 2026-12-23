@@ -1,5 +1,7 @@
 var GAHPlugin_web_sessions = (function(exports, jsxRuntime, react, sdk) {
   "use strict";
+  GAH.useHostMeta ?? (GAH.useHostMeta = GAH.useHost);
+  GAH.useHostSelector ?? (GAH.useHostSelector = (select) => select(GAH.useHost()));
   const NEW = "新会话";
   const SECTION_COUNTS = [5, 10, 15, 20, 50, 100];
   const SECTION_KEYS = ["projects", "recent"];
@@ -67,7 +69,7 @@ var GAHPlugin_web_sessions = (function(exports, jsxRuntime, react, sdk) {
   }
   const pinFirst = (items) => [...items].sort((a, b) => (b.pinned || 0) - (a.pinned || 0));
   function Sessions({ api }) {
-    const { state } = sdk.useHost(), { busy, run } = sdk.useOperation(api, !!state.parallel_runs);
+    const { state } = sdk.useHostMeta(), { busy, run } = sdk.useOperation(api, !!state.parallel_runs);
     const drafts = sdk.useDraftSessions();
     const [toggled, setToggled] = react.useState(loadToggles), [more, setMore] = react.useState({});
     const [projectMore, setProjectMore] = react.useState(0), projectsRef = react.useRef(null);
