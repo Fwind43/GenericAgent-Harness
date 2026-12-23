@@ -379,7 +379,7 @@ dialog.gah-lightbox::backdrop{background:rgba(0,0,0,.82);backdrop-filter:blur(2p
 .gah-update-bar{position:relative;height:6px;border-radius:3px;background:var(--border);overflow:hidden}
 .gah-update-bar i{position:absolute;inset:0 auto 0 0;width:0;background:var(--accent);border-radius:3px;transition:width .2s}
 .gah-update-bar.indeterminate i{width:35%;animation:gah-update-slide 1.2s ease-in-out infinite}
-@keyframes gah-update-slide{from{left:-35%}to{left:100%}}
+@keyframes gah-update-slide{from{transform:translateX(-100%)}to{transform:translateX(285.72%)}}
 .gah-update-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .gah-update-actions:empty{display:none}
 .gah-setting-text span.gah-ga-path{color:var(--text);font-family:var(--mono,ui-monospace,Consolas,monospace);word-break:break-all}
