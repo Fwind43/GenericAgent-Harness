@@ -1,4 +1,5 @@
 import { T } from './i18n';
+import { expandRows, rowsToken } from './rows';
 
 const serverSnapshots = new WeakSet<object>();
 
@@ -27,6 +28,8 @@ export function setViewing(id: string | null | undefined) {
 export const viewHeaders = (): Record<string, string> => (
   viewed ? { 'X-GAH-Session': viewed, 'X-GAH-Client': CLIENT_ID } : { 'X-GAH-Client': CLIENT_ID }
 );
+/** For replies read through expandRows; any other caller gets the whole session list. */
+const requestHeaders = () => ({ ...viewHeaders(), 'X-GAH-Rows': rowsToken() });
 
 export const REQUEST_TIMEOUT_MS = 30000;
 /** Definite HTTP error returned by the server (as opposed to an ambiguous timeout or network drop). */
@@ -61,7 +64,7 @@ export async function request<T>(path: string, body?: unknown, signalOrOptions?:
   try {
     response = await fetch(path, {
       method: body === undefined ? 'GET' : 'POST',
-      headers: body === undefined ? viewHeaders() : { 'Content-Type': 'application/json', ...viewHeaders() },
+      headers: body === undefined ? requestHeaders() : { 'Content-Type': 'application/json', ...requestHeaders() },
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: controller ? controller.signal : callerSignal,
     });
@@ -79,6 +82,7 @@ export async function request<T>(path: string, body?: unknown, signalOrOptions?:
   }
   if (data === null) throw new Error('Invalid JSON response');
   // Some APIs wrap the host snapshot alongside their own result (e.g. model settings).
-  if (typeof data === 'object' && 'state' in data) markServerSnapshot(data.state);
+  if (typeof data === 'object' && 'state' in data) { expandRows(data.state); markServerSnapshot(data.state); }
+  expandRows(data);
   return markServerSnapshot(data) as T;
 }

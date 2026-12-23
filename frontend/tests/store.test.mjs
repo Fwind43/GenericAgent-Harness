@@ -13,7 +13,7 @@ const built = await build({
   bundle: true, write: false, platform: 'node', format: 'esm',
   plugins: [{ name: 'ui-stubs', setup(b) {
     b.onResolve({ filter: /^(react|\.\.?\/i18n)$/ }, args => ({ path: args.path, namespace: 'ui-stubs' }));
-    b.onLoad({ filter: /.*/, namespace: 'ui-stubs' }, () => ({ contents: 'export const useEffect = () => {}; export const useState = v => [typeof v === "function" ? v() : v, () => {}]; export const useSyncExternalStore = () => {}; export const T = (zh, en) => en; export const errorText = e => String(e);' }));
+    b.onLoad({ filter: /.*/, namespace: 'ui-stubs' }, () => ({ contents: 'export const useEffect = () => {}; export const useState = v => [typeof v === "function" ? v() : v, () => {}]; export const useRef = current => ({ current }); export const useSyncExternalStore = () => {}; export const T = (zh, en) => en; export const errorText = e => String(e);' }));
   } }],
 });
 const { HostStore, request, REQUEST_TIMEOUT_MS, setViewing, viewing, sessionStats } = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}`);
@@ -41,7 +41,7 @@ beforeEach(() => {
   globalThis.EventSource = class {
     static CONNECTING = 0; static OPEN = 1; static CLOSED = 2;
     readyState = 1; listeners = new Map();
-    constructor() { sources.push(this); }
+    constructor(url) { this.url = url; sources.push(this); }
     addEventListener(name, fn) { this.listeners.set(name, fn); }
     close() { this.readyState = 2; }
     emit(name, data) { this.listeners.get(name)?.({ data: JSON.stringify(data), lastEventId: '' }); }
@@ -456,5 +456,41 @@ test('marks the open chat read immediately when focused on run.finished and on f
   await answer(1, state('a', { sessions: [{ id: 'a', title: 'A', unread: false }, { id: 'b', title: 'B', unread: true }] }));
   assert.equal(store.getSnapshot().state.sessions[0].unread, false);
   assert.equal(store.getSnapshot().state.sessions[1].unread, true);
+  off();
+});
+
+test('the session list follows revisions: patches, late replies, and a patch that does not fit', async () => {
+  const { store, source, off } = connect();
+  const rows = (...ids) => ids.map(id => ({ id, title: id.toUpperCase() }));
+  const list = () => store.getSnapshot().state.sessions;
+  const titles = () => list().map(row => row.title).join();
+  const patch = (since, rev, total, changed, gone = []) => source.emit('session.selected', {
+    session_id: 'a', sessions_patch: { since, rev: `r-${rev}`, total, rows: changed, gone },
+  });
+  assert.match(source.url, /&rows=1$/);
+
+  source.emit('snapshot', state('a', { sessions: rows('a', 'b', 'c'), sessions_rev: 'r-1' }));
+  const [a, b] = list();
+  patch(1, 2, 3, [[0, { id: 'c', title: 'C2' }]]);
+  assert.equal(titles(), 'C2,A,B');
+  assert.ok(list()[1] === a && list()[2] === b, 'unchanged rows stay the same objects');
+
+  // A reply built before the latest event must not bring the removed chat back.
+  const refreshed = store.refresh();
+  assert.equal(requests[0].options.headers['X-GAH-Rows'], 'r-2');
+  patch(2, 3, 2, [], ['b']);
+  const latest = list();
+  await answer(0, state('a', { sessions: rows('a', 'b', 'c'), sessions_rev: 'r-2' }));
+  await refreshed;
+  assert.equal(list(), latest);
+  assert.equal(titles(), 'C2,A');
+
+  // Revisions 4 to 7 never arrived: keep the list and load the full one.
+  patch(7, 8, 2, [[0, { id: 'a', title: 'A8' }]]);
+  assert.equal(titles(), 'C2,A');
+  tick(250);
+  assert.equal(requests[1].options.headers['X-GAH-Rows'], '1');
+  await answer(1, state('a', { sessions: rows('a'), sessions_rev: 'r-8' }));
+  assert.equal(titles(), 'A');
   off();
 });

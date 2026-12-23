@@ -61,6 +61,7 @@ from ga_harness.sessions import EFFORTS, apply_effort, default_effort
 from ga_harness.startup import progress
 
 from .handler import _Handler, _asset_url, _clip
+from .session_rows import SessionRows
 
 EVENTS = ("turn.start", "assistant.delta", "assistant.text", "tool.call", "tool.result", "turn.end", "usage", "usage.total", "llm.start", "llm.timed", "llm.prompt",
           "assistant.audience")
@@ -752,6 +753,8 @@ class WebFrontend:
         # downloading the whole snapshot again. A fresh epoch per process makes ids from an
         # earlier server instance fall back to a snapshot.
         self._epoch = os.urandom(4).hex()
+        self.session_rows = SessionRows(self._epoch)
+        self._rows_sent = f"{self._epoch}-0"  # list revision every event stream has by now
         self._seq = 0
         self._backlog = collections.deque()
         self._backlog_bytes = 0
@@ -793,7 +796,48 @@ class WebFrontend:
                     q.view_sid = session_id
 
     def broadcast(self, kind, data):
+        if kind == "snapshot" and not self._snapshot_turn():
+            return
         self._broadcast(kind, data)
+
+    # A snapshot holds the whole session list, so building, sending and drawing one costs far more
+    # than the change that prompted it. Plugins send one on every change, which with several chats
+    # at work means many a second: those that come close together go out as one.
+    SNAPSHOT_GAP = 0.3  # seconds between two of them, at least
+    SNAPSHOT_REST = 5  # ... and this many times what the last one took, on a busy machine
+    _snapshot_next = 0.0
+    _snapshot_due = False
+    _snapshot_pusher = None
+
+    def _snapshot_turn(self):
+        """Whether a plugin's snapshot may go out now. If not, one of the then current state will."""
+        with self._clients_lock:
+            now = time.monotonic()
+            if self._snapshot_pusher is None:
+                if now >= self._snapshot_next:
+                    self._snapshot_next = now + self.SNAPSHOT_GAP
+                    return True
+                pusher = threading.Thread(target=self._push_snapshots, daemon=True, name="web-snapshot")
+                pusher.start()
+                self._snapshot_pusher = pusher
+            self._snapshot_due = True
+            return False
+
+    def _push_snapshots(self):
+        while True:
+            time.sleep(max(0.0, self._snapshot_next - time.monotonic()))
+            with self._clients_lock:
+                if not self._snapshot_due:
+                    self._snapshot_pusher = None
+                    return
+                self._snapshot_due = False  # before the state is read: a later change asks again
+            started = time.monotonic()
+            try:
+                self._broadcast("snapshot", self.snapshot())
+            except Exception:
+                logging.getLogger(__name__).debug("state snapshot failed", exc_info=True)
+            took = time.monotonic() - started
+            self._snapshot_next = started + max(self.SNAPSHOT_GAP, took * (1 + self.SNAPSHOT_REST))
 
     def web_plugins_changed(self):
         self.broadcast("web.plugins", self.web.manifest())
@@ -811,12 +855,20 @@ class WebFrontend:
                         self._unbuffered_sids[event_sid] = self._seq
                     return
         payload = _slim_event(data) if slim else data
-        body = f"event: {kind}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        versioned = isinstance(payload, dict) and "sessions_rev" in payload
+
+        def encode(obj):
+            return f"event: {kind}\ndata: {json.dumps(obj, ensure_ascii=False)}\n\n"
+
+        # Every stream already carried the list at _rows_sent or later, so one patch fits them all.
+        wire = self.session_rows.fit(payload, self._rows_sent) if versioned else payload
+        body = encode(wire)
         # Number, buffer and fan out under one lock so a resuming stream (see subscribe) gets
         # every event after its last id exactly once, in order.
         with self._clients_lock:
             self._seq += 1
-            msg = f"id: {self._epoch}-{self._seq}\n{body}"
+            head = f"id: {self._epoch}-{self._seq}\n"
+            msg = head + body
             self._backlog.append((self._seq, kind, event_sid, is_delta, msg))
             self._backlog_bytes += len(msg)
             while self._backlog and (len(self._backlog) > BACKLOG_EVENTS
@@ -828,9 +880,18 @@ class WebFrontend:
                        or getattr(q, "pending_bytes", 0) >= CLIENT_QUEUE_BYTES]
             for q in stalled:
                 self.clients.discard(q)
-        for q in clients:
-            if q not in stalled:
-                q.put(msg)
+            if versioned:
+                rev = wire["sessions_patch"]["rev"] if "sessions_patch" in wire else wire["sessions_rev"]
+                self._rows_sent = max(self._rows_sent, rev, key=self.session_rows.since)
+            whole = None
+            for q in clients:
+                if q in stalled:
+                    continue
+                if not versioned or getattr(q, "rows", False):
+                    q.put(msg)
+                else:  # a reader that only knows the whole list
+                    whole = whole or head + encode(payload)
+                    q.put(whole)
         for q in stalled:
             self._drop_client(q)
 
@@ -862,6 +923,11 @@ class WebFrontend:
                 else:
                     unbuffered_after = self._unbuffered_sids.get(view_sid, 0) > seq
                 first = self._backlog[0][0] if self._backlog else self._seq + 1
+                if not getattr(q, "rows", False):
+                    # The backlog keeps changes to the session list, which this reader cannot apply.
+                    unbuffered_after = unbuffered_after or any(
+                        entry[0] > seq and entry[1] in ("snapshot", "session.selected")
+                        for entry in self._backlog)
                 if not unbuffered_after and first - 1 <= seq <= self._seq:
                     for n, kind, event_sid, is_delta, msg in self._backlog:
                         if n > seq and self._wants_event(q, kind, event_sid, is_delta):
@@ -884,7 +950,10 @@ class WebFrontend:
         private_messages = False
         selected_state = None
         if self.sessions:
-            data.update(session_id=self.sessions.current(light=True)["id"], sessions=self.sessions.listing(),
+            # The ticket dates the list, so both are taken under the store's lock.
+            with self.sessions.lock:
+                ticket, rows = self.session_rows.ticket(), self.sessions.listing()
+            data.update(session_id=self.sessions.current(light=True)["id"], sessions=rows,
                         persistence_error=self.persistence_error)
         if self.runs:
             with self.sessions.lock:
@@ -934,16 +1003,18 @@ class WebFrontend:
             data["queued"] = pending
         if self.sessions and self.runs:
             data["presets"] = presets.catalog(((selected_state if self.runs else None) or {}).get("preset"))
-        # Messages decoded from the DB or copied from the live run are already private to this
-        # snapshot; only share-prone data needs copying.
+        # Session rows just read, and messages decoded from the DB or copied from the live run, are
+        # already private to this snapshot; only share-prone data needs copying.
         _tail_page(data)
-        fresh = data.pop("messages") if private_messages else None
+        fresh = {key: data.pop(key) for key in ("messages", "sessions")
+                 if key in data and (private_messages or key == "sessions")}
         data = copy.deepcopy(data)
-        if fresh is not None:
-            data["messages"] = fresh
+        data.update(fresh)
         data["web_plugins"] = self.web.manifest()
         data = self.ctx.waterfall("web.snapshot", data)
         data["messages"] = _snapshot_messages(data.get("messages"))
+        if self.sessions:
+            data["sessions"], data["sessions_rev"] = self.session_rows.publish(ticket, data["sessions"])
         # HTTP replies and their SSE broadcast share this identity. A new snapshot
         # always gets a new id, including after reconnect or a backend restart.
         data["_snapshot_id"] = os.urandom(16).hex()
@@ -1036,7 +1107,8 @@ class WebFrontend:
                 # neither sent twice nor pushed into the replay backlog.
                 self._broadcast("session.selected", {
                     "session_id": snap.get("session_id"),
-                    "sessions": snap.get("sessions"),
+                    "sessions": snap["sessions"],
+                    "sessions_rev": snap["sessions_rev"],
                     "_snapshot_id": snap.get("_snapshot_id"),
                 })
             else:

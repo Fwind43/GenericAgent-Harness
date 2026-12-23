@@ -261,6 +261,8 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _json(self, code, obj):
+        if isinstance(obj, dict) and "sessions_rev" in obj:
+            obj = self.frontend.session_rows.fit(obj, self.headers.get("X-GAH-Rows"))
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self._send_body(code, body, "application/json; charset=utf-8")
 
@@ -818,11 +820,14 @@ class _Handler(BaseHTTPRequestHandler):
         view_sid = qs.get("gah_view", [""])[0].strip() or None
         q.client_id = cid
         q.view_sid = view_sid
+        q.rows = "rows" in qs  # takes changes to the session list instead of the whole list
         q.skip_deltas = qs.get("no_deltas", [""])[0].strip().lower() in ("1", "true")
         try:
             with fe.lock:  # snapshot + subscribe atomically: no chunk lost or duplicated
                 base = fe.subscribe(q, last)
                 snap = None if base is None else fe.snapshot()
+                if q.rows and snap and "sessions_rev" in snap:
+                    snap = fe.session_rows.fit(snap, qs["rows"][0])
                 if snap is not None and cid and not q.view_sid and snap.get("session_id"):
                     fe.set_client_view(cid, snap["session_id"])
             # Serialize outside the lock, like /api/state: the snapshot is a private copy, and
