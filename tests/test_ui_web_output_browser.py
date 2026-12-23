@@ -1586,3 +1586,55 @@ def test_swarm_sidebar_switch_reconnect_and_odd_tail_backfill(output_app, browse
     finally:
         page.close()
         off_hook()
+
+
+@pytest.mark.parametrize("width", [393, 340, 1280])
+def test_mobile_step_rows_use_two_lines(output_app, browser, width):
+    fe, _, base = output_app
+    phone = width <= 760
+    usage = {"input": 128345, "cache_read": 103700, "cache_write": 16000, "output": 1100}
+    turns = [{"turn": n, "summary": f"Step {n} checks the narrow layout and keeps a long readable title", "status": "done",
+              "reply": "ok", "usage": usage, "tools": [
+                  {"id": f"{n}.{i}", "name": "code_run", "args": {}, "data": "ok", "status": "done", "ok": True, "seconds": 0.1}
+                  for i in range(3)]} for n in range(1, 25)]
+    turns.append({"turn": 25, "summary": "Final answer", "status": "done", "reply": BODY, "tools": [], "usage": usage})
+    fe.messages = [{"role": "user", "status": "done", "text": "go"},
+                   {"role": "assistant", "status": "done", "text": "", "turns": turns}]
+    page = browser.new_page(locale="zh-CN", viewport={"width": width, "height": 852})
+    try:
+        page.goto(base)
+        page.locator(".steps > summary").first.click()
+        row = page.locator(".step > summary").first
+        pw.expect(row).to_be_visible()
+        box = row.evaluate("""e => {
+            const r = s => { const b = e.querySelector(s).getBoundingClientRect();
+                return {left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, mid: b.top + b.height / 2}; };
+            const own = e.getBoundingClientRect();
+            return {row: {right: own.right, width: own.width}, no: r('.no'), ttl: r('.ttl'), cnt: r('.cnt'), tok: r('.tok'), chev: r('.chev')};
+        }""")
+        assert abs(box["no"]["mid"] - box["ttl"]["mid"]) <= 4, box
+        assert abs(box["chev"]["mid"] - box["ttl"]["mid"]) <= 4, box
+        assert box["tok"]["right"] <= box["row"]["right"] + 1, box
+        if phone:
+            # The title owns the first line; tool count and usage share the second.
+            assert box["ttl"]["width"] >= box["row"]["width"] * 0.6, box
+            assert box["cnt"]["top"] >= box["ttl"]["bottom"] - 1, box
+            assert abs(box["cnt"]["mid"] - box["tok"]["mid"]) <= 3, box
+        else:
+            assert abs(box["tok"]["mid"] - box["ttl"]["mid"]) <= 4, box
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+        page.locator("#thread").evaluate("e => { for (let n = e; n; n = n.parentElement) n.scrollTop = 0; }")
+        down = page.locator(".gah-to-bottom")
+        pw.expect(down).to_be_visible()
+        spot = down.bounding_box()
+        if phone:
+            assert width - 20 <= spot["x"] + spot["width"] <= width, spot
+        target = os.environ.get("GAH_OUTPUT_ARTIFACTS")
+        if target:
+            Path(target).mkdir(parents=True, exist_ok=True)
+            page.screenshot(path=str(Path(target) / f"step-rows-{width}.png"))
+            down.click()
+            page.wait_for_timeout(900)
+            page.screenshot(path=str(Path(target) / f"step-rows-{width}-end.png"))
+    finally:
+        page.close()

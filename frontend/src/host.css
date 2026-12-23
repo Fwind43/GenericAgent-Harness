@@ -611,6 +611,17 @@ html[data-theme="dark"] .talk-ask-label{color:#fbbf24}
   html body.app .gah-trace-bar .gah-seg button{min-height:34px;padding:4px 14px}
   html body.app .gah-trace-search{min-height:38px}
   html body.app .gah-settings-dialog select{min-height:38px}
+  /* step rows: title on its own line, tool count and token usage below */
+  html body.app :is(.step>summary,.final-step-label){flex-wrap:wrap;gap:0 8px;padding:9px 0}
+  html body.app :is(.step>summary,.final-step-label)::after{content:"";order:4;flex:0 0 100%;height:0}
+  html body.app :is(.step>summary,.final-step-label)>.no{order:1}
+  html body.app :is(.step>summary,.final-step-label)>.ttl{order:2;flex:1 1 0;font-size:14px;line-height:22px}
+  html body.app .step>summary>.chev{order:3}
+  html body.app .step>summary>.cnt{order:5;font-size:11px;line-height:18px}
+  html body.app :is(.step>summary,.final-step-label)>.tok{order:6;flex:0 1 auto;max-width:100%;justify-content:flex-start;font-size:11px;line-height:18px}
+  html body.app :is(.step>summary,.final-step-label)>.tok .tok-cache{justify-content:flex-start;column-gap:9px}
+  /* back to bottom: right edge, clear of the text column */
+  html body.app .gah-to-bottom{left:auto;right:12px;transform:none;animation:none}
   /* settings */
   html body.app .gah-settings-tab{border-radius:8px 8px 0 0}
   html body.app .gah-general-settings>.dialog-content{padding:12px 16px 20px}
