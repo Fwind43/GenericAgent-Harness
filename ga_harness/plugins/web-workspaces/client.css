@@ -32,3 +32,9 @@
 .gah-scope-dir b{font-weight:500;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .gah-scope-dir:hover:not(:disabled) b{text-decoration:underline}
 .gah-scope-dir:disabled{opacity:.5;cursor:default}
+/* gah-scope touch: phone-width project / folder pickers get a finger-sized row */
+@media(max-width:760px){
+  .gah-scope-pick{box-sizing:border-box;min-height:34px;padding:0 6px 0 10px;font-size:13px}
+  .gah-scope-pick select{height:32px;max-width:44vw;padding:0 2px;text-overflow:ellipsis}
+  .gah-scope-dir{min-height:34px;max-width:44vw;font-size:13px}
+}

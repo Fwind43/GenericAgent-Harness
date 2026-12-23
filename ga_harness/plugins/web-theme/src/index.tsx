@@ -10,6 +10,7 @@ function Theme({ api }: { api: PluginAPI }) {
     return themes.includes(value as typeof themes[number]) ? value : 'light';
   });
   useLayoutEffect(() => {
+    container.dataset.label = T('主题', 'Theme');
     api.slot('header', container);
     return () => { container.remove(); delete document.documentElement.dataset.theme; };
   }, [api, container]);

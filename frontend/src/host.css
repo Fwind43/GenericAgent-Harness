@@ -589,3 +589,35 @@ html[data-theme="dark"] .talk-ask-label{color:#fbbf24}
 .talk-working{display:inline-flex;align-items:center;gap:8px;margin:8px 0;font-size:13px;color:var(--muted)}
 .talk-working .process-dot{width:7px;height:7px;border-radius:50%;background:var(--accent,#3b82f6);animation:blink 1.4s ease-in-out infinite}
 .talk-steps{margin-top:10px}
+
+/* gah-mobile-touch: phone-only polish; the long selectors outrank plugin sheets */
+@media (max-width:760px){
+  /* "more" menu: full-width rows with icon and label */
+  html body.app .gah-head-slot.open{align-items:stretch;gap:2px;padding:6px;width:min(240px,calc(100vw - 16px))}
+  html body.app .gah-head-slot.open .gah-head-mode:empty{display:none}
+  html body.app .gah-head-slot.open>.gah-slot{display:flex;flex-direction:column;align-items:stretch;gap:2px;width:100%}
+  html body.app .gah-head-slot.open .gah-icon-btn[aria-label]{display:flex;align-items:center;justify-content:flex-start;gap:12px;width:100%;height:44px;padding:0 12px;border-radius:10px;font-size:15px;color:var(--text)}
+  html body.app .gah-head-slot.open .gah-icon-btn[aria-label]::after{content:attr(aria-label);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  html body.app .gah-head-slot.open :is(span[data-gah-plugin="web-theme"],.gah-theme-picker){display:flex;align-items:center;width:100%;height:44px;border-radius:10px;color:var(--text)}
+  html body.app .gah-head-slot.open :is(span[data-gah-plugin="web-theme"],.gah-theme-picker)::before{inset:13px auto 13px 12px;width:18px}
+  html body.app .gah-head-slot.open span[data-gah-plugin="web-theme"]::after{content:attr(data-label);position:absolute;left:42px;font-size:15px;pointer-events:none}
+  html body.app .gah-head-slot.open :is(span[data-gah-plugin="web-theme"],.gah-theme-picker) select{max-width:none;opacity:1;padding:0 30px 0 42px;background-color:transparent;color:var(--muted);text-align:right;text-align-last:right;border-radius:10px}
+  /* composer */
+  html body.app footer .composer-row :is(#send,#stop){height:36px;min-width:58px;padding:0 16px;border-radius:999px;font-size:14px;line-height:1}
+  /* touch targets */
+  html body.app .output-copy{min-height:36px}
+  html body.app .message-actions{margin-top:4px}
+  html body.app .gah-ctx-refresh{min-height:36px;padding:4px 14px}
+  html body.app .gah-trace-bar .gah-seg button{min-height:34px;padding:4px 14px}
+  html body.app .gah-trace-search{min-height:38px}
+  html body.app .gah-settings-dialog select{min-height:38px}
+  /* settings */
+  html body.app .gah-settings-tab{border-radius:8px 8px 0 0}
+  html body.app .gah-general-settings>.dialog-content{padding:12px 16px 20px}
+  html body.app .gah-settings-dialog .gah-lang-options button{min-height:34px;padding:5px 16px}
+  html body.app .gah-settings-dialog .gah-update-btn{min-height:38px}
+  /* log toolbar: pickers / filter / actions, one row each */
+  html body.app .gah-log-toolbar .gah-update-select{flex:1 1 40%;min-width:0;max-width:none}
+  html body.app .gah-log-toolbar .gah-update-input{box-sizing:border-box;flex:1 1 100%;min-height:38px}
+  html body.app .gah-log-toolbar .gah-log-follow{min-height:38px;margin-right:auto}
+}

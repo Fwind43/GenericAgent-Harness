@@ -8,6 +8,7 @@
       return themes.includes(value) ? value : "light";
     });
     react.useLayoutEffect(() => {
+      container.dataset.label = sdk.T("主题", "Theme");
       api.slot("header", container);
       return () => {
         container.remove();

@@ -356,3 +356,45 @@ def test_mobile_sidebar_rows_and_project_menu(workspace_app, browser, tmp_path, 
         assert recent.locator(".gah-sess-meta").first.evaluate("e => getComputedStyle(e).display") == "contents"
     finally:
         page.close()
+
+
+@pytest.mark.parametrize("width", [393, 340])
+def test_mobile_menu_composer_and_settings(workspace_app, browser, width):
+    base = workspace_app[-1]
+    page = browser.new_page(locale="zh-CN", viewport={"width": width, "height": 852}, has_touch=True, is_mobile=True)
+    fits = "document.documentElement.scrollWidth <= innerWidth + 1"
+    try:
+        page.goto(base)
+        send = page.locator("#send")
+        pw.expect(send).to_be_visible()
+        assert send.bounding_box()["height"] >= 36
+        pick = page.locator(".gah-scope-pick").first
+        pw.expect(pick).to_be_visible()
+        assert pick.bounding_box()["height"] >= 34
+        # The "more" menu shows a labelled, full-width theme row.
+        page.locator(".gah-head-more").click()
+        theme = page.locator('.gah-head-slot.open span[data-gah-plugin="web-theme"]')
+        pw.expect(theme).to_be_visible()
+        assert theme.bounding_box()["height"] >= 44
+        assert "\u4e3b\u9898" in theme.evaluate("e => getComputedStyle(e, '::after').content")
+        assert page.evaluate(fits)
+        page.reload()
+        pw.expect(send).to_be_visible()
+        page.locator("#sideOpen").click()
+        page.locator(".side-foot button").filter(has_text="\u8bbe\u7f6e").first.click()
+        dialog = page.locator(".gah-settings-dialog[open]")
+        pw.expect(dialog).to_be_visible()
+        for button in dialog.locator(".gah-lang-options button").all():
+            assert button.bounding_box()["height"] >= 34
+        dialog.locator(".gah-settings-nav button").filter(has_text="\u65e5\u5fd7").click()
+        bar = dialog.locator(".gah-log-toolbar")
+        pw.expect(bar).to_be_visible()
+        # Follow switch, refresh and copy share the last toolbar row.
+        middles = bar.evaluate("""e => [...e.querySelectorAll('.gah-log-follow,.gah-update-btn')].map(x => {
+            const r = x.getBoundingClientRect(); return r.top + r.height / 2;
+        })""")
+        assert len(middles) == 3 and max(middles) - min(middles) <= 2, middles
+        assert page.evaluate(fits)
+        screenshot(page, f"mobile-logs-{width}")
+    finally:
+        page.close()
