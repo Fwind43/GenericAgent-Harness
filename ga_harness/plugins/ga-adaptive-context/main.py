@@ -205,8 +205,9 @@ def apply(ctx, config):
             floor = rule["window"] if rule else min(minimum, limit)
             if rule:
                 known = limits.get(model) if isinstance(model, str) and model in limits else limits.get(key)
-                # Stay at the requested floor until a rate is measured. Known capacity wins.
-                limit = floor if rate is None else rule["max_window"]
+                # Every run is a new process. Waiting for a measured rate would drop to the
+                # floor, and so cut the history, at the start of each run. Known capacity wins.
+                limit = rule["max_window"]
                 if known is not None:
                     limit = min(limit, ceiling(known, floor, rate or 1.0))
             native = getattr(sess, "trim_keep_rate", 0.6)

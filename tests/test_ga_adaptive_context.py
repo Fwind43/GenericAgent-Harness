@@ -702,11 +702,21 @@ def test_price_sensitive_range(adapter, cached, expected, reason):
         report(rt, core, sess, 500)
     arm(sess, 'large')
     core.trim_messages_history(['x' * 1000], sess)
-    assert seen[0] == 64000 and seen[-1] == expected
+    assert seen[-1] == expected
     assert rt.ctx.get('run.host').events[-1][1]['reason'] == reason
     arm(sess, 'allowed')
     core.trim_messages_history(['x'], sess)
     assert seen[-1] == 1000  # smaller model capacity overrides the requested floor
+
+
+@pytest.mark.parametrize('adapter', [{'manual_rules': DYNAMIC}], indirect=True)
+def test_new_run_keeps_the_history_the_last_one_held(adapter):
+    _, core, arm, seen = adapter
+    sess = core.BaseSession()
+    # Nothing is measured yet. The floor would cut here, at 3 * 64000.
+    arm(sess, 'large')
+    core.trim_messages_history(['x' * 200_000], sess)
+    assert seen == [88742]
 
 
 @pytest.mark.parametrize('model,gap,cut', [
