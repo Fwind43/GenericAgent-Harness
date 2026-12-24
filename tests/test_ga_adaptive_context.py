@@ -298,6 +298,35 @@ def test_automatic_window_never_drops_below_ga_default(adapter):
     assert seen[-2:] == [80_000, 20_000]
 
 
+@pytest.mark.parametrize('adapter,key,first', [
+    ({'_floor': None}, 'other', 62_500),  # 200K * .75 / .8 / 3, before anything is measured
+    ({'_floor': None, 'default_capacity': 160_000}, 'other', 50_000),
+    ({'_floor': None}, 'allowed', 1_250),
+    ({'_floor': None, 'manual_rules': '[{"pattern":"*claude*","window":32000,"max_window":40000}]'},
+     'other', 40_000),
+], indirect=['adapter'])
+def test_claude_defaults_give_way_to_user_settings(adapter, key, first):
+    rt, core, arm, seen = adapter
+    sess = core.BaseSession()
+    sess.context_win, sess.model = 38_000, 'anthropic/Claude-Opus-5-6'
+    arm(sess, key)
+    core.trim_messages_history(['x' * 1000], sess)
+    assert seen[-1] == first
+
+
+@pytest.mark.parametrize('adapter', [{'_floor': None}], indirect=True)
+def test_claude_plans_with_its_own_cache_price(adapter):
+    rt, core, arm, seen = adapter
+    sess = core.BaseSession()
+    sess.context_win, sess.model = 38_000, 'claude-opus-5-6'
+    for _ in range(2):
+        arm(sess, 'other')
+        core.trim_messages_history(['x' * 1000], sess)
+        report(rt, core, sess, 500)  # 0.5 tokens per unit -> limit = 100K
+    usual = plan(38_000, 100_000, 0.6, (), None).window
+    assert usual < seen[-1] == plan(38_000, 100_000, 0.6, (), 5).window < 100_000
+
+
 def test_foreign_or_stale_usage_is_ignored(adapter):
     rt, core, arm, seen = adapter
     sess, other = core.BaseSession(), core.BaseSession()

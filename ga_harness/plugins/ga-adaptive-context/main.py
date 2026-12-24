@@ -11,6 +11,10 @@ from .policy import (KEEP_RANGE, MAX_RULES, WINDOW_RANGE, ceiling, check_rules, 
                      match_rule, parse_limits, parse_rules, plan)
 
 CAPACITY = 80_000  # Default token capacity assumed for unlisted models.
+# Claude models without settings of their own, fitted on recorded requests.
+CAPACITY_CLAUDE = 200_000  # Many accept 1M, but in a replay prompts peaked at 125K either way.
+RATE_CLAUDE = 0.8  # Tokens per GA cost unit until measured. Long prompts peak at 0.9, which fits.
+READ_PRICE_CLAUDE = 5  # Percent: a read costs 0.1x, the one-hour cache write after a cut 2x.
 CAPACITY_RANGE = (1_000, 2_000_000)
 GA_DEFAULT_WINDOW = 38_000           # llmcore.BaseSession default context_win
 GA_DEFAULT_WINDOW_DEEPSEEK = 80_000  # llmcore default for deepseek models
@@ -184,7 +188,13 @@ def apply(ctx, config):
         # The median ignores one reading that leaked in from a parallel session.
         rates = sorted(track["rates"])
         rate = rates[len(rates) // 2] if rates else None
-        limit = ceiling(limits.get(key, default_capacity), original, rate)
+        claude = "claude" in str(model or "").lower()
+        capacity = limits.get(key, default_capacity)
+        if claude and key not in limits and default_capacity == CAPACITY:
+            capacity = CAPACITY_CLAUDE  # A default the user changed applies to Claude too.
+        # Every run starts unmeasured. Without an assumed rate, a Claude run would open at the
+        # native window and cut the history the previous run kept.
+        limit = ceiling(capacity, original, rate or (RATE_CLAUDE if claude else None))
         # Automatic mode never goes below GA's own default window (or a smaller configured one).
         minimum = official_floor(model, original)
         if key not in limits:
@@ -213,7 +223,7 @@ def apply(ctx, config):
             native = getattr(sess, "trim_keep_rate", 0.6)
             valid = type(native) in (int, float) and 0 < native <= 1
             best = plan(floor, limit, native if valid else 0.6, track["hits"],
-                        rule.get("cache_price") if rule else None)
+                        rule.get("cache_price") if rule else READ_PRICE_CLAUDE if claude else None)
             window, reason = best.window, best.reason
             keep = best.keep if valid else None  # GA deals with its own invalid rate.
         changed, track["window"] = track["window"] != window, window
