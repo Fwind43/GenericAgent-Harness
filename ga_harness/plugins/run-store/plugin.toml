@@ -10,3 +10,9 @@ provides = ["runs"]
 type = "number"
 label = "Cancellation grace period (seconds)"
 default = 5
+
+[settings.spare_worker]
+type = "boolean"
+default = true
+label = "Keep one process ready so that the next message starts sooner (about 40 MB of memory)"
+label_zh = "预先备好一个进程，让下一条消息更快开始（约占 40 MB 内存）"

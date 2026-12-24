@@ -1,8 +1,12 @@
 """Focused source regressions for isolated execution (no GA credentials needed)."""
+import importlib.util
+import pathlib
 from types import SimpleNamespace
 
 import pytest
 
+import ga_harness
+from ga_harness.kernel.context import Context
 from ga_harness.runs import Runs
 from ga_harness.sessions import Sessions
 from ga_harness.workspaces import Workspaces
@@ -377,3 +381,36 @@ def test_runs_monitor_coalesces_consecutive_same_part_deltas(stores):
         ]
     finally:
         runs.close()
+
+
+def run_store(stores, config):
+    """The plugin on a host that has nothing else: its context, and what takes it down again."""
+    path = pathlib.Path(ga_harness.__file__).parent / "plugins" / "run-store" / "main.py"
+    spec = importlib.util.spec_from_file_location("gah_test_run_store", path)
+    plugin = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(plugin)
+    ctx = Context()
+    ctx.provide("sessions", stores[0])
+    ctx.provide("workspaces", stores[1])
+    return ctx, plugin.apply(ctx, config)
+
+
+def test_the_first_spare_process_waits_for_the_frontend(stores):
+    ctx, dispose = run_store(stores, {})
+    try:
+        spare = ctx.get("runs").spare
+        assert spare.timer is None and spare.waiting is None
+        ctx.emit("frontend.ready", {"url": "http://127.0.0.1:1"})
+        assert spare.timer is not None
+    finally:
+        dispose()
+    assert spare.closed
+
+
+def test_run_store_can_do_without_a_spare_process(stores):
+    ctx, dispose = run_store(stores, {"spare_worker": False})
+    try:
+        assert ctx.get("runs").spare is None
+        assert not ctx.events.listeners("frontend.ready")
+    finally:
+        dispose()

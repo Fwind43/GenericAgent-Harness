@@ -35,13 +35,19 @@ background result. `Workspaces.context(session_id)` resolves the pinned scope.
 
 ## Isolation and persistence
 
-The host alone opens the session SQLite database. Each run starts a fresh spawned
+The host alone opens the session SQLite database. Each run gets a fresh spawned
 process with its own GA runtime and a copied session/model/workspace/project
 snapshot. Worker plugins are opt-in; host UI and storage plugins are excluded.
 Configuration and credentials are passed to the worker in memory, not written to
 run metadata. Worker failures expose the exception class, not config values or
 tracebacks. Conversation and tool output are still persisted: they are not a
 credential-redaction boundary.
+
+By default one spawned process waits with its imports done, so that the next run
+need not wait about a second for them. It serves exactly one run. The first is
+prepared after the frontend has emitted `frontend.ready`, each later one shortly
+after a run has started; a run that finds none ready starts its own process.
+`spare_worker = false` in the `run-store` configuration turns this off.
 
 At most one run owns a session at a time; runs in different sessions are not
 capped. Events `run.started`, `run.event`, `run.cancelling`, and

@@ -2017,6 +2017,7 @@ class WebFrontend:
             self.log(f"[GenericAgent-Harness web] {url}  (Ctrl+C to stop)")
             progress("ready", url)
             self._write_ready()
+            self.ctx.emit("frontend.ready", {"url": url})
             if self.exit_on_stdin_eof:
                 self._watch_stdin()
             if task:

@@ -17,6 +17,7 @@ from . import model_keys, presets, uploads
 from .message_summary import accumulate_stats, add_stats, finalize_stats
 from .run_output import apply_event
 from .sessions import settle
+from .spare_worker import SpareWorker
 from .worker import run_worker
 
 NOTE_DATA_LIMIT = 512 * 1024  # bytes of JSON kept per plugin note ``data``
@@ -61,7 +62,7 @@ class RpcCall:
 class Runs:
     def __init__(self, sessions, workspaces, recipe, *, emit=None,
                  cancel_grace=5.0, process_context=None, worker=run_worker,
-                 plugin_handler=None, event_retention=EVENT_RETENTION_SECONDS):
+                 plugin_handler=None, event_retention=EVENT_RETENTION_SECONDS, spare=False):
         self.sessions, self.workspaces, self.recipe = sessions, workspaces, recipe
         # Seconds after a run ends before its events are pruned; None/0 keeps them.
         self.event_retention = event_retention
@@ -86,6 +87,9 @@ class Runs:
         self._init()
         if self.event_retention:
             threading.Thread(target=self._prune_loop, name="run-event-prune", daemon=True).start()
+        # One process with its imports done, so that the next run need not wait for them. The first
+        # is prepared by whoever knows that the host is up, each later one after a run has started.
+        self.spare = SpareWorker(self.process_context, worker) if spare else None
 
     # -- extension points for plugins ------------------------------------------------
 
@@ -366,6 +370,13 @@ class Runs:
             state["effort"] = getattr(agent, "gah_reasoning_effort", None)
         return state
 
+    def _new_process(self, rid, recipe, payload):
+        """A process for this run, not started yet, with the host's and its own connection end."""
+        parent, child = self.process_context.Pipe(duplex=True)
+        process = self.process_context.Process(target=self.worker, args=(child, recipe, payload),
+                                               name="gah-run-" + rid[:8], daemon=True)
+        return process, parent, child
+
     def start(self, task, *, session_id=None, source="user", timeout=None, attachments=None,
               request_id=None, metadata=None):
         files = uploads.resolve(attachments)
@@ -426,9 +437,13 @@ class Runs:
                        "images": uploads.image_paths(files), "timeout": timeout}
             # Prepare the process before reserving storage; starting it comes only
             # after the durable reservation and initial messages have committed.
-            parent, child = self.process_context.Pipe(duplex=True)
-            process = self.process_context.Process(target=self.worker, args=(child, recipe, payload),
-                                                   name="gah-run-" + rid[:8], daemon=True)
+            taken = self.spare.take() if self.spare else None
+            if taken:
+                process, parent = taken
+                child = None  # the spare already has its end
+                process.name = "gah-run-" + rid[:8]
+            else:
+                process, parent, child = self._new_process(rid, recipe, payload)
             try:
                 with self.sessions._db() as db:
                     db.execute("INSERT INTO runs(id,session_id,source,status,workspace,project_id,created) VALUES(?,?,?,'running',?,?,?)",
@@ -436,8 +451,9 @@ class Runs:
                     self.sessions._write(db, session, messages, session["state"])
                     started_seq = self._append(db, rid, "run.started", {"status": "running"})
             except Exception:
-                parent.close()
-                child.close()
+                parent.close()  # this also ends a spare
+                if child is not None:
+                    child.close()
                 raise
             live = {"process": process, "connection": parent, "messages": messages,
                     "state": copy.deepcopy(session["state"]), "cancel_at": None,
@@ -448,12 +464,22 @@ class Runs:
             self.sessions.active.add(sid)
             start_error = None
             try:
-                process.start()
-                child.close()
-                log.info("run %s start session=%s worker_pid=%s", rid, sid, process.pid)
+                if child is None:
+                    try:
+                        parent.send((process.name, recipe, payload))
+                    except Exception:
+                        log.warning("run %s: the spare process was gone, starting a new one", rid)
+                        parent.close()
+                        process, parent, child = self._new_process(rid, recipe, payload)
+                        live.update(process=process, connection=parent)
+                if child is not None:
+                    process.start()
+                    child.close()
+                log.info("run %s start session=%s worker_pid=%s spare=%s", rid, sid, process.pid, child is None)
             except Exception:
                 log.exception("run %s: worker could not start", rid)
-                child.close()
+                if child is not None:
+                    child.close()
                 parent.close()
                 start_error = "Worker could not start"
             thread = threading.Thread(target=self._monitor, args=(rid, live), name="run-monitor-" + rid[:8], daemon=True)
@@ -472,6 +498,8 @@ class Runs:
                 process.join(timeout=2)
                 parent.close()
                 self._finish(rid, "error", "Worker monitor could not start")
+        if self.spare:
+            self.spare.prepare()
         return self.get(rid)
 
     def _event(self, rid, packet):
@@ -896,6 +924,8 @@ class Runs:
             self.closed = True
             items = list(self.live.items())
         self._prune_wake.set()
+        if self.spare:
+            self.spare.close()
         for rid, _ in items:
             try:
                 self.cancel(rid)
