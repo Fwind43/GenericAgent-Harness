@@ -325,6 +325,19 @@ def test_ui_web_output_assets(tmp_path):
         rt.dispose()
 
 
+def test_ui_web_start_does_not_look_up_the_host_name(tmp_path, monkeypatch):
+    # The first lookup takes half a second on Windows, and nothing uses the name.
+    looked_up = []
+    monkeypatch.setattr("socket.getfqdn", lambda *args: looked_up.append(args) or "host")
+    rt, fe, off, base = _start(tmp_path)
+    try:
+        with urllib.request.urlopen(base + "api/ping", timeout=5) as r:
+            assert r.status == 200 and not looked_up
+    finally:
+        off()
+        rt.dispose()
+
+
 def test_ui_web_ping_is_empty_uncached_and_requires_login(tmp_path):
     rt, fe, off, base = _start(tmp_path)
     try:
