@@ -23,6 +23,9 @@ def progress(stage: str, detail: str = "") -> None:
     target = os.environ.get(ENV)
     if not target:
         return
+    from multiprocessing import parent_process
+    if parent_process() is not None:
+        return  # a run's process imports the launcher too; only the host reports its start
     global _seq
     with _lock:
         _seq += 1
