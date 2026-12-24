@@ -320,7 +320,9 @@ function launchTauriInstaller(file) {
       `Start-Process -FilePath ${q(file)} -ArgumentList '/S','/R','/GAHHandoff' -Wait`,
     ].join('; ');
     const encoded = Buffer.from(script, 'utf16le').toString('base64');
-    spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
+    // A detached powershell.exe has no console and exits 0 without running the script.
+    // cmd.exe survives detached and gives PowerShell a console of its own.
+    spawn('cmd.exe', ['/d', '/c', 'powershell.exe', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
       { detached: true, stdio: 'ignore', windowsHide: true }).unref();
     return;
   }
