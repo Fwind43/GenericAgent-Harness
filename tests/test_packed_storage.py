@@ -154,7 +154,8 @@ def test_scan_works_without_octet_length(store):
         assert sorted(Sessions._unpacked(OldSqlite(db), sid)) == sorted(Sessions._unpacked(db, sid))
 
 
-def test_next_start_reclaims_the_space(store, monkeypatch):
+@pytest.mark.parametrize("limit, shrinks", [(1 << 40, True), (0, False)])
+def test_next_start_reclaims_the_space_unless_much_data_is_left(store, monkeypatch, limit, shrinks):
     messages = chat(30)
     sid = store.current()["id"]
     store.save(messages)
@@ -167,9 +168,10 @@ def test_next_start_reclaims_the_space(store, monkeypatch):
 
     before = pages()
     monkeypatch.setattr(Sessions, "_COMPACT_MIN", 1)
+    monkeypatch.setattr(Sessions, "_COMPACT_MAX", limit)
     again = Sessions(agent(), store.path)
     assert again.get(sid)["messages"] == messages
-    assert pages() < before // 2
+    assert (pages() < before // 2) is shrinks
     assert "compact" not in meta(again)
 
 
@@ -211,7 +213,8 @@ def test_worldline_writes_compressed_and_reads_back(tmp_path):
     assert store.load("s", row["id"]) == (messages, state)
 
 
-def test_worldline_packs_old_rows_resumes_and_reclaims(tmp_path, monkeypatch):
+@pytest.mark.parametrize("limit, shrinks", [(1 << 40, True), (0, False)])
+def test_worldline_packs_old_rows_resumes_and_reclaims(tmp_path, monkeypatch, limit, shrinks):
     module = _worldline()
     messages, state = chat(), {"history": [BIG]}
     path = tmp_path / "worldline.db"
@@ -229,8 +232,9 @@ def test_worldline_packs_old_rows_resumes_and_reclaims(tmp_path, monkeypatch):
 
     size = path.stat().st_size
     monkeypatch.setattr(module.Store, "_COMPACT_MIN", 1)
+    monkeypatch.setattr(module.Store, "_COMPACT_MAX", limit)
     again = module.Store(path)
-    assert path.stat().st_size < size // 2
+    assert (path.stat().st_size < size // 2) is shrinks
     assert again.load("s", row["id"]) == (messages, state)
     assert all(again.state_before("s", i, "p") == state for i in range(4))
 

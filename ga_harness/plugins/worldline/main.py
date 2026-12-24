@@ -85,10 +85,14 @@ DROP TABLE branches_old;
     # 0 = not finished, 1 = finished, freed space not reclaimed yet, 2 = done.
     _PACK_BATCH = 4 << 20      # text bytes compressed per write transaction
     _COMPACT_MIN = 256 << 20   # free bytes worth a one-time VACUUM
+    _COMPACT_MAX = 64 << 20    # bytes left to copy, about 4 s; a start must not wait longer
     _PACK_COLUMNS = {"checkpoints": ("state",), "branches": ("messages", "state", "origin_message")}
 
     def _compact(self):
-        """Reclaim the space a finished compression freed: one VACUUM on the next start."""
+        """Reclaim the space a finished compression freed: one VACUUM on the next start.
+
+        Only if little data is left, see Sessions._compact: the start waits for it.
+        """
         db = self._db()
         try:
             if db.execute("PRAGMA user_version").fetchone()[0] != 1:
@@ -97,7 +101,8 @@ DROP TABLE branches_old;
             db.commit()
             size, total, free = (db.execute(f"PRAGMA {name}").fetchone()[0]
                                  for name in ("page_size", "page_count", "freelist_count"))
-            if free * size >= self._COMPACT_MIN and free * 4 >= total:
+            if (free * size >= self._COMPACT_MIN and free * 4 >= total
+                    and (total - free) * size <= self._COMPACT_MAX):
                 startup.progress("worldline", "compact")
                 db.execute("VACUUM")
         except Exception:   # e.g. disk full: the database stays valid, only larger
