@@ -3,7 +3,8 @@
 usage: migration_assets.py <update.json> <tauri-artifacts-dir> <release-out-dir>
 
 Publish installers using the Electron release filename convention and add
-update.json "tauriMigrationV2": {"<platform>-<arch>": {"file", "sha256", "size"}}.
+update.json "tauriMigrationV2" (macOS, Linux) and "tauriMigrationV3" (Windows):
+{"<platform>-<arch>": {"file", "sha256", "size"}}.
 Windows hands off to a separate per-user installer: Electron v0.1.5 starts it from a
 hidden PowerShell, where the regular installer's elevation prompt has no visible owner.
 Do not emit the old "tauri" key: unpatched Electron shells would migrate before they
@@ -71,7 +72,10 @@ def main(update_json: Path, artifacts: Path, out: Path) -> None:
         data = destination.read_bytes()
         table[target.handoff_key] = {"file": destination.name, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
     info.pop("tauri", None)
-    info["tauriMigrationV2"] = table
+    # Windows shells up to 0.1.5 read only V2 and cannot start the installer: keep Windows out of
+    # it so they update the shell first. Fixed shells read both keys.
+    info["tauriMigrationV2"] = {k: v for k, v in table.items() if not k.startswith("win32-")}
+    info["tauriMigrationV3"] = {k: v for k, v in table.items() if k.startswith("win32-")}
     update_json.write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(table, indent=2))
 

@@ -12,7 +12,7 @@ Shell requirements come from desktop-tauri/shell.json, per platform:
                and only for the platforms affected.
   recommended  older shells still take the small code update and only get an optional hint.
 update.json carries them as "shell": {"required": {...}, "recommended": {...}}, plus the legacy
-"min_shell" (highest required version over all platforms) for shells that predate "shell".
+"min_shell" (lowest required version over all platforms) for shells that predate "shell".
 """
 import hashlib
 import json
@@ -64,8 +64,10 @@ def main(version: str, out: Path) -> None:
     shell = shell_requirements(desktop)
     info = {
         "version": version,
-        # Shells older than the per-platform "shell" field only read this one.
-        "min_shell": max(shell["required"].values(), key=_vkey),
+        # Shells older than the per-platform "shell" field only read this one. They are all below
+        # 0.1.5, so the lowest requirement still updates them, and never asks a platform for a
+        # shell version that was only published for another one.
+        "min_shell": min(shell["required"].values(), key=_vkey),
         "shell": shell,
         "app": {"file": name, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)},
     }
