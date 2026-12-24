@@ -281,7 +281,7 @@ fn consume(handoff: &Path, imported: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Mirrors the Electron shell's directory resolution (desktop/src/backend.js) closely enough to
+/// Mirrors the retired Electron shell's directory resolution closely enough to
 /// find its harness data and GenericAgent checkout without the shell's cooperation.
 mod discover {
     use serde_json::Value;

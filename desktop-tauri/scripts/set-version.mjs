@@ -1,5 +1,5 @@
-// Stamp one release version everywhere: node desktop/scripts/set-version.mjs v1.2.3
-// (desktop/package.json, pyproject.toml, ga_harness/__init__.py). Used by CI on "v*" tags.
+// Stamp one release version everywhere: node desktop-tauri/scripts/set-version.mjs v1.2.3
+// (pyproject.toml, ga_harness/__init__.py). Used by CI on "v*" tags.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,7 +18,6 @@ function edit(rel, pattern, replacement) {
   fs.writeFileSync(file, text.replace(pattern, replacement));
 }
 
-edit('desktop/package.json', /^(\s*"version":\s*")[^"]*(")/m, `$1${version}$2`);
 edit('pyproject.toml', /^(version\s*=\s*")[^"]*(")/m, `$1${version}$2`);
 edit('ga_harness/__init__.py', /^(__version__\s*=\s*["'])[^"']*(["'])/m, `$1${version}$2`);
 console.log(`[set-version] ${version}`);

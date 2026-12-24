@@ -191,7 +191,7 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     let menu = tray_menu(app)?;
     TrayIconBuilder::with_id("main")
         .icon(tauri::image::Image::from_bytes(include_bytes!(
-            "../../desktop/resources/icon.png"
+            "../icons/icon.png"
         ))?)
         .tooltip("GA Harness")
         .menu(&menu)

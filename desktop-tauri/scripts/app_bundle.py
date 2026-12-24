@@ -1,18 +1,18 @@
 """Build the code-only update package for a release.
 
-    python desktop/scripts/app_bundle.py <version> <out-dir>
+    python desktop-tauri/scripts/app_bundle.py <version> <out-dir>
 
 Writes <out-dir>/ga-harness-app-<version>.zip (root: ga_harness/) and <out-dir>/update.json,
-read by desktop/src/updater.js. GenericAgent is excluded so updates never overwrite the user's
+read by the desktop shell updaters. GenericAgent is excluded so updates never overwrite the user's
 local GenericAgent directory (which may hold custom optimizations or Agent-managed updates).
-Shell requirements come from desktop/shell.json, per platform:
+Shell requirements come from desktop-tauri/shell.json, per platform:
   required     below it the code package is not applied and a reinstall is needed. Raise it
                only when the code cannot run on older shells (backend.js launch contract,
                bundled Python or its dependencies -- including Python deps the pinned GA adds)
                and only for the platforms affected.
   recommended  older shells still take the small code update and only get an optional hint.
 update.json carries them as "shell": {"required": {...}, "recommended": {...}}, plus the legacy
-"min_shell" (highest required version over all platforms) for shells that predate "shell".
+"min_shell" (lowest required version over all platforms) for shells that predate "shell".
 """
 import hashlib
 import json
@@ -64,8 +64,10 @@ def main(version: str, out: Path) -> None:
     shell = shell_requirements(desktop)
     info = {
         "version": version,
-        # Shells older than the per-platform "shell" field only read this one.
-        "min_shell": max(shell["required"].values(), key=_vkey),
+        # Shells older than the per-platform "shell" field only read this one. They are all below
+        # 0.1.5, so the lowest requirement still updates them, and never asks a platform for a
+        # shell version that was only published for another one.
+        "min_shell": min(shell["required"].values(), key=_vkey),
         "shell": shell,
         "app": {"file": name, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)},
     }

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Packs desktop/stage (from `node desktop/scripts/prepare.mjs`) into a server tarball:
+# Packs desktop-tauri/stage (from `node desktop-tauri/scripts/prepare.mjs`) into a server tarball:
 #   server/build.sh <arch> <version>  ->  out/ga-harness-server-<version>-linux-<arch>.tar.gz
 set -eu
 arch=$1
@@ -9,7 +9,7 @@ name="ga-harness-server-$version-linux-$arch"
 work="$root/out/$name"
 rm -rf "$work"
 mkdir -p "$work"
-cp -a "$root/desktop/stage/python" "$root/desktop/stage/py" "$work/"
+cp -a "$root/desktop-tauri/stage/python" "$root/desktop-tauri/stage/py" "$work/"
 cp "$root/server/gah_server.py" "$root/server/gah-server" "$root/server/ga-harness.service" "$work/"
 cp "$root/DEPLOY-LINUX.md" "$work/README.md"
 chmod 755 "$work/gah-server"

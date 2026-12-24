@@ -1,7 +1,7 @@
 """Where ga-harness keeps its own data.
 
 ``home()`` is ``$GAH_HOME`` when set, else ``~/.ga-harness``. The desktop app sets
-``GAH_HOME`` to a ``data`` folder next to the program (see desktop/src/backend.js), so an
+``GAH_HOME`` to a ``data`` folder next to the program (see desktop-tauri/src/backend.rs), so an
 installed or unpacked copy keeps its settings, plugins, uploads and chat history beside
 itself; the CLI and the web launcher keep using ``~/.ga-harness``.
 

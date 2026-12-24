@@ -8,12 +8,12 @@
     "  reinstall. Use it for shell fixes and improvements that the code does not depend on."
   ],
   "required": {
-    "win32": "0.1.5",
+    "win32": "0.1.6-bridge.1",
     "darwin": "0.1.5",
     "linux": "0.1.5"
   },
   "recommended": {
-    "win32": "0.1.5",
+    "win32": "0.1.6-bridge.1",
     "darwin": "0.1.5",
     "linux": "0.1.5"
   }
