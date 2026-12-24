@@ -8,7 +8,7 @@ does filtering, dedup and replies.
 
 The parent passes its pid in GAH_PARENT_PID. A harness that is killed or crashes
 never gets to stop its channels, and this process would otherwise live on forever
-(~150 MB each, still holding a Feishu connection), so it exits once that pid is gone.
+and hold on to its Feishu connection, so it exits once that pid is gone.
 """
 import json
 import os
@@ -86,6 +86,65 @@ def watch_parent(pid, on_exit=None):
     return thread
 
 
+class _Fields:
+    """A JSON object as attributes; as in lark's models, what the event leaves out is None."""
+
+    def __init__(self, fields):
+        self.__dict__.update(fields)
+
+    def __getattr__(self, name):
+        return None
+
+
+class _Handler:
+    """Takes the events from lark's client in place of lark's own dispatcher."""
+
+    def do_without_validation(self, payload):
+        data = json.loads(payload, object_hook=_Fields)
+        kind = getattr(data.header, "event_type", None)
+        if kind != "im.message.receive_v1":
+            raise ValueError(f"processor not found, type: {kind}")  # as lark's dispatcher does
+        on_message(data)
+
+    _do_without_validation = do_without_validation  # what newer versions call
+
+
+def _connection_only():
+    """lark's long-connection client without the rest of lark.
+
+    ``import lark_oapi`` loads the models of every Feishu API, about 10,000 modules: 8 to 19 s and
+    150 MB per channel, against 0.5 s and 27 MB this way. The client needs the dispatcher only for
+    a type annotation, so these three modules are put in place without being run.
+    """
+    import importlib.util
+    for name in ("lark_oapi", "lark_oapi.event", "lark_oapi.event.dispatcher_handler"):
+        module = importlib.util.module_from_spec(importlib.util.find_spec(name))
+        sys.modules[name] = module
+    module.EventDispatcherHandler = _Handler
+    from lark_oapi.core.enum import LogLevel
+    from lark_oapi.ws.client import Client
+    used = {name for member in vars(Client).values() if hasattr(member, "__code__")
+            for name in member.__code__.co_names}
+    if not used & {"do_without_validation", "_do_without_validation"}:
+        raise ImportError("its client hands over events in another way")
+    return Client, _Handler(), LogLevel.INFO
+
+
+def _load():
+    """lark's client class, a handler for its events and the log level."""
+    try:
+        return _connection_only()
+    except Exception as e:  # not installed, or a version that is built differently
+        reason = f"{type(e).__name__}: {e}"
+    for name in [n for n in sys.modules if n.split(".")[0] == "lark_oapi"]:
+        del sys.modules[name]
+    import lark_oapi as lark
+    emit({"type": "log", "level": "info", "text": f"loaded all of lark-oapi ({reason})"})
+    handler = lark.EventDispatcherHandler.builder("", "") \
+        .register_p2_im_message_receive_v1(on_message).build()
+    return lark.ws.Client, handler, lark.LogLevel.INFO
+
+
 def main():
     parent = os.environ.get("GAH_PARENT_PID", "")
     if parent.isdigit() and int(parent) > 0:
@@ -93,16 +152,13 @@ def main():
     app_id = os.environ.get("GAH_FEISHU_APP_ID", "")
     app_secret = os.environ.get("GAH_FEISHU_APP_SECRET", "")
     try:
-        import lark_oapi as lark
+        client, handler, level = _load()
     except ImportError:
         emit({"type": "fatal", "text": "lark-oapi is not installed"})
         return 2
-    handler = lark.EventDispatcherHandler.builder("", "") \
-        .register_p2_im_message_receive_v1(on_message).build()
     emit({"type": "log", "level": "info", "text": "connecting to Feishu"})
     try:
-        lark.ws.Client(app_id, app_secret, event_handler=handler,
-                       log_level=lark.LogLevel.INFO).start()
+        client(app_id, app_secret, event_handler=handler, log_level=level).start()
     except Exception as e:
         emit({"type": "fatal", "text": f"{type(e).__name__}: {e}"})
         return 1
