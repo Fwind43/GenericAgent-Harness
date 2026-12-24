@@ -553,7 +553,36 @@ def test_retry_on_retryable_failure_and_legacy_v1_retirement(tmp_path):
     store = swarm_mod.Store(store_file)
     assert store.data["version"] == 2
     assert store.data["teams"] == {}
-    assert "old-sid" in store.data["legacy_v1_swarms"]
+    # The history moves to its own file, so saves no longer rewrite it.
+    assert "legacy_v1_swarms" not in store.data
+    archives = list(tmp_path.glob("swarm-legacy-v1-*.json"))
+    assert len(archives) == 1
+    assert json.loads(archives[0].read_text(encoding="utf-8"))["old-sid"]["posts"] == [{"id": 1}]
+    # Starting again before any save reuses the same archive.
+    swarm_mod.Store(store_file)
+    assert list(tmp_path.glob("swarm-legacy-v1-*.json")) == archives
+    store.save()
+    assert store.persistence_error is None
+    assert "old-sid" not in store_file.read_text(encoding="utf-8")
+
+
+def test_legacy_history_stays_in_store_when_archive_fails(tmp_path, monkeypatch):
+    store_file = tmp_path / "swarm.json"
+    legacy = {"old-sid": {"posts": [{"id": 1}]}}
+    store_file.write_text(json.dumps({"version": 2, "teams": {}, "legacy_v1_swarms": legacy}), encoding="utf-8")
+
+    def fail(*args, **kwargs):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(swarm_mod.tempfile, "mkstemp", fail)
+        store = swarm_mod.Store(store_file)
+    assert store.data["legacy_v1_swarms"] == legacy
+    store.save()
+    assert store.persistence_error is None
+    assert json.loads(store_file.read_text(encoding="utf-8"))["legacy_v1_swarms"] == legacy
+    # The next start archives it.
+    assert "legacy_v1_swarms" not in swarm_mod.Store(store_file).data
 
 
 def test_recovery_on_llm_failed_and_empty_reply(env, monkeypatch):

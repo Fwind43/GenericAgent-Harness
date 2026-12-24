@@ -159,6 +159,37 @@ class Store:
             self.data = {"version": 2, "teams": {}, "reflections": {}}
             if legacy:
                 self.data["legacy_v1_swarms"] = legacy
+        self._archive_legacy()
+
+    def _archive_legacy(self):
+        """Move inactive v1 history to its own file so saves stop rewriting it."""
+        legacy = self.data.get("legacy_v1_swarms")
+        if not legacy:
+            self.data.pop("legacy_v1_swarms", None)
+            return
+        tmp = None
+        try:
+            text = json.dumps(legacy, ensure_ascii=False, separators=(",", ":"))
+            # The content hash makes a repeated start reuse its own archive only.
+            digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+            target = self.path.with_name(f"swarm-legacy-v1-{digest}.json")
+            if not target.is_file() or target.read_text(encoding="utf-8") != text:
+                fd, tmp = tempfile.mkstemp(prefix=".swarm-legacy-", suffix=".json", dir=str(self.path.parent))
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, target)
+                tmp = None
+                if target.read_text(encoding="utf-8") != text:
+                    raise OSError(f"archive check failed: {target}")
+            del self.data["legacy_v1_swarms"]
+        except Exception as error:
+            # Keep the history in the main file and try again on the next start.
+            log.warning("swarm: cannot archive v1 history: %s", error)
+        finally:
+            if tmp is not None:
+                Path(tmp).unlink(missing_ok=True)
 
     def save(self):
         tmp = None

@@ -537,16 +537,23 @@ class Reflections:
                         with self.lock:
                             if stop.is_set():
                                 break
+                            # An idle check only moves next_check, which resume() discards.
+                            # Saving it would rewrite the owner's whole store on every poll.
+                            save = (status == "callback" or item.get("interval") != reply["interval"]
+                                    or item.get("once") != reply["once"])
                             item.update(interval=reply["interval"], once=reply["once"])
                             item.pop("result", None)
                             value = reply.get("value")
                             if due and value == "/exit" or status == "callback" and item["once"]:
                                 self._end(item, "done")
+                                save = True
                             elif due and value:
                                 item.update(status="pending", message=value, triggered=time.time(), retries=0)
+                                save = True
                             else:
                                 item.update(status="sleeping", next_check=time.time() + item["interval"])
-                        self.publish()
+                        if save:
+                            self.publish()
                     with self.lock:
                         ready = item["status"] == "pending" and item.get("retry_at", 0) <= time.time()
                     if ready:
