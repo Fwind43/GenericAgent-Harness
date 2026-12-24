@@ -63,7 +63,14 @@ run(exe, [path.join(here, 'fetch_ga.py'), path.join(stage, 'py'), '--requirement
 run('uv', ['pip', 'install', '--python', exe, '--break-system-packages', '--no-cache', '-r', req]);
 fs.rmSync(req, { force: true });
 
-// 4. Smoke: the staged interpreter imports the staged package and GA's dependencies.
+// 4. Compiled files: an installed app can seldom store its own (Program Files) and would compile
+// everything again at each start. Checked by source hash, because installers change the file dates;
+// -f replaces the dated ones that CPython brings. One process: several would replace files that the
+// others are just reading, which fails on Windows. -x skips Tix, which brings a file that Python 3
+// cannot compile.
+run(exe, ['-m', 'compileall', '-q', '-f', '-x', '(?i)[\\\\/]tix\\d', '--invalidation-mode', 'checked-hash', stage]);
+
+// 5. Smoke: the staged interpreter imports the staged package and GA's dependencies.
 if (!fs.existsSync(path.join(stage, 'py', 'genericagent', 'agentmain.py'))) die('bundled GenericAgent source missing');
 run(exe, ['-c', 'import sys, ga_harness.cli, ga_harness.launcher, requests, bs4, bottle, aiohttp; print("[prepare] ok", sys.version.split()[0], ga_harness.__file__)'], {
   env: { ...process.env, PYTHONPATH: path.join(stage, 'py'), PYTHONNOUSERSITE: '1' },
