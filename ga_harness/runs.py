@@ -173,7 +173,7 @@ class Runs:
 
     def _init(self):
         with self.lock:
-            self.sessions.current()
+            self.sessions.current(light=True)    # only sets up the tables; the messages are not needed
             with self.sessions._db() as db:
                 db.execute("""CREATE TABLE IF NOT EXISTS runs (
                     id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
