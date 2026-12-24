@@ -401,7 +401,9 @@ class Updater {
   // ({ [platform]: { file, sha256, size } }). Returns the saved path, or null when the
   // release carries no installer for this platform (the caller falls back to a manual install).
   tauriEntry(info) {
-    const table = info?.tauriMigrationV2 || {};
+    // V3 carries Windows: shells up to 0.1.5 read only V2 and cannot start the installer there,
+    // so they must take the shell update first.
+    const table = { ...info?.tauriMigrationV2, ...info?.tauriMigrationV3 };
     return table[`${process.platform}-${process.arch}`] || table[process.platform] || null;
   }
 

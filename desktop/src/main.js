@@ -43,7 +43,18 @@ const ICON = path.join(__dirname, '..', 'resources', process.platform === 'win32
 // the installed Tauri app. `--stay-electron` keeps Electron for recovery.
 const MIGRATED_MARKER = path.join(app.getPath('userData'), 'tauri-migrated.json');
 const stayElectron = process.argv.includes('--stay-electron');
-let migrationPaused = stayElectron || fs.existsSync(MIGRATED_MARKER);
+// Windows shells up to 0.1.5 wrote the marker but never ran the installer. Retry those once,
+// recorded separately because a retry reuses the original manifest, sourceVersion included.
+const RETRY_MARKER = path.join(app.getPath('userData'), 'tauri-migration-retried.json');
+function retriesBrokenHandoff() {
+  if (process.platform !== 'win32' || fs.existsSync(RETRY_MARKER)) return false;
+  try {
+    const { id, sourceVersion } = JSON.parse(fs.readFileSync(MIGRATED_MARKER, 'utf8'));
+    return !!id && /^0\.(0\.\d+|1\.[0-5])$/.test(sourceVersion) && sourceVersion !== app.getVersion();
+  } catch { return false; }
+}
+const retryHandoff = retriesBrokenHandoff();
+let migrationPaused = stayElectron || (fs.existsSync(MIGRATED_MARKER) && !retryHandoff);
 
 function installedTauri() {
   try {
@@ -405,6 +416,7 @@ async function handOverToTauri(installer, manifest) {
         previous.harnessHome === manifest.harnessHome && previous.gaRoot === manifest.gaRoot &&
         previous.gaRootMode === manifest.gaRootMode) manifest = previous;
   } catch (err) { if (err.code !== 'ENOENT' && !(err instanceof SyntaxError)) throw err; }
+  if (retryHandoff) await fs.promises.writeFile(RETRY_MARKER, JSON.stringify({ version: app.getVersion() }) + '\n');
   await writeMigrationManifest(MIGRATED_MARKER, manifest, { replace: true });
   migrationPaused = true;
   stoppingForMigration = true;
