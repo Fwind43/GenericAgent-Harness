@@ -152,6 +152,26 @@ def _model_name(value):
     return str(value.get("name") or value.get("model") or "")
 
 
+class _ReloadProblem(Exception):
+    """A reload failure whose text is safe to show (names only, never credentials)."""
+
+
+def _broken_groups(agent):
+    """Describe failover groups GA left unresolved, with members that are not loaded."""
+    loaded = {c.backend.name for c in agent.llmclients if hasattr(c, "backend")}
+    keys = getattr(agent, "_llm_config_keys", None) or []
+    result = []
+    for i, client in enumerate(agent.llmclients):
+        if hasattr(client, "backend"):
+            continue
+        cfg = client.get("mixin_cfg") if isinstance(client, dict) else None
+        members = cfg.get("llm_nos") if isinstance(cfg, dict) else None
+        missing = [m for m in members if isinstance(m, str) and m not in loaded] if isinstance(members, list) else []
+        label = str(keys[i]) if i < len(keys) else f"#{i + 1}"
+        result.append(label + (f" [missing members: {', '.join(missing)}]" if missing else ""))
+    return result
+
+
 def _safe_url(value):
     try:
         u = urlsplit(value)
@@ -1056,13 +1076,18 @@ class Models:
                 llmconfig.refresh_mykey()
                 if affects_models:
                     agent.load_llm_sessions()
-                    if not agent.llmclients or any(not hasattr(c, "backend") for c in agent.llmclients):
-                        raise RuntimeError()
+                    if not agent.llmclients:
+                        raise _ReloadProblem("no usable model was loaded")
+                    broken = _broken_groups(agent)
+                    if broken:
+                        raise _ReloadProblem("failover group could not be loaded: " + "; ".join(broken))
                     for item in expanded if isinstance(expanded, list) else [expanded] if expanded else []:
                         wanted = item.get("name") or item["model"]
                         if not any(c.backend.name == wanted and c.backend.model == item["model"] for c in agent.llmclients):
-                            raise RuntimeError()
-            except Exception:
+                            raise _ReloadProblem(f"model was not loaded: {wanted}")
+            except Exception as e:
+                # Foreign exception text may quote credentials; expose only its type.
+                reason = str(e) if isinstance(e, _ReloadProblem) else f"unexpected {type(e).__name__}"
                 if path.read_bytes() == payload:
                     _replace(path, original)
                 llmconfig.refresh_mykey()
@@ -1070,7 +1095,8 @@ class Models:
                     agent.load_llm_sessions()  # also restore GA's configuration cache
                 finally:
                     agent.llmclients, agent.llmclient, agent.llm_no = old
-                raise RuntimeError("model reload failed; previous file and active model were restored") from None
+                raise RuntimeError("model reload failed; previous file and active model were restored"
+                                   f" ({reason})") from None
 
     def _model_save(self, data, key, body):
         if key in data and not _supported(key, data[key]):

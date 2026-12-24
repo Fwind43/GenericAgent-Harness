@@ -1780,9 +1780,11 @@ class WebFrontend:
             if self.models:
                 try:
                     self.models.apply_pending()
-                except Exception:
-                    logging.getLogger(__name__).error("deferred model reload failed")
-                    self._broadcast("notice", {"text": "模型配置重载失败，请重新打开设置检查配置"})
+                except Exception as e:
+                    # Models raises RuntimeError with credential-free text; keep others opaque.
+                    reason = str(e) if isinstance(e, RuntimeError) else type(e).__name__
+                    logging.getLogger(__name__).error("deferred model reload failed: %s", reason)
+                    self._broadcast("notice", {"text": f"模型配置重载失败，请重新打开设置检查配置（{reason}）"})
             self._broadcast("done", {"status": status, "error": error})
             if self.sessions:
                 self._broadcast("snapshot", self.snapshot())

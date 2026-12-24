@@ -633,6 +633,41 @@ def test_mixin_session_resolves_members_by_key():
     assert model_keys.mixin_cfg(sessions, {"llm_nos": ["Same"]}) == {"llm_nos": ["Same"]}
 
 
+@pytest.mark.parametrize("case, expected", [
+    ("missing", "failover group could not be loaded: mixin_config_old [missing members: Gone]"),
+    ("incompatible", "failover group could not be loaded: mixin_config_old"),
+    ("skipped", "model was not loaded: One"),
+    ("empty", "no usable model was loaded"),
+    ("foreign", "unexpected ValueError"),
+])
+def test_reload_failure_names_the_cause_without_secrets(tmp_path, case, expected):
+    store = make_models(tmp_path)
+    agent, original = store.agent, store.source.file.read_bytes()
+    clients, active, load = agent.llmclients, agent.llmclient, agent.load_llm_sessions
+
+    def broken_load():
+        agent.load_llm_sessions = load  # only the first reload fails
+        if case == "foreign":
+            raise ValueError("bad key test-secret-one")
+        load()
+        if case in ("missing", "incompatible"):
+            members = ["One", "Gone"] if case == "missing" else ["One"]
+            agent.llmclients = [*agent.llmclients, {"mixin_cfg": {"llm_nos": members, "apikey": "test-secret-one"}}]
+            agent._llm_config_keys = ["native_oai_config_one", "mixin_config_old"]
+        else:
+            agent.llmclients = [] if case == "empty" else [
+                NS(backend=NS(name="Other", model="other", history=[]), last_tools="")]
+
+    agent.load_llm_sessions = broken_load
+    with pytest.raises(RuntimeError) as caught:
+        change(store, values={"model": "test-new"})
+    assert str(caught.value) == (
+        f"model reload failed; previous file and active model were restored ({expected})")
+    assert "test-secret" not in str(caught.value)
+    assert store.source.file.read_bytes() == original
+    assert agent.llmclients is clients and agent.llmclient is active
+
+
 def test_mixin_reload_failure_restores_file_and_active_model(tmp_path):
     store = make_mixin_models(tmp_path)
     original = store.source.file.read_bytes()

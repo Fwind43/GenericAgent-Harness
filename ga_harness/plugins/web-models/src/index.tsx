@@ -6,7 +6,7 @@ import { ProviderForm } from './ProviderForm';
 import type { QuickSave } from './ProviderModels';
 import { MixinForm } from './MixinForm';
 import { QuickAdd } from './QuickAdd';
-import type { FetchModels, RemoteModel } from './RemoteModels';
+import { errorText, type FetchModels, type RemoteModel } from './RemoteModels';
 import { endpoint, sections as modelSections, readonlyText, sectionKey, providerNames } from './helpers';
 
 type Edit = { kind: 'model' | 'provider' | 'mixin'; id?: string; serial: number };
@@ -207,7 +207,7 @@ export function Models({ api }: { api: PluginAPI }) {
           <button type="button" className="model-quick-open" disabled={browsing || locked || quick} onClick={() => { void navigate(() => setQuick(true)); }}>{T('+ \u5feb\u901f\u6dfb\u52a0', '+ Quick add')}</button>
           <button type="button" className="secondary model-refresh" disabled={browsing} onClick={() => { void navigate(() => { void load(); }); }}>{T('\u5237\u65b0', 'Refresh')}</button>
         </div>
-        {error && <p className="model-error" role="alert">{error}</p>}
+        {error && <p className="model-error" role="alert">{errorText(error)}</p>}
         {!config && <p className="model-empty" role="status">{working ? T('\u52a0\u8f7d\u4e2d...', 'Loading...') : T('\u52a0\u8f7d\u5931\u8d25\uff0c\u8bf7\u91cd\u8bd5\u5237\u65b0\u3002', 'Unable to load configuration. Try refreshing.')}</p>}
         {config && <>
           {!config.writable && <div className="model-readonly" role="status"><span>{readonlyText(config)}</span></div>}

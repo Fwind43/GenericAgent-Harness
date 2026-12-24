@@ -182,7 +182,25 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
   function readonlyText(config) {
     return config.reason || sdk.T("当前配置只读", "This configuration is read-only");
   }
-  const errorText = (e) => e instanceof Error ? e.message : String(e);
+  const RELOAD_FAILED = /^model reload failed; previous file and active model were restored(?: \(([\s\S]*)\))?$/;
+  function reloadText(reason = "") {
+    var _a, _b;
+    const group = (_a = /^failover group could not be loaded: ([\s\S]*)$/.exec(reason)) == null ? void 0 : _a[1];
+    const model = (_b = /^model was not loaded: ([\s\S]*)$/.exec(reason)) == null ? void 0 : _b[1];
+    const why = group ? sdk.T(
+      "故障转移组无法加载：" + group.replace(/\[missing members: /g, "[缺少成员：") + "。请先修正或删除该组（成员模型须存在，且不能混用 Claude 原生与其他协议），再保存。",
+      "Failover group could not be loaded: " + group + ". Fix or delete it first (members must exist and must not mix native Claude with other protocols), then save again."
+    ) : model ? sdk.T(
+      "模型“" + model + "”未能加载，请检查它的协议、地址和参数。",
+      'Model "' + model + '" could not be loaded. Check its protocol, URL and options.'
+    ) : reason === "no usable model was loaded" ? sdk.T("没有加载到任何可用模型。", "No usable model was loaded.") : reason && sdk.T("原因：" + reason, "Reason: " + reason);
+    return sdk.T("保存未生效，已恢复原来的配置和模型。", "Not saved; the previous configuration and model were restored. ") + why;
+  }
+  const errorText = (e) => {
+    const text = e instanceof Error ? e.message : String(e);
+    const reload = RELOAD_FAILED.exec(text);
+    return reload ? reloadText(reload[1]) : text;
+  };
   function RemoteModels({ source, existing, disabled, fetchModels, onAdd }) {
     const [items, setItems] = react.useState(null), [loading, setLoading] = react.useState(false);
     const [error, setError] = react.useState(""), [query, setQuery] = react.useState(""), [picked, setPicked] = react.useState(/* @__PURE__ */ new Set());
@@ -1312,7 +1330,7 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
             });
           }, children: sdk.T("刷新", "Refresh") })
         ] }),
-        error && /* @__PURE__ */ jsxRuntime.jsx("p", { className: "model-error", role: "alert", children: error }),
+        error && /* @__PURE__ */ jsxRuntime.jsx("p", { className: "model-error", role: "alert", children: errorText(error) }),
         !config && /* @__PURE__ */ jsxRuntime.jsx("p", { className: "model-empty", role: "status", children: working ? sdk.T("加载中...", "Loading...") : sdk.T("加载失败，请重试刷新。", "Unable to load configuration. Try refreshing.") }),
         config && /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
           !config.writable && /* @__PURE__ */ jsxRuntime.jsx("div", { className: "model-readonly", role: "status", children: /* @__PURE__ */ jsxRuntime.jsx("span", { children: readonlyText(config) }) }),

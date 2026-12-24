@@ -4,7 +4,31 @@ import { T, matches } from '@gah/sdk';
 export interface RemoteModel { id: string; name?: string }
 export interface RemoteSource { provider?: string; key?: string; apibase?: string; apikey?: string; protocol?: string }
 export type FetchModels = (source: RemoteSource) => Promise<RemoteModel[]>;
-export const errorText = (e: unknown) => e instanceof Error ? e.message : String(e);
+const RELOAD_FAILED = /^model reload failed; previous file and active model were restored(?: \(([\s\S]*)\))?$/;
+
+/** Explain a rolled-back reload (see Models.apply_pending) in the UI language. */
+function reloadText(reason = '') {
+  const group = /^failover group could not be loaded: ([\s\S]*)$/.exec(reason)?.[1];
+  const model = /^model was not loaded: ([\s\S]*)$/.exec(reason)?.[1];
+  const why = group
+    ? T('故障转移组无法加载：' + group.replace(/\[missing members: /g, '[缺少成员：')
+        + '。请先修正或删除该组（成员模型须存在，且不能混用 Claude 原生与其他协议），再保存。',
+      'Failover group could not be loaded: ' + group
+        + '. Fix or delete it first (members must exist and must not mix native Claude with other protocols), then save again.')
+    : model
+      ? T('模型“' + model + '”未能加载，请检查它的协议、地址和参数。',
+        'Model "' + model + '" could not be loaded. Check its protocol, URL and options.')
+      : reason === 'no usable model was loaded'
+        ? T('没有加载到任何可用模型。', 'No usable model was loaded.')
+        : reason && T('原因：' + reason, 'Reason: ' + reason);
+  return T('保存未生效，已恢复原来的配置和模型。', 'Not saved; the previous configuration and model were restored. ') + why;
+}
+
+export const errorText = (e: unknown) => {
+  const text = e instanceof Error ? e.message : String(e);
+  const reload = RELOAD_FAILED.exec(text);
+  return reload ? reloadText(reload[1]) : text;
+};
 
 /** Provider model list with search + multi-select; existing IDs are shown as added. */
 export function RemoteModels({ source, existing, disabled, fetchModels, onAdd }: {
