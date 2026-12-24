@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 import ga_harness
+import time
 
 NAME = 'ga-adaptive-context'
 ROOT = Path(ga_harness.__file__).resolve().parent / 'plugins' / NAME
@@ -26,8 +27,8 @@ def _load_policy():
 
 
 _policy = _load_policy()
-Budget, ceiling, check_rules, decide = _policy.Budget, _policy.ceiling, _policy.check_rules, _policy.decide
-keep_rate, learn, match_rule = _policy.keep_rate, _policy.learn, _policy.match_rule
+ceiling, check_rules, cut_cold = _policy.ceiling, _policy.check_rules, _policy.cut_cold
+learn, match_rule, plan = _policy.learn, _policy.match_rule, _policy.plan
 parse_limits, parse_rules = _policy.parse_limits, _policy.parse_rules
 
 
@@ -54,45 +55,36 @@ def test_limits():
     assert parse_limits('{"A":40000,"b":3.0}') == {'A': 40000}
 
 
-def test_pressure_and_hysteresis():
-    def step(prev, cost, busy=False):
-        return decide(prev, 1000, 1800, 60, cost, busy)
-    start = step(None, 0)
-    assert start.window == 600
-    assert step(start, 1300).window == 600
-    busy = step(start, 1300, True)
-    assert busy.window == 800 and busy.reason == 'tools'
-    expanded = step(busy, 3100)
-    assert expanded.window == 1292
-    assert step(expanded, 8000).window == 1800
-    held = step(step(expanded, 10), 10)
-    assert held.window == expanded.window and held.quiet == 2
-    assert step(held, 10, True).quiet == 0
-    assert step(held, 10).window == 1092
+def test_plan_weighs_a_cut_against_cached_history():
+    def best(hit, price=5, limit=150_000):
+        return plan(32_000, limit, 0.6, (hit,) * 3, price)
+
+    windows = [best(hit).window for hit in (0, 0.5, 0.9, 1)]
+    assert windows[:2] == [32_000] * 2 and 32_000 < windows[2] < windows[3] < 150_000
+    assert best(0).reason == 'floor' and best(1).reason == 'cache'
+    assert best(1, price=50).window < best(1).window
+    assert plan(32_000, 150_000, 0.6, (0, 0), 5) == best(1)  # too few readings to judge
+    assert best(1, limit=40_000)[::2] == (40_000, 'limit')
+    assert best(1, limit=20_000) == (20_000, 0.6, 'capacity')
+    for hit in (0, 0.9, 1):  # headroom never changes what a cut keeps
+        assert best(hit).keep * best(hit).window == pytest.approx(0.6 * 32_000)
 
 
-def test_ceiling_never_forces_an_early_cut():
-    for limit in (400, 1000, 1800):
-        for busy in (False, True):
-            for cost in range(0, limit * 3 + 1, 13):
-                result = decide(Budget(1000, 2), 1000, limit, 60, cost, busy)
-                assert 0 < result.window <= limit and result.window * 3 >= cost
+def test_cold_cut_needs_half_the_headroom_in_use():
+    best = plan(32_000, 150_000, 0.6, (0.95,) * 3, 5)
+    middle = 3 * best.window * (1 + best.keep) / 2
+    assert not cut_cold(best, middle - 1) and cut_cold(best, middle + 1)
 
 
-def test_rate_ceiling_and_keep_rate():
+def test_rate_and_ceiling():
     assert learn(500, 1000) == 0.5
     assert learn(10, 1000) == 0.25 and learn(5000, 1000) == 1.5
     for bad in (None, True, 0, -1, 1.0):
         assert learn(bad, 1000) is None
     assert learn(500, 0) is None
-    assert ceiling(256000, 1000, None, False) == 1000
-    assert ceiling(256000, 1000, 0.5, False) == 128000
-    assert ceiling(300, 1000, 0.5, False) == 1000
-    assert ceiling(300, 1000, 0.5, True) == 150
-    assert keep_rate(0.6, 3000, [150, 150]) == 0.6
-    assert keep_rate(0.6, 3000, [150, 150, 150]) == 0.4
-    assert keep_rate(0.6, 60000, [100, 100, 9000]) == 0.8
-    assert keep_rate(0.6, 3000, [900, 900, 900]) == 0.3
+    assert ceiling(256000, 1000, None) == 1000
+    assert ceiling(256000, 1000, 0.5) == 128000
+    assert ceiling(300, 1000, 0.5) == 150
 
 
 def report(rt, core, sess, tokens, name=None, fresh=True):
@@ -191,9 +183,10 @@ def test_one_shot_scope_and_no_body_logging(adapter, capsys):
     core.trim_messages_history([], core.BaseSession())
     assert core.trim_messages_history(['private' * 200], sess) == 'native-result'
     core.trim_messages_history([], sess)
-    assert seen == [1000, 800, 1000] and sess.context_win == 1000
+    assert seen == [1000] * 3 and core.kept == [None, pytest.approx(0.36), None]
+    assert sess.context_win == 1000 and 'trim_keep_rate' not in vars(sess)
     err = capsys.readouterr().err
-    assert 'reason=tools' in err and 'private' not in err and 'allowed' not in err
+    assert 'reason=limit' in err and 'private' not in err and 'allowed' not in err
     arm(sess)
     rt.ctx.waterfall('ga.llm_after', {})
     core.trim_messages_history([], sess)
@@ -208,10 +201,10 @@ def test_budget_events_are_minimal_and_refresh_on_hold(adapter):
         core.trim_messages_history(['private' * n], sess)
     event = 'plugin.ga-adaptive-context.budget'
     assert rt.ctx.get('run.host').events == [
-        (event, dict(original=1000, window=800, limit=1000, cost=1400, reason='tools')),
-        (event, dict(original=1000, window=800, limit=1000, cost=1407, reason='hold')),
+        (event, dict(original=1000, window=1000, limit=1000, cost=1400, reason='limit')),
+        (event, dict(original=1000, window=1000, limit=1000, cost=1407, reason='limit')),
     ]
-    assert seen == [800, 800] and sess.context_win == 1000
+    assert seen == [1000, 1000] and sess.context_win == 1000
 
 
 @pytest.mark.parametrize('adapter', [{'show_indicator': False}, {}], indirect=True)
@@ -227,8 +220,8 @@ def test_indicator_failure_or_disabled_does_not_affect_trim(adapter, capsys):
     sess = core.BaseSession()
     arm(sess)
     assert core.trim_messages_history(['private'], sess) == 'native-result'
-    assert seen == [600] and sess.context_win == 1000
-    assert 'window=600' in capsys.readouterr().err
+    assert core.kept == [pytest.approx(0.36)] and sess.context_win == 1000
+    assert 'window=1000' in capsys.readouterr().err
     assert len(host.events) == int(rt.handles[NAME].config.get('show_indicator', True))
 
 
@@ -244,7 +237,7 @@ def test_model_match_and_mixin(adapter):
     mix = core.MixinSession()
     arm(mix)
     core.trim_messages_history([], mix)
-    assert seen == [600, 2000, 1000, 1000, 1000]
+    assert seen == [1000, 2000, 1000, 1000, 1000]
 
 
 def test_unlisted_model_grows_toward_default_capacity(adapter):
@@ -322,21 +315,46 @@ def test_foreign_or_stale_usage_is_ignored(adapter):
     assert rt.ctx.get('run.host').events[-1][1]['limit'] == 1000
 
 
-def test_keep_rate_follows_growth_and_is_restored(adapter):
+def test_cut_keeps_the_floor_share_and_rate_is_restored(adapter):
     rt, core, arm, seen = adapter
     sess, pinned = core.BaseSession(), core.BaseSession()
     pinned.trim_keep_rate = 0.5
     for target in (sess, pinned):
-        for cost in (1000, 1150, 1300, 1450):
-            arm(target)
-            core.trim_messages_history(['x' * cost], target)
-    # Growth of 150 a turn against a 600 window: 1 - 12 * 150 / 1800 -> floor 0.3.
-    assert core.kept == [0.6, 0.6, 0.6, 0.3, 0.5, 0.5, 0.5, 0.3]
+        arm(target)
+        core.trim_messages_history(['x' * 1000], target)
+    # 0.6 and 0.5 of the 600 floor, expressed against the 1000 window.
+    assert core.kept == pytest.approx([0.36, 0.3]) and seen == [1000, 1000]
     assert 'trim_keep_rate' not in vars(sess) and pinned.trim_keep_rate == 0.5
     sess.trim_keep_rate = 'bad'
     arm(sess)
     core.trim_messages_history(['x' * 1600], sess)
     assert core.kept[-1] == 'bad' and sess.trim_keep_rate == 'bad'
+
+
+@pytest.mark.parametrize('idle,model,cut', [
+    (3700, 'gpt-x', True), (3500, 'gpt-x', False), (3700, 'deepseek-chat', False),
+    (4 * 86400, 'deepseek-chat', True), (None, 'gpt-x', False), (OSError('gone'), 'gpt-x', False)])
+def test_first_request_after_the_cache_expired_cuts_early(adapter, idle, model, cut):
+    rt, core, arm, seen = adapter
+    host, asked = rt.ctx.get('run.host'), []
+
+    def call(service, timeout):
+        asked.append(service)
+        if isinstance(idle, Exception):
+            raise idle
+        return idle
+
+    host.call = call
+    sess = core.BaseSession()
+    sess.model = model
+    for _ in range(2):  # the second request finds the cache the first one wrote
+        arm(sess)
+        core.trim_messages_history(['x' * 2500], sess)
+    assert seen == [833 if cut else 1000, 1000] and asked == [NAME]
+    assert core.intervals == [7 if cut else sys.maxsize, sys.maxsize]
+    assert core.kept[0] * seen[0] == pytest.approx(core.kept[1] * seen[1])  # same target
+    assert [e[1]['reason'] for e in host.events] == ['idle' if cut else 'limit', 'limit']
+    assert {e[1]['window'] for e in host.events} == {1000}
 
 
 def test_failure_preserves_native_behavior(adapter):
@@ -345,10 +363,10 @@ def test_failure_preserves_native_behavior(adapter):
     arm(sess)
     with pytest.raises(RuntimeError, match='native'):
         core.trim_messages_history(['error'], sess)
-    assert seen == [600] and sess.context_win == 1000
+    assert core.kept == [pytest.approx(0.36)] and sess.context_win == 1000
     arm(sess)
     core.trim_messages_history([None], sess)  # len(None) fails in the estimator
-    assert seen == [600, 1000]
+    assert seen == [1000, 1000] and core.kept[1] is None
 
 
 MANUAL = ('[{"pattern":"gpt-*","window":3000,"keep":80},'
@@ -426,7 +444,7 @@ def test_manual_rule_pins_window_and_keep_rate(adapter):
     # A model no rule matches stays adaptive.
     arm(other)
     core.trim_messages_history(['x' * 1000], other)
-    assert (seen[-1], core.kept[-1]) == (600, 0.6)
+    assert (seen[-1], core.kept[-1]) == (1000, pytest.approx(0.36))
     assert events[-1][1]['reason'] != 'manual'
 
 
@@ -436,7 +454,7 @@ def test_malformed_manual_rules_fall_back_to_adaptive(adapter):
     sess = core.BaseSession()
     arm(sess)
     core.trim_messages_history(['x' * 1000], sess)
-    assert seen == [600]
+    assert seen == [1000] and core.kept == [pytest.approx(0.36)]
 
 
 def test_rules_routes_validate_save_and_apply_live(monkeypatch):
@@ -520,7 +538,7 @@ def test_builtin_is_opt_in(tmp_path):
         rt.ctx.provide('plugin.catalog', {'preferences': prefs, 'tree': tree})
         mount(rt, [entry('plugin-manager')], ms)
         manager = rt.ctx.get('plugin.manager')
-        assert ms[NAME].path.resolve() == ROOT and ms[NAME].version == '0.6.0'
+        assert ms[NAME].path.resolve() == ROOT and ms[NAME].version == '0.7.0'
         item = next(i for i in manager.catalog()['items'] if i['name'] == NAME)
         assert item['fields']['default_capacity']['default'] == 80000
         assert item['config']['default_capacity'] == 80000
@@ -552,7 +570,7 @@ def test_builtin_is_opt_in(tmp_path):
             manager.change({'name': NAME, 'enabled': state, 'config': {'show_indicator': visible},
                             'revision': manager.catalog()['revision']})
             check(state, visible)
-            value = dict(original=1000, window=600, limit=1000, cost=90, reason='start')
+            value = dict(original=1000, window=600, limit=1000, cost=90, reason='cache')
             event = dict(name=f'plugin.{NAME}.budget', data=dict(value, extra='private'),
                          session_id='a', run_id='r', seq=2)
             rt.ctx.emit('run.event', event)
@@ -651,7 +669,7 @@ def test_native_history_with_real_hooks(tmp_path, monkeypatch, capsys):
             return int(re.findall(r'limit=(\d+) ', err)[-1])
 
         err = capsys.readouterr().err
-        assert 'reason=tools' in err and 'rate=0.4' in err
+        assert 'reason=cache' in err and 'rate=0.4' in err
         assert 39000 < limit_of(err) < 42000  # 80000 * 0.75 / ~0.5 / 3
         tight = run('tight')  # 600 tokens: 300 units, below the native 1000
         # GA never cuts below its last nine messages, which the baseline already reached.
@@ -668,23 +686,123 @@ DYNAMIC = '[{"pattern":"*","window":64000,"max_window":128000,"cache_price":10}]
 
 
 @pytest.mark.parametrize('adapter', [{'manual_rules': DYNAMIC}], indirect=True)
-@pytest.mark.parametrize('cached,expected', [(490, 128000), (0, 64000), (900, 128000)])
-def test_price_sensitive_range(adapter, cached, expected):
+@pytest.mark.parametrize('cached,expected,reason', [
+    (490, 84278, 'cache'),  # 98% read back
+    (0, 64000, 'floor'),    # nothing read back: extra history costs full price
+    (900, 88742, 'cache'),  # more than was sent: dropped, so full hits are assumed
+])
+def test_price_sensitive_range(adapter, cached, expected, reason):
     rt, core, arm, seen = adapter
     sess = core.BaseSession()
-    for _ in range(3):
+    # The first request has no earlier one to read back, so four give three readings.
+    for _ in range(4):
         arm(sess, 'large')
         core.trim_messages_history(['x' * 1000], sess)
         core.STATS['cached'] = cached
         report(rt, core, sess, 500)
     arm(sess, 'large')
-    core.trim_messages_history(['x' * 400000], sess)
-    assert seen == [64000] * 3 + [expected]
-    event = rt.ctx.get('run.host').events[-1][1]
-    assert (event['reason'] == 'economy') == (expected == 64000)
+    core.trim_messages_history(['x' * 1000], sess)
+    assert seen[-1] == expected
+    assert rt.ctx.get('run.host').events[-1][1]['reason'] == reason
     arm(sess, 'allowed')
     core.trim_messages_history(['x'], sess)
     assert seen[-1] == 1000  # smaller model capacity overrides the requested floor
+
+
+@pytest.mark.parametrize('adapter', [{'manual_rules': DYNAMIC}], indirect=True)
+def test_new_run_keeps_the_history_the_last_one_held(adapter):
+    _, core, arm, seen = adapter
+    sess = core.BaseSession()
+    # Nothing is measured yet. The floor would cut here, at 3 * 64000.
+    arm(sess, 'large')
+    core.trim_messages_history(['x' * 200_000], sess)
+    assert seen == [88742]
+
+
+@pytest.mark.parametrize('model,gap,cut', [
+    (None, 7200, True),
+    (None, 60, False),                    # still cached
+    (None, None, False),                  # first run, or another one is still open
+    (None, RuntimeError('gone'), False),  # the host cannot answer
+    ('deepseek-chat', 7200, False),       # this provider keeps its cache for days
+    ('deepseek-chat', 4 * 86400, True),
+])
+def test_expired_cache_is_cut_early(adapter, model, gap, cut):
+    rt, core, arm, seen = adapter
+    host, asked = rt.ctx.get('run.host'), []
+
+    def call(service, timeout):
+        asked.append(service)
+        if isinstance(gap, Exception):
+            raise gap
+        return gap
+
+    host.call = call
+    sess = core.BaseSession()
+    sess.model = model
+    history = ['x' * 2500]  # fits the window of 3 * 1000, well above what a cut keeps
+    arm(sess)
+    core.trim_messages_history(history, sess)
+    # GA cuts above 3 * context_win. An early cut keeps exactly what a normal one does.
+    # The fixture's small floor does not apply to DeepSeek, so more is kept there.
+    window, kept = 833 if cut else 1000, 600 if model else 360
+    assert seen == [window] and core.kept == [pytest.approx(kept / window)]
+    assert (host.events[-1][1]['reason'] == 'idle') is cut
+    assert sess.context_win == 1000 and 'trim_keep_rate' not in vars(sess)
+    # From here on the process itself knows when it last sent a request.
+    arm(sess)
+    core.trim_messages_history(history, sess)
+    assert asked == [NAME] and seen[-1] == 1000
+
+
+def test_gap_inside_a_run_needs_no_host(adapter, monkeypatch):
+    rt, core, arm, seen = adapter
+    asked, clock = [], [time.time()]
+    rt.ctx.get('run.host').call = lambda service, timeout: asked.append(service)
+    monkeypatch.setattr(time, 'time', lambda: clock[0])
+    sess = core.BaseSession()
+    for size, wait, window in [
+        (2000, 0, 1000),    # a cut would free too little, so nobody is asked
+        (2500, 60, 1000),   # still cached
+        (2500, 7200, 833),  # a tool ran for two hours
+        (2500, 60, 1000),
+    ]:
+        clock[0] += wait
+        arm(sess)
+        core.trim_messages_history(['x' * size], sess)
+        assert seen[-1] == window
+    assert not asked
+
+
+def test_host_reports_time_since_the_last_run():
+    from ga_harness.kernel import Runtime
+    from ga_harness.kernel.loader import discover, mount
+    rows, served = [], {}
+
+    def register_rpc(service, handler):
+        served[service] = handler
+        return lambda: served.pop(service)
+
+    rt = Runtime()
+    try:
+        rt.ctx.provide('ga.hooks', object())
+        rt.ctx.provide('plugin.catalog', {})
+        rt.ctx.provide('runs', SimpleNamespace(
+            register_rpc=register_rpc, listing=lambda sid, limit: rows[:limit] if sid == 's' else []))
+        mount(rt, [entry(NAME, show_indicator=False)], discover([ROOT.parent]))
+
+        def ask():
+            return served[NAME](None, SimpleNamespace(session_id='s', run_id='now'))
+
+        rows.append({'id': 'now', 'ended': None})
+        assert ask() is None  # the session's first run
+        rows.append({'id': 'before', 'ended': time.time() - 7200})
+        assert 7199 < ask() < 7260
+        rows[1]['ended'] = None
+        assert ask() is None  # still open, so the cache may be in use
+    finally:
+        rt.dispose()
+    assert not served
 
 
 def test_dynamic_validation():
@@ -695,8 +813,6 @@ def test_dynamic_validation():
     for bad in [dict(max_window=63000), dict(cache_price=True), dict(cache_price=101)]:
         with pytest.raises(ValueError):
             policy.check_rules([dict(rule, **bad)])
-    assert not policy.worth_expanding([(100, 99)] * 3, 100, .8)
-    assert policy.worth_expanding([(100, 0)] * 3, None, .8)
 
 
 def test_default_profile_ships_it_disabled():

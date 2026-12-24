@@ -1,9 +1,9 @@
 name = "ga-adaptive-context"
-version = "0.6.1"
+version = "0.7.0"
 category = "extension"
 entry = "main:apply"
-description = "Beta: adapt GA's history budget and trim keep rate from measured token usage, and show estimates in chat."
-description_zh = "内测：按实测 token 比值、历史压力与工具活动调节窗口和裁剪保留比例，在聊天框显示预算和估算占用。未列出的模型默认按 80K 容量。"
+description = "Beta: pick the history window and trim target with the lowest estimated input cost, from measured token usage and cache hits, and show estimates in chat."
+description_zh = "内测：按实测 token 比值和缓存命中率，选择估算输入花费最低的历史窗口与裁剪保留比例，在聊天框显示预算和估算占用。未列出的模型默认按 80K 容量。"
 inject = ["ga.hooks"]
 provides = []
 
@@ -23,16 +23,6 @@ label_zh = "缓存优先"
 description = "Defer periodic history compression below 85% of the effective budget. Native overflow trimming remains active."
 description_zh = "估算历史占用低于当前窗口的 85% 时，暂缓周期压缩，减少缓存前缀改写。手动和自适应窗口均适用，超限仍强制裁剪。"
 
-[settings.base_percent]
-type = "integer"
-default = 60
-min = 20
-max = 100
-label = "Starting window (%)"
-label_zh = "起始窗口（原窗口的百分比）"
-description = "Start small; grow before a busy turn is trimmed. Automatic windows never go below GA's native default (38K, DeepSeek 80K) or a smaller configured context_win."
-description_zh = "从较小预算起步，历史增长时提前扩窗。自动调节最低不低于 GA 官方默认窗口（38K，DeepSeek 为 80K）；模型自行配置更小的 context_win 时以其为准。"
-
 [settings.default_capacity]
 type = "integer"
 default = 80000
@@ -40,8 +30,8 @@ min = 1000
 max = 2000000
 label = "Default max capacity (tokens)"
 label_zh = "默认最大容量（token）"
-description = "Default context capacity in tokens for models not listed below (default 80000). The window uses up to 75% of capacity."
-description_zh = "未在下方单独配置的模型按此上下文容量（token）计算窗口上限，默认 80000。窗口最多用到容量的 75%，其余留给系统提示、工具定义和输出。"
+description = "Default context capacity in tokens for models not listed below (default 80000). The window uses up to 75% of capacity, and never drops below GA's native default (38K, DeepSeek 80K) or a smaller configured context_win."
+description_zh = "未在下方单独配置的模型按此上下文容量（token）计算窗口上限，默认 80000。窗口最多用到容量的 75%，其余留给系统提示、工具定义和输出；但不低于 GA 官方默认窗口（38K，DeepSeek 为 80K），模型自行配置更小的 context_win 时以其为准。"
 
 [settings.model_limits]
 type = "string"
