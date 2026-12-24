@@ -2,17 +2,20 @@
 import json
 import sys
 import threading
+import time
 from collections import OrderedDict, deque
 from functools import wraps
 from pathlib import Path
 
-from .policy import (Budget, worth_expanding, KEEP_RANGE, MAX_RULES, WINDOW_RANGE, ceiling, check_rules, decide,
-                     keep_rate, learn, match_rule, parse_limits, parse_rules)
+from .policy import (KEEP_RANGE, MAX_RULES, WINDOW_RANGE, ceiling, check_rules, cut_cold, learn,
+                     match_rule, parse_limits, parse_rules, plan)
 
 CAPACITY = 80_000  # Default token capacity assumed for unlisted models.
 CAPACITY_RANGE = (1_000, 2_000_000)
 GA_DEFAULT_WINDOW = 38_000           # llmcore.BaseSession default context_win
 GA_DEFAULT_WINDOW_DEEPSEEK = 80_000  # llmcore default for deepseek models
+CACHE_LIFE = 3_600  # Idle seconds after which most providers have dropped a prompt cache.
+CACHE_LIFE_DEEPSEEK = 3 * 86_400     # DeepSeek keeps it on disk for hours to days.
 
 
 def official_floor(model, original):
@@ -21,13 +24,18 @@ def official_floor(model, original):
     return min(original, default)
 
 
+def cache_life(model):
+    """Idle seconds after which the provider has most likely dropped the prompt cache."""
+    return CACHE_LIFE_DEEPSEEK if "deepseek" in str(model or "").lower() else CACHE_LIFE
+
+
 NAME = "ga-adaptive-context"
 EVENT = "plugin." + NAME + ".budget"
 
 
 def reading(data):
     if not isinstance(data, dict) or data.get("reason") not in (
-            "start", "hold", "pressure", "tools", "quiet", "manual", "economy", "capacity"):
+            "cache", "floor", "limit", "idle", "manual", "capacity"):
         return None
     keys = ("original", "window", "limit", "cost")
     if any(type(data.get(k)) is not int or data[k] < 0 for k in keys):
@@ -115,23 +123,36 @@ def mount_indicator(ctx, config, owner=None):
         routes={("GET", "rules"): rules_get, ("POST", "rules"): rules_post}))
 
 
+def serve_idle(ctx, _=None):
+    """Host side: tell a worker how long its session has gone without a request."""
+    runs = ctx.get("runs")
+
+    def answer(body, call):
+        # A run without an end time is still open and may be keeping the cache warm.
+        ends = [row["ended"] for row in runs.listing(call.session_id, limit=2)
+                if row["id"] != call.run_id]
+        return time.time() - max(ends) if ends and all(ends) else None
+
+    ctx.scope.add(runs.register_rpc(NAME, answer))
+
+
 def apply(ctx, config):
     show = config.get("show_indicator", True) is True
     if ctx.get("run.context") is None:
-        # A web.host dependency on the manifest would exclude us from workers.
-        if show and ctx.has("plugin.catalog"):
+        # Requiring these services in the manifest would exclude us from workers.
+        if ctx.has("plugin.catalog"):
             from ga_harness.kernel import Plugin
-            view = Plugin(NAME + ".ui", lambda sub, _=None: mount_indicator(sub, config, ctx),
-                          inject=["web.host"])
-            ctx.scope.add(ctx.runtime.add(view))
+            parts = [Plugin(NAME + ".idle", serve_idle, inject=["runs"])]
+            if show:
+                parts.append(Plugin(NAME + ".ui", lambda sub, _=None: mount_indicator(sub, config, ctx),
+                                    inject=["web.host"]))
+            for part in parts:
+                ctx.scope.add(ctx.runtime.add(part))
         return
 
-    host = ctx.get("run.host") if show else None
+    host = ctx.get("run.host")
     limits = parse_limits(config.get("model_limits", "{}"))
     rules = parse_rules(config.get("manual_rules", "[]"))
-    percent = config.get("base_percent", 60)
-    if type(percent) is not int or not 20 <= percent <= 100:
-        percent = 60
     default_capacity = config.get("default_capacity", CAPACITY)
     if type(default_capacity) is not int or not CAPACITY_RANGE[0] <= default_capacity <= CAPACITY_RANGE[1]:
         default_capacity = CAPACITY
@@ -139,75 +160,75 @@ def apply(ctx, config):
     local = threading.local()
     installed = None
     active = True
+    sent_at = None  # When this process last sent a request. Every run is a new process.
 
-    def adjust(core, history, sess, key, busy):
+    def idle(since):
+        """Seconds since the session's last request. Unknown is 0, as if still cached."""
+        if since is not None:
+            return time.time() - since
+        try:
+            return float(host.call(NAME, timeout=2.0))
+        except Exception:
+            return 0.0
+
+    def adjust(core, history, sess, key, since):
         original = sess.context_win
         if type(original) is not int or original <= 0:
             return None
         track = getattr(local, "track", None)
         model = getattr(sess, "model", None)
         if not track or track["sess"] is not sess or track["key"] != key or track["model"] != model:
-            local.last = None
-            track = local.track = {"sess": sess, "key": key, "rates": deque(maxlen=5),
-                                   "model": model, "samples": deque(maxlen=5),
-                                   "growth": deque(maxlen=8), "sent": None, "fresh": False}
+            track = local.track = {"sess": sess, "key": key, "model": model, "window": None,
+                                   "rates": deque(maxlen=5), "hits": deque(maxlen=5),
+                                   "sent": None, "fresh": False}
         # The median ignores one reading that leaked in from a parallel session.
         rates = sorted(track["rates"])
         rate = rates[len(rates) // 2] if rates else None
-        limit = ceiling(limits.get(key, default_capacity), original, rate, True)
+        limit = ceiling(limits.get(key, default_capacity), original, rate)
         # Automatic mode never goes below GA's own default window (or a smaller configured one).
         minimum = official_floor(model, original)
         if key not in limits:
             limit = max(limit, minimum)
         # Both native ask paths have appended the new input by this point.
-        cost = sum(core._message_cost(message) for message in history)
-        if track["sent"] is not None and cost > track["sent"]:
-            track["growth"].append(cost - track["sent"])
+        cost = track["cost"] = sum(core._message_cost(message) for message in history)
         # Match the request model first. Old panels saved configuration keys.
         rule = match_rule(rules, model.strip() if isinstance(model, str) else None)
         if rule is None:
             rule = match_rule(rules, key)
-        if rule is not None and "max_window" not in rule:
-            # Manual: the user's fixed window and keep rate. Nothing adapts or is learned.
-            changed = track.get("manual") is not True
-            track["manual"] = True
-            local.last = None
+        manual = track["manual"] = rule is not None and "max_window" not in rule
+        if manual:
+            # The user's fixed window and keep rate. Nothing adapts or is learned.
             window = limit = rule["window"]
             keep, reason = rule["keep"] / 100, "manual"
         else:
-            track["manual"] = False
-            last = getattr(local, "last", None)
-            previous = None
-            if last and last[0] is sess and last[1:3] == (key, original):
-                previous = last[3]
-            floor = rule["window"] if rule else max(min(minimum, limit), original * percent // 100)
+            # The floor decides what a cut keeps. The plan only adds headroom above it.
+            floor = rule["window"] if rule else min(minimum, limit)
             if rule:
                 known = limits.get(model) if isinstance(model, str) and model in limits else limits.get(key)
-                # Start at the requested floor before calibration. Known capacity wins.
+                # Stay at the requested floor until a rate is measured. Known capacity wins.
+                limit = floor if rate is None else rule["max_window"]
                 if known is not None:
-                    safe = ceiling(known, floor, rate or 1.0, True)
-                    limit = min(rule["max_window"], safe, floor if rate is None else safe)
-                else:
-                    limit = floor if rate is None else rule["max_window"]
-            budget = decide(previous, original, limit, percent, cost, busy, floor)
+                    limit = min(limit, ceiling(known, floor, rate or 1.0))
             native = getattr(sess, "trim_keep_rate", 0.6)
             valid = type(native) in (int, float) and 0 < native <= 1
-            growth = list(track["growth"])
-            if rule and limit < floor:
-                budget = Budget(limit, 0, "capacity")
-            elif rule and valid and previous and floor <= previous.window < budget.window:
-                retained = keep_rate(native, previous.window * 3, growth)
-                if not worth_expanding(track["samples"], rule.get("cache_price"), retained):
-                    budget = Budget(previous.window, 0, "economy")
-            local.last = (sess, key, original, budget)
-            window, reason = budget.window, budget.reason
-            changed = previous is None or previous.window != window
-            keep = keep_rate(native, window * 3, growth) if valid else None
-        if debug and changed:
+            best = plan(floor, limit, native if valid else 0.6, track["hits"],
+                        rule.get("cache_price") if rule else None)
+            window, reason = best.window, best.reason
+            keep = best.keep if valid else None  # GA deals with its own invalid rate.
+        changed, track["window"] = track["window"] != window, window
+        # Native history cost uses three units per window unit, not raw tokens.
+        cap, share = window, keep
+        if (not manual and keep is not None and cost <= 3 * window and cut_cold(best, cost)
+                and idle(since) > cache_life(model)):
+            # The cache is gone, so everything sent now costs full price. GA cuts only
+            # above its cap: set that just below the history and keep the same target.
+            cap = (cost - 1) // 3
+            share, reason = keep * window / cap, "idle"
+        if debug and (changed or reason == "idle"):
             print(f"[ga-adaptive-context] original={original} window={window} "
                   f"limit={limit} cost={cost} reason={reason} "
                   f"rate={rate} keep={keep}", file=sys.stderr)
-        if host is not None:
+        if show and host is not None:
             # Usage changes even when the budget holds. Never send history or model keys.
             try:
                 host.emit(EVENT, {
@@ -216,9 +237,10 @@ def apply(ctx, config):
                 })
             except Exception:
                 pass  # An unavailable UI channel must not change the native trim.
-        # Native history cost uses three units per window unit, not raw tokens.
-        defer = config.get("cache_first", True) is True and cost * 100 < window * 3 * 85
-        return window, keep, track, defer
+        # Periodic compression rewrites cached history. Hold it back until the cap is near.
+        defer = (config.get("cache_first", True) is True and reason != "idle"
+                 and cost * 100 < window * 3 * 85)
+        return cap, share, track, defer
 
     def install(core):
         nonlocal installed
@@ -230,18 +252,20 @@ def apply(ctx, config):
 
         @wraps(trim)
         def wrapped(history, sess):
+            nonlocal sent_at
             pending = getattr(local, "pending", None)
             if not active or not pending or pending[0] is not sess:
                 return trim(history, sess)
             local.pending = None
+            since, sent_at = sent_at, time.time()
             # Never retry a native trim: it edits history in place, even on error.
             try:
-                plan = adjust(core, history, sess, *pending[1:])
+                chosen = adjust(core, history, sess, *pending[1:], since)
             except Exception:
-                plan = None
-            if plan is None:
+                chosen = None
+            if chosen is None:
                 return trim(history, sess)
-            window, keep, track, defer = plan
+            window, keep, track, defer = chosen
             # GA holds the session lock throughout this call. Restore before I/O.
             original = sess.context_win
             own = vars(sess)
@@ -272,7 +296,10 @@ def apply(ctx, config):
                         own.pop("trim_keep_rate", None)
             try:
                 # What is about to be sent, to pair with the usage it reports.
-                track["sent"] = sum(core._message_cost(m) for m in history)
+                sent = sum(core._message_cost(m) for m in history)
+                # Only a request that extends the previous one shows the steady hit rate.
+                track["steady"] = track["sent"] is not None and sent >= track["cost"]
+                track["sent"] = sent
                 track["mark"] = getattr(core, "STATS", {}).get("t_start")
                 track["fresh"] = not track.get("manual")
             except Exception:
@@ -291,9 +318,7 @@ def apply(ctx, config):
         if (core is not None and isinstance(sess, getattr(core, "BaseSession", ()))
                 and not isinstance(sess, getattr(core, "MixinSession", ())) and install(core)):
             key = getattr(client, "_gah_key", None)
-            busy = any(isinstance(m, dict) and m.get("tool_results")
-                       for m in (g.get("messages") or ()))
-            local.pending = (sess, key, busy)
+            local.pending = (sess, key)
         return nxt(g)
 
     def after(g, nxt):
@@ -313,10 +338,10 @@ def apply(ctx, config):
                     if rate is not None:
                         track["rates"].append(rate)
                         cached = stats.get("cached")
-                        if type(cached) is int and 0 <= cached <= stats["inp"]:
-                            track["samples"].append((stats["inp"], cached))
-                        else:
-                            track["samples"].clear()
+                        if type(cached) is not int or not 0 <= cached <= stats["inp"]:
+                            track["hits"].clear()
+                        elif track["steady"]:
+                            track["hits"].append(cached / stats["inp"])
             except Exception:
                 pass  # Learning is optional. The ceiling stays where it was.
         return nxt(g)
@@ -324,7 +349,7 @@ def apply(ctx, config):
     def dispose():
         nonlocal active
         active = False
-        local.pending = local.last = local.track = None
+        local.pending = local.track = None
         if installed:
             core, trim, wrapped = installed
             if core.trim_messages_history is wrapped:

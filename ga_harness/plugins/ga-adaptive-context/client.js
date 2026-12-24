@@ -4,13 +4,11 @@
   const t = (cn, en) => zh ? cn : en;
   const title = t('上下文窗口', 'Context window');
   const reasons = {
-    start: t('按起始比例设置', 'Initial budget'),
-    hold: t('用量稳定，保持窗口', 'Steady usage, holding budget'),
-    pressure: t('历史用量较高', 'High history usage'),
-    tools: t('为工具调用预留空间', 'Reserving room for tools'),
-    quiet: t('连续三轮低占用，缩小窗口', 'Reduced after three quiet turns'),
+    cache: t('按缓存价格和命中率选定', 'Set from cache price and hit rate'),
+    floor: t('缓存省得少，使用最小窗口', 'Caching saves little; using the minimum window'),
+    limit: t('已达窗口上限', 'At the window limit'),
+    idle: t('缓存已过期，提前裁剪历史', 'Cache expired; history trimmed early'),
     manual: t('手动规则：固定窗口与保留比例', 'Manual rule: fixed window and keep rate'),
-    economy: t('估算保留历史更贵，暂不扩窗', 'Expansion would cost more; holding budget'),
     capacity: t('容量保护：暂低于设定下限', 'Capacity guard: below requested minimum'),
   };
   const number = new Intl.NumberFormat(zh ? 'zh-CN' : 'en-US');
@@ -204,8 +202,8 @@
         r('div', { className: 'gac-options' },
           toggle('adaptive', t('范围自适应', 'Adaptive range')),
           rule.adaptive && r('span', { className: 'gac-hint' },
-            t('自动调整裁剪保留比例。容量不足时，窗口可能低于下限。',
-              'Retention adjusts automatically. Capacity limits can override the minimum.'))),
+            t('按缓存价格和命中率选窗口，裁剪后约留最小窗口的 60%。容量不足时可低于下限。',
+              'Follows cache price and hit rate. A cut keeps about 60% of the minimum window. Capacity can override the minimum.'))),
         r('div', { className: 'gac-fields' },
           windowField('window', rule.adaptive ? t('最小窗口', 'Minimum window') : t('上下文窗口', 'Context window')),
           rule.adaptive ? windowField('high', t('最大窗口', 'Maximum window')) :
@@ -233,9 +231,9 @@
                 onChange: e => patch(rule.id, { price: e.target.value }) }), '%')),
           r('span', { id: `gac-cost-${rule.id}`, className: 'gac-hint' + (problem.price ? ' gac-bad' : '') },
             problem.price || (rule.economy
-              ? t('按实际价格填写。仅估算未来三轮输入，不含缓存写入费。',
-                  'Use actual rates. Estimates the next three inputs, excluding cache writes.')
-              : t('根据缓存读取价和命中率判断是否扩窗。', 'Use cache rates and hit ratio to decide when to expand.')))));
+              ? t('缓存读取价占输入原价的百分比。越低，窗口越大。',
+                  'Cached input price as a share of the full price. Lower means a larger window.')
+              : t('关闭时按原价的 10% 估算。', 'Assumes 10% of the full price when off.')))));
     };
 
     return r(SettingsPanel, {
@@ -324,8 +322,7 @@
       const { window: win, cost, reason: why } = value;
       const ratio = cost / (3 * win);
       const percent = `${Math.round(ratio * 100)}%`;
-      const capped = win === value.limit && (why === 'pressure' || why === 'tools');
-      const detail = reasons[why] + (capped ? t('，已达上限', ', at limit') : '');
+      const detail = reasons[why];
       ring.style.setProperty('--gac-fill', `${Math.min(1, ratio) * 100}%`);
       button.classList.toggle('gac-full', ratio >= 1);
       size.textContent = short(win);

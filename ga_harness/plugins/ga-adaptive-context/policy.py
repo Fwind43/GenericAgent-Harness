@@ -1,7 +1,8 @@
 """Window policy in GA's own cost units. No GA imports or message storage."""
-from dataclasses import dataclass
 import json
+import math
 import re
+from typing import NamedTuple
 
 
 def parse_limits(raw):
@@ -108,65 +109,51 @@ def learn(tokens, cost):
     return min(1.5, max(0.25, tokens / cost))
 
 
-def ceiling(capacity, original, rate, explicit):
-    """Window ceiling for a model that holds ``capacity`` tokens.
+def ceiling(capacity, original, rate):
+    """Largest window, in GA units, that fits ``capacity`` tokens.
 
     Stays at the native window until a rate is measured. A quarter of the
-    capacity is left for output and estimation error. Only an explicit
-    per-model capacity may go below the native window.
+    capacity is left for output and estimation error.
     """
-    if not capacity or rate is None:
+    if rate is None:
         return original
-    window = max(1, int(capacity * 0.75 / rate) // 3)
-    return window if explicit else max(original, window)
+    return max(1, int(capacity * 0.75 / rate) // 3)
 
 
-def keep_rate(native, cap, growth):
-    """Share of ``cap`` to keep so the next cut is about 12 turns away."""
-    if len(growth) < 3 or cap <= 0:
-        return native
-    step = sorted(growth)[len(growth) // 2]
-    return round(min(0.8, max(0.3, 1 - 12 * step / cap)), 2)
+GROWTH = 11_000  # Cost units one call adds, fitted on recorded sessions.
+READ_PRICE = 10  # Cached input price in percent when a rule does not set one.
 
 
-@dataclass(frozen=True)
-class Budget:
+class Plan(NamedTuple):
     window: int
-    quiet: int = 0
-    reason: str = "start"
+    keep: float  # Share of the window GA keeps when it cuts.
+    reason: str
 
 
-def decide(previous, original, limit, percent, cost, busy, floor=None):
-    """Grow before GA sees a full window. Delay contraction across quiet turns."""
-    base = min(limit, floor or max(1, original * percent // 100))
-    current = min(limit, max(base, previous.window if previous else base))
-    # GA uses 3 cost units per window unit. Leave more headroom for tools.
-    load = 65 if busy else 80
-    need = (cost * 100 + 3 * load - 1) // (3 * load)
-    step = max(1, (original + 4) // 5)
-    if need > current:
-        target = min(limit, max(current + step, need))
-        return Budget(target, 0, "tools" if busy else "pressure")
-    if not busy and current > base and cost * 100 <= current * 3 * 40:
-        quiet = (previous.quiet if previous else 0) + 1
-        if quiet >= 3:
-            # Contraction must never trigger a history cut on its own.
-            return Budget(max(base, need, current - step), 0, "quiet")
-        return Budget(current, quiet, "hold")
-    return Budget(current, 0, "hold" if previous else "start")
+def plan(floor, limit, share, hits=(), price=None):
+    """The window that spends least on input over many calls.
 
-
-def worth_expanding(samples, price, keep):
-    """Approximate relative input costs around the next cut, not a bill.
-
-    A cut replays the retained prefix cold once. Keeping the extra history
-    bills it for three more calls at the observed blended hit/miss price.
-    Common suffix and token conversion cancel. No samples: stay adaptive.
+    A cut keeps ``share`` of the floor window and reads it uncached once.
+    Headroom above that postpones the next cut, but each call then pays the
+    cached price for the extra history. The square root is where the two costs
+    meet. ``hits`` are the shares of earlier requests read back from cache:
+    poor hits make history expensive and pull the window to the floor. Fewer
+    than three readings count as full hits.
     """
-    if price is None or len(samples) < 3:
-        return True
-    hit = sum(cached for _, cached in samples) / sum(total for total, _ in samples)
-    discount = hit * (1 - price / 100)
-    replay = keep * discount
-    extra = 3 * (1 - keep) * (1 - discount)
-    return replay > extra
+    low, high = 3 * min(floor, limit), 3 * limit
+    kept = share * low
+    hit = sum(hits) / len(hits) if len(hits) > 2 else 1
+    saved = min(0.99, hit * (1 - (READ_PRICE if price is None else price) / 100))
+    best = kept + math.sqrt(2 * kept * GROWTH * saved / (1 - saved))
+    window = int(min(high, max(low, best))) // 3
+    reason = ("capacity" if limit < floor else "floor" if best <= low
+              else "limit" if best >= high else "cache")
+    return Plan(window, kept / (3 * window), reason)
+
+
+def cut_cold(plan, cost):
+    """Whether an expired cache makes this the cheapest moment to cut.
+
+    Everything is read uncached anyway, so a cut costs no extra replay.
+    """
+    return cost > 3 * plan.window * (1 + plan.keep) / 2
