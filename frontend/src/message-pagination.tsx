@@ -52,7 +52,14 @@ export function useMessageWindow(
     }
     if (!hasLoaded) low = tail;
   }
-  const visible = useMemo(() => visibleIndices(messages, low, hidden), [messages, low, hidden]);
+  // Every streamed token replaces `messages`. Keep the same array while the rows are unchanged,
+  // so the scroll and resize observers below are not torn down and rebuilt per token.
+  const visibleRef = useRef<number[]>([]);
+  const visible = useMemo(() => {
+    const next = visibleIndices(messages, low, hidden), prev = visibleRef.current;
+    if (next.length === prev.length && next.every((value, i) => value === prev[i])) return prev;
+    return visibleRef.current = next;
+  }, [messages, low, hidden]);
   const small = visible.length <= WINDOW;
   let vStart = 0;
   if (!small) {

@@ -55,12 +55,36 @@
     return run;
   }
 
+  // The session list comes in full or as the rows changed after a revision, in any order, like in
+  // frontend/src/rows.ts. Returns the list if it is newer than the one held here.
+  let sessionList = [], listEpoch = '', listRev = 0;
+  function takeSessions(snap) {
+    const patch = snap.sessions_patch, token = patch ? patch.rev : snap.sessions_rev;
+    if (!token) return snap.sessions;
+    const cut = token.lastIndexOf('-'), epoch = token.slice(0, cut), rev = Number(token.slice(cut + 1));
+    if (epoch === listEpoch && rev <= listRev) return null;
+    let next = snap.sessions;
+    if (patch) {
+      const replaced = new Set([...patch.gone, ...patch.rows.map(([, s]) => s.id)]);
+      next = sessionList.filter((s) => !replaced.has(s.id));
+      for (const [at, s] of patch.rows) next.splice(at, 0, s);
+      if (epoch !== listEpoch || patch.since > listRev || next.length !== patch.total) {
+        listEpoch = '';  // the reply then carries the full list
+        refreshSoon(0);
+        return null;
+      }
+    }
+    sessionList = next; listEpoch = epoch; listRev = rev;
+    return next;
+  }
+
   function onSnapshot(snap) {
     if (!snap || typeof snap !== 'object') return;
     if ('session_id' in snap) currentSession = snap.session_id;
-    if (Array.isArray(snap.sessions)) {
+    const list = takeSessions(snap);
+    if (Array.isArray(list)) {
       sessions.clear();
-      for (const s of snap.sessions) if (s && s.id) sessions.set(s.id, s);
+      for (const s of list) if (s && s.id) sessions.set(s.id, s);
       let dropped = false;
       for (const sid of waiting.keys()) if (!sessions.has(sid)) { waiting.delete(sid); dropped = true; }
       if (dropped) saveWaiting();
@@ -87,6 +111,7 @@
       try {
         // Keep following the main window's active chat instead of snapping back to meta['current'].
         const headers = currentSession && sessions.has(currentSession) ? { 'X-GAH-Session': currentSession } : {};
+        headers['X-GAH-Rows'] = listEpoch ? `${listEpoch}-${listRev}` : '1';
         const res = await fetch('/api/state', { cache: 'no-store', headers });
         if (res.ok) onSnapshot(await res.json());
       } catch { /* backend restarting */ }
@@ -124,7 +149,7 @@
   }
 
   function connect() {
-    const es = new EventSource('/api/events?no_deltas=1');
+    const es = new EventSource('/api/events?no_deltas=1&rows=1');
     es.addEventListener('snapshot', (e) => onSnapshot(parse(e.data)));
     es.addEventListener('session.selected', (e) => onSnapshot(parse(e.data)));
     for (const kind of ['run.started', 'run.cancelling', 'run.finished']) {
@@ -289,7 +314,7 @@
     const covered = mainFocused && list.every((i) => i.kind === 'unread' || i.sid === currentSession);
     const busy = list.length > 0 && !covered;
     const show = busy || pinned;
-    root.replaceChildren();
+    const next = document.createDocumentFragment();
     root.hidden = !show;
     if (show) {
       const shown = busy ? list : [];
@@ -297,20 +322,33 @@
       root.classList.toggle('expanded', expanded);
       root.classList.toggle('idle', !shown.length);
       if (!shown.length) {
-        root.appendChild(row({ kind: 'idle' }, true, null));
+        next.appendChild(row({ kind: 'idle' }, true, null));
       } else if (expanded) {
-        for (const item of shown.slice(0, MAX_ROWS)) root.appendChild(row(item, false, null));
-        if (shown.length > MAX_ROWS) root.appendChild(el('div', 'overflow', T(`\u8fd8\u6709 ${shown.length - MAX_ROWS} \u4e2a\u4f1a\u8bdd`, `${shown.length - MAX_ROWS} more`)));
+        for (const item of shown.slice(0, MAX_ROWS)) next.appendChild(row(item, false, null));
+        if (shown.length > MAX_ROWS) next.appendChild(el('div', 'overflow', T(`\u8fd8\u6709 ${shown.length - MAX_ROWS} \u4e2a\u4f1a\u8bdd`, `${shown.length - MAX_ROWS} more`)));
       } else {
         // Collapsed: the top row plus counters for everything else.
         const rest = shown.slice(1);
         const running = rest.filter((i) => i.kind === 'run' && ACTIVE.has(i.run.status)).length;
         const unread = rest.filter((i) => i.kind === 'unread').length;
         const waits = rest.filter((i) => i.kind === 'waiting').length;
-        root.appendChild(row(shown[0], true, { waiting: waits, running, unread }));
+        next.appendChild(row(shown[0], true, { waiting: waits, running, unread }));
       }
     }
+    put(next);
     layout(show);
+  }
+
+  // Several chats at work mean many updates a second, most of which change nothing shown here:
+  // leave the rows that would come out the same alone.
+  function put(next) {
+    const rows = [...next.childNodes];
+    rows.forEach((node, i) => {
+      const old = root.childNodes[i];
+      if (!old) root.appendChild(node);
+      else if (!old.isEqualNode(node)) old.replaceWith(node);
+    });
+    while (root.childNodes.length > rows.length) root.lastChild.remove();
   }
 
   function layout(show) {

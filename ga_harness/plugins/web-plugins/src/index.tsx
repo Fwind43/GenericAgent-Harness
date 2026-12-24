@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
-import { type PluginAPI, type PluginCatalog, type PluginInfo, useHost, T, SettingsPanel, useOperation, matches, confirmDialog, defineReact } from '@gah/sdk';
+import { type PluginAPI, type PluginCatalog, type PluginInfo, useHostMeta, T, SettingsPanel, useOperation, matches, confirmDialog, defineReact } from '@gah/sdk';
 import { PluginDetails, type PluginChange } from './PluginDetails';
 import { ImportPlugin, type ImportResult } from './ImportPlugin';
 import { Market } from './Market';
 import { categories, categoryOf, descriptionOf, filters, inFilter, inSource, PluginTags, sources, stateLabel, Switch } from './helpers';
 
 export function PluginManager({ api }: { api: PluginAPI }) {
-  const { state, changing } = useHost();
+  const { state, changing } = useHostMeta();
   // Without parallel runs a running task locks plugins that are not run_safe (the server enforces
   // the same rule). With parallel runs the server does not lock, so neither does this panel.
   const { busy, working, run } = useOperation(api, true);

@@ -1411,3 +1411,41 @@ def test_fyi_between_employees_still_wakes_the_teammate(env):
     assert "fyi" not in sent
     ben = runs["ben"]["session_id"]
     assert _wait_until(lambda: sum(r["session_id"] == ben for r in env.runs.started) == 2, timeout=5.0)
+
+
+def test_late_finish_of_previous_run_does_not_cancel_the_next_wake(env, monkeypatch):
+    """The store can show a run as done before its run.finished hook reaches the swarm."""
+    rpc, boss_id = env.rpc, env.boss_id
+    env.ctx.get("swarm.mode").toggle(boss_id, True)
+    rpc({"op": "hire", "session_id": boss_id, "name": "worker", "role": "Worker", "sop": "Work"})
+    rpc({"op": "send", "session_id": boss_id, "to": "worker", "message": "first job"})
+    assert _wait_until(lambda: len(env.runs.started) == 1)
+    first = env.runs.started[0]
+
+    entered, release = threading.Event(), threading.Event()
+    real_start = env.runs.start
+
+    def slow_start(*args, **kwargs):
+        entered.set()
+        assert release.wait(10)
+        return real_start(*args, **kwargs)
+
+    monkeypatch.setattr(env.runs, "start", slow_start)
+    try:
+        rpc({"op": "send", "session_id": boss_id, "to": "worker", "message": "second job"})
+        # The record is final, but the hook has not fired yet: the reconciler settles it first.
+        with env.runs._lock:
+            env.runs.records[first["id"]]["status"] = "done"
+            env.runs.active.pop(first["session_id"], None)
+        assert entered.wait(10)
+        env.ctx.emit("run.finished", {"session_id": first["session_id"], "run_id": first["id"],
+                                      "run": dict(env.runs.records[first["id"]])})
+    finally:
+        release.set()
+
+    assert _wait_until(lambda: len(env.runs.started) == 2)
+    time.sleep(0.3)
+    second = env.runs.started[1]
+    assert "second job" in second["text"]
+    assert env.runs.cancelled == []
+    assert env.runs.get(second["id"])["status"] == "running"

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { type PluginAPI, useHost, T, SettingsPanel, useOperation, confirmDialog, defineReact, QrCode, copyText } from '@gah/sdk';
+import { type PluginAPI, useHostMeta, T, SettingsPanel, useOperation, confirmDialog, defineReact, QrCode, copyText } from '@gah/sdk';
 
 // LAN access panel backed by main.py (TCP forwarder on a LAN IPv4, private peers only).
 const ANY = '0.0.0.0';
@@ -11,7 +11,7 @@ type Status = {
 };
 
 export function LanPanel({ api }: { api: PluginAPI }) {
-  const { changing } = useHost();
+  const { changing } = useHostMeta();
   const { working, run } = useOperation(api, true);
   const [data, setData] = useState<Status | null>(null);
   const [error, setError] = useState('');

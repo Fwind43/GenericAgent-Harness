@@ -253,6 +253,7 @@ html[data-theme="dark"] .gah-sw-head-group {
 
 /* Status dot */
 .gah-sw-dot {
+  position: relative;
   width: 7px;
   height: 7px;
   border-radius: 50%;
@@ -264,6 +265,15 @@ html[data-theme="dark"] .gah-sw-head-group {
 .gah-sw-dot.starting {
   background: var(--sw-ok-bar);
   opacity: 1;
+}
+/* The halo animates on a layer of its own. Animating box-shadow on the dot repainted the page at
+   every display refresh for as long as a member was running. */
+.gah-sw-dot.running::after,
+.gah-sw-dot.starting::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
   box-shadow: 0 0 0 3px var(--sw-ok-bg);
   animation: gah-sw-pulse 2s ease-in-out infinite;
 }
@@ -272,11 +282,11 @@ html[data-theme="dark"] .gah-sw-head-group {
 .gah-sw-dot.paused { background: var(--sw-warn-bar); opacity: 0.85; }
 .gah-sw-dot.error { background: var(--danger); opacity: 1; }
 @keyframes gah-sw-pulse {
-  0%, 100% { box-shadow: 0 0 0 2px var(--sw-ok-bg); }
-  50% { box-shadow: 0 0 0 5px transparent; }
+  0%, 100% { transform: scale(0.85); opacity: 1; }
+  50% { transform: scale(1.3); opacity: 0; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .gah-sw-dot.running, .gah-sw-dot.starting { animation: none; }
+  .gah-sw-dot.running::after, .gah-sw-dot.starting::after { animation: none; }
 }
 
 /* Pending question tray (compact, collapsible, unified with main composer) */
@@ -1067,6 +1077,8 @@ html[data-theme="dark"] .gah-sw-avatar.tone-p4 { color: #fb7185; }
   opacity: 1;
 }
 .gah-sw-avatar-wrap .gah-sw-dot.idle { background: var(--border); }
+/* This dot has a border; start the halo outside it. */
+.gah-sw-avatar-wrap .gah-sw-dot::after { inset: -1.5px; }
 .gah-sw-member-name {
   font-size: 13.5px;
   font-weight: 600;

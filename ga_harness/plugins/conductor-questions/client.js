@@ -1,5 +1,7 @@
 (function(jsxRuntime, react, sdk) {
   "use strict";
+  GAH.useHostMeta ?? (GAH.useHostMeta = GAH.useHost);
+  GAH.useHostSelector ?? (GAH.useHostSelector = (select) => select(GAH.useHost()));
   const statuses = ["pending", "answered", "resolved"];
   const limit = 12;
   const maxAnswer = 4e3;
@@ -53,7 +55,7 @@
   function QuestionCenter({ api, summary, parent }) {
     var _a;
     const replies = useReplies(api);
-    const { state, switchingSession, changing } = sdk.useHost();
+    const { state, switchingSession, changing } = sdk.useHostMeta();
     const { busy, run } = sdk.useOperation(api, !!state.parallel_runs);
     const [target, setTarget] = react.useState();
     const page = sdk.pages.current(sdk.usePages());
@@ -395,7 +397,7 @@
   }
   function QuestionsPlugin({ api }) {
     var _a, _b;
-    const { state } = sdk.useHost();
+    const { state } = sdk.useHostMeta();
     const { conductor, "conductor-questions": questions } = state;
     const summary = questions == null ? void 0 : questions.question_summary;
     if (!summary) return null;

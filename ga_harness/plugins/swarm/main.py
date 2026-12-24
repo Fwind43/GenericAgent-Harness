@@ -46,7 +46,7 @@ MAX_DELIVERED_IDS = 500
 INBOX_BATCH = 10
 SEND_BATCH_SECONDS = 0.002
 FYI_HOLD_SECONDS = 600  # longest an FYI-only boss inbox waits while the team works
-SNAPSHOT_INTERVAL = 0.1
+SNAPSHOT_INTERVAL = 0.3
 SNAPSHOT_MESSAGES = 120
 THREAD_STATUSES = ("todo", "in_progress", "blocked", "done")
 RECOVERY_DELAYS = (5, 15, 60)
@@ -2780,9 +2780,14 @@ def apply(ctx, config):
                 with lock:
                     team, actor, tid, slot = _locate(sid)
                     if team is not None and slot is not None:
-                        if not slot.get("run_id") or slot.get("run_id") == rid:
+                        current = slot.get("run_id")
+                        # Without a run id, an outstanding assignment has not started yet, so this
+                        # is a late finish of an earlier run and must not consume the new work.
+                        if current == rid or (not current and not slot.get("assignment")):
                             _settle(team, actor, tid, slot, rec)
                             settled = True
+                        elif not current:
+                            wake.set()
             if settled:
                 _publish()
                 wake.set()

@@ -35,6 +35,9 @@
 @media (hover:hover){.gah-group-head:not(:hover):not(:focus-within) .gah-group-add:not(.gah-project-pin.on){display:none}.gah-group-head:hover .gah-group-count,.gah-group-head:focus-within .gah-group-count{display:none}}
 .gah-sess-open{display:flex;align-items:center;gap:8px}
 .gah-sess-title{flex:1;min-width:0}
+/* Wide screens lay the details out inline; the host turns this into a second line on phones. */
+.gah-sess-meta{display:contents}
+.gah-group-menu,.gah-group-pinned{display:none}
 /* Running: a small spinner ring, deliberately a different shape from the unread dot. */
 .gah-sess-status{flex:none;box-sizing:border-box;width:12px;height:12px;margin:0 3px 0 2px;border-radius:50%;
   border:1.5px solid rgba(47,128,237,.22);border-color:color-mix(in srgb,var(--accent,#2f80ed) 22%,transparent);
@@ -126,6 +129,8 @@
 .gah-sess-dots{font-size:16px;line-height:1;letter-spacing:0}
 .gah-sess-more-btn.on{color:var(--text);background:var(--hover)}
 .gah-sess-row-menu{min-width:160px}
+/* The host outlines every danger button; a menu item stays flat. */
+.gah-sess-menu .gah-sess-menu-item.danger{border:0!important}
 .gah-sess-row-menu .gah-sess-menu-item{display:flex;align-items:center;gap:8px}
 .gah-sess-row-menu .gah-sess-menu-item .gah-ico{width:15px;height:15px;color:var(--muted)}
 .gah-sess-menu-item.danger,.gah-sess-menu-item.danger .gah-ico{color:var(--danger,#d93025)}

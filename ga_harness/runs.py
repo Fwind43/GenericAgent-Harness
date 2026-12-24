@@ -179,6 +179,10 @@ class Runs:
                     seq INTEGER NOT NULL DEFAULT 0)""")
                 db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS run_session_active
                     ON runs(session_id) WHERE status IN ('running','cancelling')""")
+                # The run list is part of every state snapshot. Without these, each one scans and
+                # sorts every run ever made while holding the lock that run events also need.
+                db.execute("CREATE INDEX IF NOT EXISTS run_created ON runs(created)")
+                db.execute("CREATE INDEX IF NOT EXISTS run_session_created ON runs(session_id,created)")
                 db.execute("""CREATE TABLE IF NOT EXISTS run_events (
                     run_id TEXT NOT NULL, seq INTEGER NOT NULL,
                     kind TEXT NOT NULL, data TEXT NOT NULL, created REAL NOT NULL,

@@ -1,5 +1,7 @@
 (function(jsxRuntime, react, sdk) {
   "use strict";
+  GAH.useHostMeta ?? (GAH.useHostMeta = GAH.useHost);
+  GAH.useHostSelector ?? (GAH.useHostSelector = (select) => select(GAH.useHost()));
   function QueueList({ api }) {
     var _a, _b, _c, _d;
     const [outgoing, setOutgoing] = react.useState([]);
@@ -31,7 +33,7 @@
       await api.post("add", { session_id: state2.session_id, text, attachments: attachments.length ? attachments : void 0 });
       return true;
     }, { attachments: true }), [api]);
-    const { state } = sdk.useHost();
+    const { state } = sdk.useHostMeta();
     const [pending, setPending] = react.useState("");
     const sid = state.session_id;
     const conductor = !!sid && !!((_b = (_a = state.conductor) == null ? void 0 : _a.enabled) == null ? void 0 : _b.includes(sid));

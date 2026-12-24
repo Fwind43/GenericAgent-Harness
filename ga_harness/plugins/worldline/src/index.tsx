@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { useHost, T, defineReact, host, type PluginAPI } from '@gah/sdk';
+import { useHostMeta, useHostSelector, T, defineReact, host, type Message, type PluginAPI } from '@gah/sdk';
 
 type Variant = { order?: (number | null)[]; branches: number[]; count: number; current: number };
 type Variants = Record<string, Variant>;
@@ -167,8 +167,13 @@ function textOf(message: unknown) {
   return typeof content === 'string' ? content : '';
 }
 
+/** Same roles and user texts: streamed assistant text does not change where bars and branches go. */
+const sameRows = (a: readonly Message[], b: readonly Message[]) => a === b || (a.length === b.length && a.every((m, i) =>
+  m === b[i] || (m?.role === b[i]?.role && (m?.role !== 'user' || textOf(m) === textOf(b[i])))));
+
 function Worldline({ api }: { api: PluginAPI }) {
-  const { state } = useHost();
+  const { state } = useHostMeta();
+  const messages = useHostSelector(s => s.state.messages, sameRows);
   const variants = ((state as unknown as { worldline?: Variants }).worldline || {});
   const conducting = !!state.session_id
     && !!(state as unknown as { conductor?: { enabled?: string[] } }).conductor?.enabled?.includes(state.session_id);
@@ -176,8 +181,8 @@ function Worldline({ api }: { api: PluginAPI }) {
     state.session_id || '',
     conducting ? 'c' : '',
     state.running ? '1' : '0',
-    state.messages.length,
-    state.messages.map((m, i) => m?.role === 'user' ? `${i}:u:${textOf(m)}` : `${i}:${m?.role || ''}`).join('\u0001'),
+    messages.length,
+    messages.map((m, i) => m?.role === 'user' ? `${i}:u:${textOf(m)}` : `${i}:${m?.role || ''}`).join('\u0001'),
     JSON.stringify(variants),
   ].join('\u0002');
   useEffect(() => {
@@ -189,18 +194,18 @@ function Worldline({ api }: { api: PluginAPI }) {
       // The host only renders the latest window of messages, so DOM position != message index.
       const busy = state.running || pending.has(sid);
       const nodes = thread.querySelectorAll<HTMLElement>(':scope > .msg, :scope > .gah-history-row > .msg');
-      const offset = Math.max(0, state.messages.length - nodes.length); // Older hosts without row indices.
+      const offset = Math.max(0, messages.length - nodes.length); // Older hosts without row indices.
       let lastUser = -1, previous = -1;
       nodes.forEach((node, position) => {
         const index = Number(node.parentElement?.dataset.messageIndex ?? offset + position);
         // The turn can start before the window or in a hidden wake-up between rows.
         for (let i = index - 1; i > previous; i--) {
-          if (state.messages[i]?.role === 'user') { lastUser = i; break; }
+          if (messages[i]?.role === 'user') { lastUser = i; break; }
         }
         previous = index;
         node.querySelector(':scope > .gah-wl-bar')?.remove();
         node.querySelector('.gah-wl-branch')?.remove();
-        const message = state.messages[index];
+        const message = messages[index];
         const mine = !!editing && editing.sid === sid && editing.index === index && message?.role === 'user';
         const open = node.querySelector(':scope > .gah-wl-edit') as (HTMLElement & { gahSync?: (running: boolean) => void }) | null;
         if (conducting) {

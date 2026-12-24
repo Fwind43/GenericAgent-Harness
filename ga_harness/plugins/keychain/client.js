@@ -1,5 +1,7 @@
 (function(jsxRuntime, react, sdk) {
   "use strict";
+  GAH.useHostMeta ?? (GAH.useHostMeta = GAH.useHost);
+  GAH.useHostSelector ?? (GAH.useHostSelector = (select) => select(GAH.useHost()));
   const NAME_RE = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
   const SEARCH_MIN = 6;
   function RowMenu({ disabled, onRename, onDelete }) {

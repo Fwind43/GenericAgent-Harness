@@ -1,6 +1,7 @@
 import { useRef, useSyncExternalStore } from 'react';
 import { clientId, isServerSnapshot, markServerSnapshot, request, setViewing, viewing } from './api';
 import { T, errorText } from './i18n';
+import { expandRows, onRows, rowsToken } from './rows';
 import type { HostSnapshot, HostState, Message, NoticeAction, Session, Turn, Usage, WebManifest, RunEvent } from './types';
 
 /** Branch changes can reuse an absolute index and even the same clipped preview. */
@@ -139,6 +140,11 @@ export class HostStore {
     this.update({ state });
     if (this.source && this.isPageFocused()) this.markCurrentRead();
   };
+  private setRows = (sessions: Session[]) => {
+    const { state } = this.snapshot;
+    // Batched, so a snapshot bringing new rows still renders once.
+    if (sessions !== state.sessions) this.update({ state: { ...state, sessions } }, true);
+  };
   private isPageFocused(): boolean {
     if (typeof document === 'undefined' || document.visibilityState === 'hidden') return false;
     return typeof document.hasFocus === 'function' ? document.hasFocus() : false;
@@ -148,10 +154,7 @@ export class HostStore {
     this.pendingRead.delete(sid);
     this.readFlight = sid;
     request<HostState>('/api/sessions', { action: 'read', id: sid }).then(next => {
-      if (Array.isArray(next?.sessions)) {
-        const cur = this.snapshot.state;
-        this.update({ state: { ...cur, sessions: next.sessions } });
-      }
+      if (Array.isArray(next?.sessions)) this.setRows(next.sessions);
     }, () => {}).finally(() => {
       if (this.readFlight === sid) this.readFlight = undefined;
       if (this.isPageFocused()) this.markCurrentRead();
@@ -330,19 +333,21 @@ export class HostStore {
       if (Date.now() - seen > STALE_MS) fail();
       else if (this.snapshot.state.running && Date.now() - seen > 20000) this.refresh().catch(() => {});
     }, 10000);
+    onRows(this.setRows, () => this.queueRefresh());
     const open = () => {
       if (stopped || unauthorized) return;
       const query = new URLSearchParams();
       if (this.lastId) query.set('last', this.lastId);
       if (viewing()) query.set('gah_view', viewing());
       query.set('cid', clientId());
+      query.set('rows', rowsToken());
       const es = this.source = new EventSource(`/api/events?${query}`);
       seen = Date.now();
       const alive = () => { if (this.source === es) seen = Date.now(); };
       const listen = <D,>(name: string, fn: (data: D) => void) => es.addEventListener(name, event => {
         alive();
         if ((event as MessageEvent).lastEventId) this.lastId = (event as MessageEvent).lastEventId;
-        try { fn(JSON.parse((event as MessageEvent<string>).data) as D); }
+        try { const data = JSON.parse((event as MessageEvent<string>).data) as D; expandRows(data); fn(data); }
         catch (e) { console.error(`[gah ${name}]`, e); this.notice(T('同步数据失败，请刷新页面。', 'Unable to sync data. Please reload.')); }
       });
       es.addEventListener('ping', alive);
@@ -377,14 +382,12 @@ export class HostStore {
         if (data._snapshot_id && this.acceptedSnapshots.has(data._snapshot_id)) return;
         const state = this.snapshot.state;
         if (state.parallel_runs) {
-          if (Array.isArray(data.sessions)) this.update({ state: { ...state, sessions: data.sessions } });
+          if (Array.isArray(data.sessions)) this.setRows(data.sessions);
           return;
         }
         if (data.session_id && data.session_id !== state.session_id && this.snapshot.switchingSession?.id !== data.session_id) {
           this.queueRefresh();
-        } else if (Array.isArray(data.sessions)) {
-          this.update({ state: { ...state, sessions: data.sessions } });
-        }
+        } else if (Array.isArray(data.sessions)) this.setRows(data.sessions);
       });
       for (const kind of ['run.started', 'run.event', 'run.cancelling', 'run.finished']) listen<RunEvent>(kind, event => this.acceptRun(kind, event));
       listen<WebManifest[]>('web.plugins', list => this.setState({ ...this.snapshot.state, web_plugins: list }));
@@ -524,6 +527,19 @@ export class HostStore {
 }
 export const host = new HostStore();
 export const useHost = () => useSyncExternalStore(host.subscribe, host.getSnapshot, host.getSnapshot);
+/** The host snapshot without the transcript. */
+// Key remapping, not Omit: HostState has an index signature and Omit would drop its named fields.
+type WithoutTranscript<T> = { [K in keyof T as K extends 'messages' | 'history_stats' ? never : K]: T[K] };
+export type HostMeta = Omit<HostSnapshot, 'state'> & { state: WithoutTranscript<HostState> };
+const sameExcept = (a: object, b: object, skip: readonly string[]) => {
+  const x = a as Record<string, unknown>, y = b as Record<string, unknown>;
+  return [...new Set([...Object.keys(x), ...Object.keys(y)])].every(key => skip.includes(key) || Object.is(x[key], y[key]));
+};
+const sameMeta = (a: HostMeta, b: HostMeta) => a === b
+  || (sameExcept(a, b, ['state']) && (a.state === b.state || sameExcept(a.state, b.state, ['messages', 'history_stats'])));
+const readMeta = (snapshot: HostSnapshot): HostMeta => snapshot;
+/** Like useHost, but streamed reply text alone does not re-render the caller. */
+export const useHostMeta = () => useHostSelector(readMeta, sameMeta);
 export function useHostSelector<T>(
   selector: (snapshot: HostSnapshot) => T,
   equals: (a: T, b: T) => boolean = Object.is,

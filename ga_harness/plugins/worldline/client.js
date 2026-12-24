@@ -1,6 +1,8 @@
 (function(react, sdk) {
   "use strict";
   var _a;
+  GAH.useHostMeta ?? (GAH.useHostMeta = GAH.useHost);
+  GAH.useHostSelector ?? (GAH.useHostSelector = (select) => select(GAH.useHost()));
   const MARK = "gah-wl";
   function button(label, title, onClick, disabled = false) {
     const b = document.createElement("button");
@@ -183,17 +185,22 @@
     const content = typeof (m == null ? void 0 : m.text) === "string" ? m.text : m == null ? void 0 : m.content;
     return typeof content === "string" ? content : "";
   }
+  const sameRows = (a, b) => a === b || a.length === b.length && a.every((m, i) => {
+    var _a2;
+    return m === b[i] || (m == null ? void 0 : m.role) === ((_a2 = b[i]) == null ? void 0 : _a2.role) && ((m == null ? void 0 : m.role) !== "user" || textOf(m) === textOf(b[i]));
+  });
   function Worldline({ api }) {
     var _a2, _b;
-    const { state } = sdk.useHost();
+    const { state } = sdk.useHostMeta();
+    const messages = sdk.useHostSelector((s) => s.state.messages, sameRows);
     const variants = state.worldline || {};
     const conducting = !!state.session_id && !!((_b = (_a2 = state.conductor) == null ? void 0 : _a2.enabled) == null ? void 0 : _b.includes(state.session_id));
     const wlKey = [
       state.session_id || "",
       conducting ? "c" : "",
       state.running ? "1" : "0",
-      state.messages.length,
-      state.messages.map((m, i) => (m == null ? void 0 : m.role) === "user" ? `${i}:u:${textOf(m)}` : `${i}:${(m == null ? void 0 : m.role) || ""}`).join(""),
+      messages.length,
+      messages.map((m, i) => (m == null ? void 0 : m.role) === "user" ? `${i}:u:${textOf(m)}` : `${i}:${(m == null ? void 0 : m.role) || ""}`).join(""),
       JSON.stringify(variants)
     ].join("");
     react.useEffect(() => {
@@ -204,13 +211,13 @@
         observer.disconnect();
         const busy = state.running || pending.has(sid);
         const nodes = thread.querySelectorAll(":scope > .msg, :scope > .gah-history-row > .msg");
-        const offset = Math.max(0, state.messages.length - nodes.length);
+        const offset = Math.max(0, messages.length - nodes.length);
         let lastUser = -1, previous = -1;
         nodes.forEach((node, position) => {
           var _a3, _b2, _c, _d, _e;
           const index = Number(((_a3 = node.parentElement) == null ? void 0 : _a3.dataset.messageIndex) ?? offset + position);
           for (let i = index - 1; i > previous; i--) {
-            if (((_b2 = state.messages[i]) == null ? void 0 : _b2.role) === "user") {
+            if (((_b2 = messages[i]) == null ? void 0 : _b2.role) === "user") {
               lastUser = i;
               break;
             }
@@ -218,7 +225,7 @@
           previous = index;
           (_c = node.querySelector(":scope > .gah-wl-bar")) == null ? void 0 : _c.remove();
           (_d = node.querySelector(".gah-wl-branch")) == null ? void 0 : _d.remove();
-          const message = state.messages[index];
+          const message = messages[index];
           const mine = !!editing && editing.sid === sid && editing.index === index && (message == null ? void 0 : message.role) === "user";
           const open = node.querySelector(":scope > .gah-wl-edit");
           if (conducting) {

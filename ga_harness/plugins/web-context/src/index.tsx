@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { type PluginAPI, ViewPanel, T, errorText, defineReact, useHost } from '@gah/sdk';
+import { type PluginAPI, ViewPanel, T, errorText, defineReact, useHostMeta } from '@gah/sdk';
 
 // Context view: the saved LLM context of the current chat -- raw messages split into
 // blocks, working memory and GA history summary -- from GET /api/p/web-context/?sid=ID.
@@ -55,7 +55,7 @@ function BlockRow({ block }: { block: Block }) {
 }
 
 function Context({ api }: { api: PluginAPI }) {
-  const { state } = useHost();
+  const { state } = useHostMeta();
   const sid = state.session_id || '';
   const running = !!state.running;
   const [data, setData] = useState<Ctx | null>(null);

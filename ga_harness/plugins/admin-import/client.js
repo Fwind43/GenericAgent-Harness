@@ -1,8 +1,10 @@
 var GAHPlugin_admin_import = (function(exports, jsxRuntime, react, sdk) {
   "use strict";
+  GAH.useHostMeta ?? (GAH.useHostMeta = GAH.useHost);
+  GAH.useHostSelector ?? (GAH.useHostSelector = (select) => select(GAH.useHost()));
   const when = (t) => t ? new Date(t * 1e3).toLocaleString() : "";
   function ImportPanel({ api }) {
-    const { changing } = sdk.useHost();
+    const { changing } = sdk.useHostMeta();
     const { working, run } = sdk.useOperation(api, true);
     const [path, setPath] = react.useState("");
     const [scan, setScan] = react.useState(null);

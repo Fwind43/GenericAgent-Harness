@@ -6,7 +6,8 @@ import type * as JsxRuntimeNS from 'react/jsx-runtime';
 import { plugins } from './plugin-runtime';
 import type { BrowserSDK, PluginSetup, ReactPlugin } from './sdk';
 
-export { host, useHost } from './store';
+export { host, useHost, useHostMeta, useHostSelector } from './store';
+export type { HostMeta } from './store';
 export { useMessageWindow, type MessageWindowPosition } from './message-pagination';
 export { useDraftSessions } from './draft-index';
 export { views, useViews, CHAT_VIEW } from './views';

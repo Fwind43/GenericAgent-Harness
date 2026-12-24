@@ -1,5 +1,7 @@
 var GAHPlugin_web_plugins = (function(exports, jsxRuntime, react, sdk) {
   "use strict";
+  GAH.useHostMeta ?? (GAH.useHostMeta = GAH.useHost);
+  GAH.useHostSelector ?? (GAH.useHostSelector = (select) => select(GAH.useHost()));
   const categories = [
     ["core", sdk.T("核心", "Core")],
     ["extension", sdk.T("GA 扩展", "GA extensions")],
@@ -427,7 +429,7 @@ var GAHPlugin_web_plugins = (function(exports, jsxRuntime, react, sdk) {
     ] });
   }
   function PluginManager({ api }) {
-    const { state, changing } = sdk.useHost();
+    const { state, changing } = sdk.useHostMeta();
     const { busy, working, run } = sdk.useOperation(api, true);
     const runLock = !!state.running && !state.parallel_runs;
     const lockedByRun = (plugin) => runLock && !plugin.run_safe;

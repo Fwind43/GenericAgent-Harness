@@ -1,7 +1,7 @@
 import { createRef, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import {
-  CHAT_VIEW, ProcessLog, T, ViewPanel, confirmDialog, defineReact, errorText, host, pages, useHost, useMessageWindow, useViews, views,
-  type HostState, type Message, type MessageWindowPosition, type PluginAPI,
+  CHAT_VIEW, ProcessLog, T, ViewPanel, confirmDialog, defineReact, errorText, host, pages, useHostMeta, useHostSelector, useMessageWindow, useViews, views,
+  type HostMeta, type HostState, type Message, type MessageWindowPosition, type PluginAPI,
 } from '@gah/sdk';
 
 type ThreadSlot = {
@@ -381,7 +381,7 @@ function renderSystemText(text: string) {
 }
 
 function useSwarm(api: PluginAPI) {
-  const { state } = useHost();
+  const { state } = useHostMeta();
   const [busy, setBusy] = useState(false);
   const data = (state as unknown as { swarm?: SwarmState }).swarm;
   const sid = state.session_id as string | undefined;
@@ -1979,7 +1979,7 @@ function TasksWorkspace({
 }
 
 function RosterPanel({ view, state, busy, api, post, openSession }: {
-  view: View; state: HostState; busy: boolean; api: PluginAPI;
+  view: View; state: HostMeta['state']; busy: boolean; api: PluginAPI;
   post: <T = unknown>(path: string, body?: Record<string, unknown>) => Promise<T | null>;
   openSession: (id: string, title?: string) => Promise<void>;
 }) {
@@ -2465,7 +2465,7 @@ function TeamActivityView({ api }: { api: PluginAPI }) {
           {tab === 'roster' ? <RosterPanel view={view} state={state} busy={busy} api={api} post={post} openSession={openSession} /> : null}
           {tab === 'boss' && view.me === 'boss' ? (
             <div className="gah-sw-pane gah-sw-pane-proc">
-              <BossProcessLog key={sid} sid={sid} messages={state.messages ?? []} position={position} />
+              <LiveBossLog key={sid} sid={sid} position={position} />
             </div>
           ) : null}
           {tab === 'schedules' ? <SchedulesPanel view={view} busy={busy} post={post} /> : null}
@@ -2473,6 +2473,12 @@ function TeamActivityView({ api }: { api: PluginAPI }) {
       </div>
     </ViewPanel>
   );
+}
+
+/** Subscribes to the transcript on its own so streamed text re-renders only the log, not the whole view. */
+function LiveBossLog({ sid, position }: { sid: string; position: RefObject<MessageWindowPosition | null> }) {
+  const messages = useHostSelector(s => s.state.messages);
+  return <BossProcessLog sid={sid} messages={messages ?? []} position={position} />;
 }
 
 function SwarmPlugin({ api }: { api: PluginAPI }) {

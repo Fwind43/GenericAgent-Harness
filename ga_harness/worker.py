@@ -375,6 +375,8 @@ def run_worker(connection, recipe, payload):
     if threading.current_thread() is threading.main_thread() and multiprocessing.parent_process() is not None:
         logfile.setup("worker")  # only in a real spawned worker, not when tests call it inline
     logging.getLogger("gah.worker").info("run %s start session=%s", payload.get("run_id"), payload.get("session_id"))
+    from . import cacerts
+    cacerts.install()  # every model call opens a new HTTPS connection
     from .kernel import Runtime
     from .sessions import apply_effort, capture, restore
     from .workspaces import Workspaces

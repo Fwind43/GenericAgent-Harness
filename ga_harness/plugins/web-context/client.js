@@ -1,5 +1,7 @@
 (function(jsxRuntime, react, sdk) {
   "use strict";
+  GAH.useHostMeta ?? (GAH.useHostMeta = GAH.useHost);
+  GAH.useHostSelector ?? (GAH.useHostSelector = (select) => select(GAH.useHost()));
   const KINDS = ["text", "thinking", "tool_use", "tool_result", "image", "other"];
   const kindLabel = (k) => ({
     text: sdk.T("文本", "Text"),
@@ -43,7 +45,7 @@
     ] });
   }
   function Context({ api }) {
-    const { state } = sdk.useHost();
+    const { state } = sdk.useHostMeta();
     const sid = state.session_id || "";
     const running = !!state.running;
     const [data, setData] = react.useState(null);

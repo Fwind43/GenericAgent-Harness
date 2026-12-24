@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 're
 import { createPortal } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import type { PluginAPI, SlotName } from './sdk';
-import { host, useHost } from './store';
+import { host, useHostMeta } from './store';
 import { T, errorText } from './i18n';
 import { settings, useSettings } from './settings';
 import { views, useViews } from './views';
@@ -98,7 +98,7 @@ export function Modal({ className, label, busy = false, onClose, children }: {
 }
 // A local ref closes the same-tick double-submit window; the host lock coordinates plugins.
 export function useOperation(api: PluginAPI, allowRunning = false) {
-  const { state, changing } = useHost();
+  const { state, changing } = useHostMeta();
   const pending = useRef(false), alive = useRef(true);
   const [working, setWorking] = useState(false);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);

@@ -1,6 +1,7 @@
 """Optional browser acceptance for native workspace/project extensions; no model calls."""
 import os
 import re
+import time
 from pathlib import Path
 
 import pytest
@@ -127,7 +128,11 @@ def test_workspace_editor_lifecycle_and_responsive_themes(workspace_app, browser
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
                 screenshot(page, f"{width}-{theme}-sidebar")
                 box.locator(".gah-group.current .gah-group-head").hover()  # group actions only show on hover
-                edit.click()
+                if width == 390:  # phones fold the project actions into one menu
+                    box.locator(".gah-group.current .gah-group-menu .gah-sess-more-btn").click()
+                    box.get_by_role("menuitem", name="\u9879\u76ee\u8bbe\u7f6e").click()
+                else:
+                    edit.click()
                 pw.expect(dialog).to_be_visible()
                 pw.expect(dialog.locator('[name="name"]')).to_have_value("Alpha renamed")
                 # mobile dialogs slide in (gah-sheet-in, translateY 24px); measure the settled box
@@ -286,5 +291,110 @@ def test_project_list_pages_and_collapse_stays_reachable(workspace_app, browser,
         pw.expect(groups).to_have_count(first)
         pw.expect(fewer).to_have_count(0)
         pw.expect(more).to_be_visible()
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("width", [393, 340])
+def test_mobile_sidebar_rows_and_project_menu(workspace_app, browser, tmp_path, width):
+    _, _, ws, base = workspace_app
+    status, state = _req(base + "api/p/web-workspaces", {
+        "action": "create", "name": "a-project-with-a-rather-long-name", "workspace": str(tmp_path),
+    })
+    assert status == 200
+    pid = state["scope"]["project_id"]
+    now = time.time()
+    rows = [("tagged", "A long chat title that needs the whole first line", pid, "", 0, now - 7200),
+            ("plain", "Another long chat title without any project tag", "", "", 0, now - 300),
+            ("pinned", "Pinned parent chat with a long title and children", pid, "", now, now - 60),
+            ("child", "Child", pid, "pinned", 0, now - 60)]
+    rows += [(f"old{i}", f"Older chat {i:02d}", "", "", 0, now - 90000 - i) for i in range(20)]
+    with ws.sessions._db() as db:
+        for sid, title, project, parent, pinned, updated in rows:
+            db.execute("INSERT INTO sessions (id,title,updated,messages,state,deleted,project_id,parent_id,pinned,read_at)"
+                       " VALUES (?,?,?,'[]','{}',0,?,?,?,?)", (sid, title, updated, project, parent, pinned, now))
+    page = browser.new_page(locale="en-US", viewport={"width": width, "height": 852}, has_touch=True, is_mobile=True)
+    try:
+        page.goto(base)
+        page.locator("#sideOpen").click()
+        page.locator(".sidebar").evaluate("e => Promise.all(e.getAnimations().map(a => a.finished))")
+        recent = page.locator(".gah-group.recent")
+        for title in (rows[0][1], rows[1][1], rows[2][1]):
+            row = recent.locator(".gah-sess-row", has_text=title)
+            pw.expect(row).to_have_count(1)
+            box = row.evaluate("""e => {
+                const r = s => e.querySelector(s)?.getBoundingClientRect(), t = r('.gah-sess-title'), a = r('.gah-sess-age'), o = r('.gah-sess-open');
+                return {row: e.getBoundingClientRect().width, title: t.width, titleBottom: t.bottom, ageTop: a.top, ageRight: a.right, openRight: o.right};
+            }""")
+            assert box["ageTop"] >= box["titleBottom"] - 1, box  # details sit under the title
+            assert box["title"] >= box["row"] * .55, box
+            assert box["ageRight"] <= box["openRight"], box
+        screenshot(page, f"mobile-sidebar-{width}")
+        head = page.locator(f'.gah-group.project[data-key="p:{pid}"] .gah-group-head')
+        assert head.locator("button:visible").count() == 3  # toggle, new chat, more
+        # An unpinned project shows its name and chat count only.
+        assert head.locator(".gah-group-toggle").evaluate("e => e.textContent") == "a-project-with-a-rather-long-name4"
+        head.locator(".gah-sess-more-btn").click()
+        menu = head.get_by_role("menu")
+        pw.expect(menu).to_be_in_viewport(ratio=1)
+        assert menu.locator(".danger").evaluate("e => getComputedStyle(e).borderTopWidth") == "0px"
+        screenshot(page, f"mobile-project-menu-{width}")
+        menu.get_by_role("menuitem", name="Pin", exact=True).click()
+        pw.expect(menu).to_have_count(0)
+        pw.expect(head.locator(".gah-group-pinned")).to_be_visible()
+        more = recent.get_by_role("button", name=re.compile(r"^Show more chats"))
+        more.scroll_into_view_if_needed()
+        assert more.bounding_box()["height"] >= 40
+        # While stuck, the bar sits on the bottom edge: no chat row peeks out below it.
+        gap = page.evaluate("""() => document.querySelector('.side-body').getBoundingClientRect().bottom
+            - document.querySelector('.gah-group.recent .gah-sess-more-bar').getBoundingClientRect().bottom""")
+        assert abs(gap) <= 1, gap
+        screenshot(page, f"mobile-more-{width}")
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+        page.set_viewport_size({"width": 1280, "height": 820})
+        pw.expect(head.locator(".gah-group-menu")).to_be_hidden()
+        assert recent.locator(".gah-sess-meta").first.evaluate("e => getComputedStyle(e).display") == "contents"
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("width", [393, 340])
+def test_mobile_menu_composer_and_settings(workspace_app, browser, width):
+    base = workspace_app[-1]
+    page = browser.new_page(locale="zh-CN", viewport={"width": width, "height": 852}, has_touch=True, is_mobile=True)
+    fits = "document.documentElement.scrollWidth <= innerWidth + 1"
+    try:
+        page.goto(base)
+        send = page.locator("#send")
+        pw.expect(send).to_be_visible()
+        assert send.bounding_box()["height"] >= 36
+        pick = page.locator(".gah-scope-pick").first
+        pw.expect(pick).to_be_visible()
+        assert pick.bounding_box()["height"] >= 34
+        # The "more" menu shows a labelled, full-width theme row.
+        page.locator(".gah-head-more").click()
+        theme = page.locator('.gah-head-slot.open span[data-gah-plugin="web-theme"]')
+        pw.expect(theme).to_be_visible()
+        assert theme.bounding_box()["height"] >= 44
+        assert "\u4e3b\u9898" in theme.evaluate("e => getComputedStyle(e, '::after').content")
+        assert page.evaluate(fits)
+        page.reload()
+        pw.expect(send).to_be_visible()
+        page.locator("#sideOpen").click()
+        page.locator(".side-foot button").filter(has_text="\u8bbe\u7f6e").first.click()
+        dialog = page.locator(".gah-settings-dialog[open]")
+        pw.expect(dialog).to_be_visible()
+        for button in dialog.locator(".gah-lang-options button").all():
+            assert button.bounding_box()["height"] >= 34
+        dialog.locator(".gah-settings-nav button").filter(has_text="\u65e5\u5fd7").click()
+        bar = dialog.locator(".gah-log-toolbar")
+        pw.expect(bar).to_be_visible()
+        # Follow switch, refresh and copy share the last toolbar row.
+        middles = bar.evaluate("""e => [...e.querySelectorAll('.gah-log-follow,.gah-update-btn')].map(x => {
+            const r = x.getBoundingClientRect(); return r.top + r.height / 2;
+        })""")
+        assert len(middles) == 3 and max(middles) - min(middles) <= 2, middles
+        assert page.evaluate(fits)
+        screenshot(page, f"mobile-logs-{width}")
     finally:
         page.close()

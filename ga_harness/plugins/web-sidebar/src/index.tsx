@@ -1,5 +1,5 @@
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { type PluginAPI, PluginSlot, Icon, T, errorText, defineReact, useHost } from '@gah/sdk';
+import { type PluginAPI, PluginSlot, Icon, T, errorText, defineReact, useHostMeta } from '@gah/sdk';
 
 // Right-hand workbench: file tree, file viewer/editor and Git changes for the current chat's
 // workspace, backed by /api/p/web-sidebar/{tree,file,search,git,diff}.
@@ -805,7 +805,7 @@ function DiffView({ api, root, path, tick, expanded, onToggleExpand, onOpenFile,
 }
 
 function Sidebar({ api }: { api: PluginAPI }) {
-  const { state } = useHost();
+  const { state } = useHostMeta();
   const sid = state.session_id || '';
   const scope = state.scope;
   const running = !!state.running;

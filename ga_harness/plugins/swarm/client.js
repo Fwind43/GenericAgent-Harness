@@ -1,5 +1,7 @@
 (function(jsxRuntime, react, sdk) {
   "use strict";
+  GAH.useHostMeta ?? (GAH.useHostMeta = GAH.useHost);
+  GAH.useHostSelector ?? (GAH.useHostSelector = (select) => select(GAH.useHost()));
   function memberSession(m) {
     const slots = m.threads || [];
     if (m.session) {
@@ -252,7 +254,7 @@
     return /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-sys-main", children: text });
   }
   function useSwarm(api) {
-    const { state } = sdk.useHost();
+    const { state } = sdk.useHostMeta();
     const [busy, setBusy] = react.useState(false);
     const data = state.swarm;
     const sid = state.session_id;
@@ -2128,10 +2130,14 @@ ${line}`;
           }
         ) : null,
         tab === "roster" ? /* @__PURE__ */ jsxRuntime.jsx(RosterPanel, { view, state, busy, api, post, openSession }) : null,
-        tab === "boss" && view.me === "boss" ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-pane gah-sw-pane-proc", children: /* @__PURE__ */ jsxRuntime.jsx(BossProcessLog, { sid, messages: state.messages ?? [], position }, sid) }) : null,
+        tab === "boss" && view.me === "boss" ? /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-pane gah-sw-pane-proc", children: /* @__PURE__ */ jsxRuntime.jsx(LiveBossLog, { sid, position }, sid) }) : null,
         tab === "schedules" ? /* @__PURE__ */ jsxRuntime.jsx(SchedulesPanel, { view, busy, post }) : null
       ] })
     ] }) });
+  }
+  function LiveBossLog({ sid, position }) {
+    const messages = sdk.useHostSelector((s) => s.state.messages);
+    return /* @__PURE__ */ jsxRuntime.jsx(BossProcessLog, { sid, messages: messages ?? [], position });
   }
   function SwarmPlugin({ api }) {
     react.useEffect(() => api.mount("composer-menu", /* @__PURE__ */ jsxRuntime.jsx(Toggle, { api })), [api]);

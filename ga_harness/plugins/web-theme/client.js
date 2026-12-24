@@ -1,5 +1,7 @@
 (function(jsxRuntime, react, reactDom, sdk) {
   "use strict";
+  GAH.useHostMeta ?? (GAH.useHostMeta = GAH.useHost);
+  GAH.useHostSelector ?? (GAH.useHostSelector = (select) => select(GAH.useHost()));
   const themes = ["light", "dark", "warm"];
   function Theme({ api }) {
     const [container] = react.useState(() => document.createElement("span"));
@@ -8,6 +10,7 @@
       return themes.includes(value) ? value : "light";
     });
     react.useLayoutEffect(() => {
+      container.dataset.label = sdk.T("主题", "Theme");
       api.slot("header", container);
       return () => {
         container.remove();

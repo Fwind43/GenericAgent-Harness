@@ -1,12 +1,14 @@
 var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) {
   "use strict";
+  GAH.useHostMeta ?? (GAH.useHostMeta = GAH.useHost);
+  GAH.useHostSelector ?? (GAH.useHostSelector = (select) => select(GAH.useHost()));
   const providerId$1 = (model) => model.provider_id || model.provider || "__standalone";
   function ModelPicker({ api }) {
     const { Slot } = api.slots;
     return /* @__PURE__ */ jsxRuntime.jsx(sdk.PluginSlot, { api, name: "composer", children: /* @__PURE__ */ jsxRuntime.jsx(Slot, { name: "web-models/picker", children: /* @__PURE__ */ jsxRuntime.jsx(NativeModelPicker, { api }) }) });
   }
   function NativeModelPicker({ api }) {
-    const { state } = sdk.useHost(), { busy, run } = sdk.useOperation(api, true);
+    const { state } = sdk.useHostMeta(), { busy, run } = sdk.useOperation(api, true);
     const [open, setOpen] = react.useState(false), [query, setQuery] = react.useState(""), [provider, setProvider] = react.useState("");
     const extra = sdk.useSlotEntries("web-models/picker-menu").length > 0;
     const [tab, setTab] = react.useState("models"), more = extra && tab === "more";
@@ -1028,7 +1030,7 @@ var GAHPlugin_web_models = (function(exports, jsxRuntime, react, sdk, reactDom) 
   }
   function Models({ api }) {
     var _a, _b, _c, _d;
-    const { state, changing } = sdk.useHost(), { busy, working, run } = sdk.useOperation(api, true);
+    const { state, changing } = sdk.useHostMeta(), { busy, working, run } = sdk.useOperation(api, true);
     const savedNotice = (result) => api.notice(result.running && !result.parallel_runs ? sdk.T("配置已保存，当前任务结束后自动生效", "Configuration saved. It will apply when this task finishes.") : sdk.T("配置已保存并生效", "Configuration saved and applied"));
     const [config, setConfig] = react.useState(null), [error, setError] = react.useState("");
     const [query, setQuery] = react.useState(""), [section, setSection] = react.useState("");

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { type PluginAPI, type ModelConfig, type ModelResult, useHost, T, SettingsPanel, useOperation, matches, defineReact, confirmDialog } from '@gah/sdk';
+import { type PluginAPI, type ModelConfig, type ModelResult, useHostMeta, T, SettingsPanel, useOperation, matches, defineReact, confirmDialog } from '@gah/sdk';
 import { ModelPicker } from './ModelPicker';
 import { ModelForm, type SaveModel } from './ModelForm';
 import { ProviderForm } from './ProviderForm';
@@ -11,7 +11,7 @@ import { endpoint, sections as modelSections, readonlyText, sectionKey, provider
 
 type Edit = { kind: 'model' | 'provider' | 'mixin'; id?: string; serial: number };
 export function Models({ api }: { api: PluginAPI }) {
-  const { state, changing } = useHost(), { busy, working, run } = useOperation(api, true);
+  const { state, changing } = useHostMeta(), { busy, working, run } = useOperation(api, true);
   const savedNotice = (result: ModelResult['state']) => api.notice(result.running && !result.parallel_runs
     ? T('\u914d\u7f6e\u5df2\u4fdd\u5b58\uff0c\u5f53\u524d\u4efb\u52a1\u7ed3\u675f\u540e\u81ea\u52a8\u751f\u6548', 'Configuration saved. It will apply when this task finishes.')
     : T('\u914d\u7f6e\u5df2\u4fdd\u5b58\u5e76\u751f\u6548', 'Configuration saved and applied'));

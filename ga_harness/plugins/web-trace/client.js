@@ -1,5 +1,7 @@
 var GAHPlugin_web_trace = (function(exports, jsxRuntime, react, sdk) {
   "use strict";
+  GAH.useHostMeta ?? (GAH.useHostMeta = GAH.useHost);
+  GAH.useHostSelector ?? (GAH.useHostSelector = (select) => select(GAH.useHost()));
   const SLOW = 10;
   const secs = (value) => value == null ? "" : value < 1 ? Math.round(value * 1e3) + "ms" : value < 60 ? value.toFixed(1) + "s" : Math.floor(value / 60) + "m" + Math.round(value % 60) + "s";
   const num = (value) => value == null ? "" : value >= 1e3 ? (value / 1e3).toFixed(1) + "k" : String(value);
