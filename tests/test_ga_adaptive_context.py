@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import socket
 import sys
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -98,6 +99,16 @@ def entry(name, **cfg):
     return {'name': name, 'disabled': False, 'config': cfg}
 
 
+def store_prices(table):
+    """Save an online price table where the plugin looks for it."""
+    from ga_harness import paths
+    spec = importlib.util.spec_from_file_location('stored_prices', ROOT / 'prices.py')
+    prices = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(prices)
+    paths.home().mkdir(parents=True, exist_ok=True)
+    prices.save(paths.home() / (NAME + '-prices.json'), 'etag', table)
+
+
 @pytest.fixture
 def adapter(tmp_path, monkeypatch, request):
     from ga_harness.kernel import Runtime
@@ -109,7 +120,9 @@ def adapter(tmp_path, monkeypatch, request):
     # The tiny fake sessions (context_win=1000) predate the GA-default floor;
     # scale that floor down unless a test asks for the real one.
     floor = config.pop('_floor', 600)
-    for fn in ('main.py', 'policy.py', 'plugin.toml'):
+    if '_prices' in config:
+        store_prices(config.pop('_prices'))
+    for fn in ('main.py', 'policy.py', 'prices.py', 'plugin.toml'):
         shutil.copyfile(ROOT / fn, directory / fn)
     rt = Runtime()
     seen = []
@@ -124,14 +137,21 @@ def adapter(tmp_path, monkeypatch, request):
 
     def trim(history, sess):
         core.intervals.append(getattr(sess, 'cut_msg_interval', 7))
+        sess._cd = vars(sess).get('_cd', 0) + 1  # GA compresses on every 7th of these calls.
         seen.append(sess.context_win)
         kept.append(getattr(sess, 'trim_keep_rate', None))
         if history == ['error']:
             raise RuntimeError('native')
         return 'native-result'
 
+    def compress(messages, keep_recent=10, max_len=800):
+        # GA's periodic compression: shortens all but the latest messages in place.
+        for n in range(len(messages) - keep_recent):
+            messages[n] = messages[n][:max_len]
+
     core = SimpleNamespace(BaseSession=Session, MixinSession=Mixin,
-                           trim_messages_history=trim, _message_cost=lambda msg: len(msg),
+                           trim_messages_history=trim, compress_history_tags=compress,
+                           _message_cost=lambda msg: len(msg),
                            STATS={}, kept=kept, intervals=[])
     monkeypatch.setitem(sys.modules, 'llmcore', core)
     rt.ctx.provide('ga.hooks', object())
@@ -159,20 +179,25 @@ def adapter(tmp_path, monkeypatch, request):
 
 
 @pytest.mark.parametrize('adapter', [{}, {'cache_first': False}], indirect=True)
-def test_defer_only_below_pressure(adapter):
+def test_compression_waits_until_it_pays(adapter):
     rt, core, arm, _ = adapter
     sess = core.BaseSession()
     sess.cut_msg_interval = 8
-    for cost in (100, 2549, 2550, 3100):
+    costly = ['x' * 900] + ['x' * 100] * 10  # saves 100 units, rereads 1800
+    cheap = ['x' * 2800] + ['x'] * 10  # saves 2000 units, rereads 810
+    for calls, history in ((7, costly), (7, cheap), (6, costly)):
+        sess._cd = calls  # GA compresses on every 8th call here.
         arm(sess)
-        core.trim_messages_history(['x' * cost], sess)
+        core.trim_messages_history(list(history), sess)
         assert sess.cut_msg_interval == 8
     enabled = rt.handles[NAME].config.get('cache_first', True)
-    assert core.intervals == ([sys.maxsize] * 2 if enabled else [8, 8]) + [8, 8]
+    assert core.intervals == [sys.maxsize if enabled else 8, 8, 8]
     del sess.cut_msg_interval
+    sess._cd = 6  # Without a setting of its own, a session compresses on every 7th call.
     arm(sess)
     with pytest.raises(RuntimeError, match='native'):
         core.trim_messages_history(['error'], sess)
+    assert core.intervals[-1] == (sys.maxsize if enabled else 7)
     assert 'cut_msg_interval' not in vars(sess)
 
 
@@ -323,8 +348,27 @@ def test_claude_plans_with_its_own_cache_price(adapter):
         arm(sess, 'other')
         core.trim_messages_history(['x' * 1000], sess)
         report(rt, core, sess, 500)  # 0.5 tokens per unit -> limit = 100K
-    usual = plan(38_000, 100_000, 0.6, (), None).window
-    assert usual < seen[-1] == plan(38_000, 100_000, 0.6, (), 5).window < 100_000
+    # Cached input costs 4% for this model and 10% for unlisted ones.
+    usual = plan(38_000, 100_000, 0.6, (), 10).window
+    assert usual < seen[-1] == plan(38_000, 100_000, 0.6, (), 4).window < 100_000
+
+
+@pytest.mark.parametrize('adapter, price, limit', [
+    ({'_prices': {'claude opus 5 6': [20, 200_000]}}, 20, 100_000),
+    ({'_prices': {'claude opus 5 6': [4, 120_000]}}, 4, 60_000),
+    ({'_prices': {'gpt 5 5': [20, 120_000]}}, 4, 100_000),  # not listed: built-in values
+    ({'_prices': {'claude opus 5 6': [20, 120_000]}, 'online_prices': False}, 4, 100_000),
+], indirect=['adapter'])
+def test_online_prices_come_before_the_built_in_ones(adapter, price, limit):
+    rt, core, arm, seen = adapter
+    sess = core.BaseSession()
+    sess.context_win, sess.model = 38_000, 'claude-opus-5-6'
+    for _ in range(2):
+        arm(sess, 'other')
+        core.trim_messages_history(['x' * 1000], sess)
+        report(rt, core, sess, 500)  # 0.5 tokens per unit -> limit = half the capacity
+    assert rt.ctx.get('run.host').events[-1][1]['limit'] == limit
+    assert seen[-1] == plan(600, limit, 0.6, (), price).window  # the fixture's floor is 600
 
 
 def test_foreign_or_stale_usage_is_ignored(adapter):
@@ -376,9 +420,12 @@ def test_first_request_after_the_cache_expired_cuts_early(adapter, idle, model, 
     host.call = call
     sess = core.BaseSession()
     sess.model = model
+    # Compressing this saves 100 units and rereads 2400, so it has to wait while they are cached.
+    history = ['x' * 900] + ['x' * 160] * 10
     for _ in range(2):  # the second request finds the cache the first one wrote
+        sess._cd = 6  # GA compresses on every 7th call.
         arm(sess)
-        core.trim_messages_history(['x' * 2500], sess)
+        core.trim_messages_history(list(history), sess)
     assert seen == [833 if cut else 1000, 1000] and asked == [NAME]
     assert core.intervals == [7 if cut else sys.maxsize, sys.maxsize]
     assert core.kept[0] * seen[0] == pytest.approx(core.kept[1] * seen[1])  # same target
@@ -567,7 +614,7 @@ def test_builtin_is_opt_in(tmp_path):
         rt.ctx.provide('plugin.catalog', {'preferences': prefs, 'tree': tree})
         mount(rt, [entry('plugin-manager')], ms)
         manager = rt.ctx.get('plugin.manager')
-        assert ms[NAME].path.resolve() == ROOT and ms[NAME].version == '0.7.0'
+        assert ms[NAME].path.resolve() == ROOT and ms[NAME].version == '0.8.0'
         item = next(i for i in manager.catalog()['items'] if i['name'] == NAME)
         assert item['fields']['default_capacity']['default'] == 80000
         assert item['config']['default_capacity'] == 80000
@@ -645,7 +692,7 @@ def test_native_history_with_real_hooks(tmp_path, monkeypatch, capsys):
     original = core.trim_messages_history
     directory = tmp_path / 'extensions' / NAME
     directory.mkdir(parents=True)
-    for fn in ('plugin.toml', 'main.py', 'policy.py'):
+    for fn in ('plugin.toml', 'main.py', 'policy.py', 'prices.py'):
         shutil.copyfile(ROOT / fn, directory / fn)
     manifests = discover([Path(ga_harness.__file__).parent / 'plugins', directory.parent])
 
@@ -832,6 +879,28 @@ def test_host_reports_time_since_the_last_run():
     finally:
         rt.dispose()
     assert not served
+
+
+@pytest.mark.parametrize('online', [True, False])
+def test_host_keeps_prices_fresh_until_unloaded(online):
+    from ga_harness.kernel import Runtime
+    from ga_harness.kernel.loader import discover, mount
+
+    def refreshers():
+        return {t for t in threading.enumerate() if t.name == NAME + '.prices'}
+
+    rt, before = Runtime(), refreshers()
+    try:
+        rt.ctx.provide('ga.hooks', object())
+        rt.ctx.provide('plugin.catalog', {})
+        mount(rt, [entry(NAME, show_indicator=False, online_prices=online)], discover([ROOT.parent]))
+        started = refreshers() - before
+        assert len(started) == online
+    finally:
+        rt.dispose()
+    for thread in started:
+        thread.join(5)
+        assert not thread.is_alive()
 
 
 def test_dynamic_validation():

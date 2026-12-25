@@ -1,9 +1,9 @@
 name = "ga-adaptive-context"
-version = "0.7.0"
+version = "0.8.0"
 category = "extension"
 entry = "main:apply"
-description = "Beta: pick the history window and trim target with the lowest estimated input cost, from measured token usage and cache hits, and show estimates in chat."
-description_zh = "内测：按实测 token 比值和缓存命中率，选择估算输入花费最低的历史窗口与裁剪保留比例，在聊天框显示预算和估算占用。未列出的模型默认按 80K 容量，Claude 按 200K。"
+description = "Beta: pick the history window and trim target with the lowest estimated input cost, from model prices, measured token usage and cache hits, and show estimates in chat."
+description_zh = "内测：按模型价格、实测 token 比值和缓存命中率，选择估算输入花费最低的历史窗口与裁剪保留比例，在聊天框显示预算和估算占用。价格和容量每天在线更新，查不到时用内置数据；容量未知的模型按 80K。"
 inject = ["ga.hooks"]
 provides = []
 
@@ -18,10 +18,18 @@ description_zh = "显示窗口、估算占用与调节原因。关闭后新任�
 [settings.cache_first]
 type = "boolean"
 default = true
-label = "Prefer prompt cache"
-label_zh = "缓存优先"
-description = "Defer periodic history compression below 85% of the effective budget. Native overflow trimming remains active."
-description_zh = "估算历史占用低于当前窗口的 85% 时，暂缓周期压缩，减少缓存前缀改写。手动和自适应窗口均适用，超限仍强制裁剪。"
+label = "Compress history only when it saves money"
+label_zh = "能省钱才压缩历史"
+description = "GA shortens older messages every few requests. That invalidates the prompt cache from the first changed message on, so the rest is read again at the uncached price. When on, this step is put off unless it is estimated to save money. Applies to manual and adaptive windows. Overflow trimming stays active."
+description_zh = "GA 每隔几次请求会压缩较早的消息。从第一条被改动的消息起，后面的缓存全部失效，要按未缓存的价格重读。开启后，估算能省钱才压缩，否则推迟。手动和自适应窗口均适用，超限仍强制裁剪。"
+
+[settings.online_prices]
+type = "boolean"
+default = true
+label = "Look up model prices online"
+label_zh = "在线获取模型价格"
+description = "Download the public price table from models.dev once a day to look up each model's cache discount and context capacity. The request contains no session data. Offline, the last download stays in use, or the built-in values if there is none. When off, only the built-in values are used."
+description_zh = "每天从 models.dev 下载一次公开价格表，用来查各模型的缓存折扣和上下文容量。请求不含任何会话内容。断网时沿用上次下载的数据，没有则用内置数据；关闭后只用内置数据。"
 
 [settings.default_capacity]
 type = "integer"
@@ -30,8 +38,8 @@ min = 1000
 max = 2000000
 label = "Default max capacity (tokens)"
 label_zh = "默认最大容量（token）"
-description = "Default context capacity in tokens for models not listed below (default 80000). Claude models use 200000 unless you change this value. The window uses up to 75% of capacity, and never drops below GA's native default (38K, DeepSeek 80K) or a smaller configured context_win."
-description_zh = "未在下方单独配置的模型按此上下文容量（token）计算窗口上限，默认 80000。保持默认值时，Claude 模型按 200000 计算；改动后对所有未单独配置的模型生效。窗口最多用到容量的 75%，其余留给系统提示、工具定义和输出；但不低于 GA 官方默认窗口（38K，DeepSeek 为 80K），模型自行配置更小的 context_win 时以其为准。"
+description = "Default context capacity in tokens for models not listed below (default 80000). At the default, models found in the online or built-in data use the capacity given there, up to 200000. Any other value applies to all models not listed below. The window uses up to 75% of capacity, and never drops below GA's native default (38K, DeepSeek 80K) or a smaller configured context_win."
+description_zh = "未在下方单独配置的模型按此上下文容量（token）计算窗口上限，默认 80000。保持默认值时，能从在线或内置数据查到容量的模型按查到的值计算，最多 200000；改成其他值后，对所有未单独配置的模型生效。窗口最多用到容量的 75%，其余留给系统提示、工具定义和输出；但不低于 GA 官方默认窗口（38K，DeepSeek 为 80K），模型自行配置更小的 context_win 时以其为准。"
 
 [settings.model_limits]
 type = "string"

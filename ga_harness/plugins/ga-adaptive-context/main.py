@@ -1,20 +1,24 @@
 """GA-Harness worker adapter. Only a matching native trim consumes a budget."""
+import copy
+import inspect
 import json
 import sys
 import threading
 import time
 from collections import OrderedDict, deque
-from functools import wraps
+from functools import cache, wraps
 from pathlib import Path
+from types import FunctionType
 
-from .policy import (KEEP_RANGE, MAX_RULES, WINDOW_RANGE, ceiling, check_rules, cut_cold, learn,
-                     match_rule, parse_limits, parse_rules, plan)
+from .policy import (KEEP_RANGE, MAX_RULES, WINDOW_RANGE, ceiling, check_rules, compress_pays,
+                     cut_cold, discount, learn, match_rule, parse_limits, parse_rules, plan,
+                     read_price, usual_capacity)
+from .prices import find, keep_fresh, load
 
-CAPACITY = 80_000  # Default token capacity assumed for unlisted models.
-# Claude models without settings of their own, fitted on recorded requests.
-CAPACITY_CLAUDE = 200_000  # Many accept 1M, but in a replay prompts peaked at 125K either way.
-RATE_CLAUDE = 0.8  # Tokens per GA cost unit until measured. Long prompts peak at 0.9, which fits.
-READ_PRICE_CLAUDE = 5  # Percent: a read costs 0.1x, the one-hour cache write after a cut 2x.
+CAPACITY = 80_000  # Default token capacity assumed for models that no table lists.
+# Tokens per GA cost unit assumed for listed models until measured. Long prompts peak at
+# 0.9 in recorded sessions, which the quarter that ceiling() leaves free absorbs.
+RATE = 0.8
 CAPACITY_RANGE = (1_000, 2_000_000)
 GA_DEFAULT_WINDOW = 38_000           # llmcore.BaseSession default context_win
 GA_DEFAULT_WINDOW_DEEPSEEK = 80_000  # llmcore default for deepseek models
@@ -127,6 +131,12 @@ def mount_indicator(ctx, config, owner=None):
         routes={("GET", "rules"): rules_get, ("POST", "rules"): rules_post}))
 
 
+def price_file():
+    """Online prices on disk. The host keeps the file current, workers only read it."""
+    from ga_harness import paths
+    return paths.home() / (NAME + "-prices.json")
+
+
 def serve_idle(ctx, _=None):
     """Host side: tell a worker how long its session has gone without a request."""
     runs = ctx.get("runs")
@@ -140,8 +150,35 @@ def serve_idle(ctx, _=None):
     ctx.scope.add(runs.register_rpc(NAME, answer))
 
 
+def compression_due(core, sess):
+    """Whether the coming trim runs GA's periodic compression."""
+    native = core.compress_history_tags
+    # Some versions count calls on this function for all sessions, others on each session.
+    counter = native if "interval" in inspect.signature(native).parameters else sess
+    return (vars(counter).get("_cd", 0) + 1) % getattr(sess, "cut_msg_interval", 7) == 0
+
+
+def compression_effect(core, history, cost):
+    """Try GA's compression on a copy of ``history``, which takes up ``cost`` units.
+
+    Returns the units saved and the units to reread: everything from the first
+    changed message on is no longer in the cache.
+    """
+    native = core.compress_history_tags
+    # A private copy of the function cannot print or move the shared call counter.
+    scope = dict(native.__globals__, print=lambda *args, **kwargs: None)
+    trial = scope[native.__name__] = FunctionType(native.__code__, scope, native.__name__,
+                                                  native.__defaults__, native.__closure__)
+    after = copy.deepcopy(history)
+    trial(after, **({"interval": 1} if "interval" in inspect.signature(native).parameters else {}))
+    costs = [core._message_cost(message) for message in after]
+    first = next((n for n, message in enumerate(after) if message != history[n]), len(after))
+    return cost - sum(costs), sum(costs[first:])
+
+
 def apply(ctx, config):
     show = config.get("show_indicator", True) is True
+    online = config.get("online_prices", True) is True
     if ctx.get("run.context") is None:
         # Requiring these services in the manifest would exclude us from workers.
         if ctx.has("plugin.catalog"):
@@ -152,9 +189,15 @@ def apply(ctx, config):
                                     inject=["web.host"]))
             for part in parts:
                 ctx.scope.add(ctx.runtime.add(part))
+            if online:
+                stop = threading.Event()
+                ctx.scope.add(stop.set)
+                threading.Thread(target=keep_fresh, args=(price_file(), stop),
+                                 name=NAME + ".prices", daemon=True).start()
         return
 
     host = ctx.get("run.host")
+    table = load(price_file())[1] if online else {}
     limits = parse_limits(config.get("model_limits", "{}"))
     rules = parse_rules(config.get("manual_rules", "[]"))
     default_capacity = config.get("default_capacity", CAPACITY)
@@ -188,13 +231,13 @@ def apply(ctx, config):
         # The median ignores one reading that leaked in from a parallel session.
         rates = sorted(track["rates"])
         rate = rates[len(rates) // 2] if rates else None
-        claude = "claude" in str(model or "").lower()
+        price, usual = find(table, model) or (read_price(model), usual_capacity(model))
         capacity = limits.get(key, default_capacity)
-        if claude and key not in limits and default_capacity == CAPACITY:
-            capacity = CAPACITY_CLAUDE  # A default the user changed applies to Claude too.
-        # Every run starts unmeasured. Without an assumed rate, a Claude run would open at the
+        if usual and key not in limits and default_capacity == CAPACITY:
+            capacity = usual  # A default the user changed applies to listed models too.
+        # Every run starts unmeasured. Without an assumed rate, a run would open at the
         # native window and cut the history the previous run kept.
-        limit = ceiling(capacity, original, rate or (RATE_CLAUDE if claude else None))
+        limit = ceiling(capacity, original, rate or (RATE if usual else None))
         # Automatic mode never goes below GA's own default window (or a smaller configured one).
         minimum = official_floor(model, original)
         if key not in limits:
@@ -205,6 +248,8 @@ def apply(ctx, config):
         rule = match_rule(rules, model.strip() if isinstance(model, str) else None)
         if rule is None:
             rule = match_rule(rules, key)
+        if rule and rule.get("cache_price") is not None:
+            price = rule["cache_price"]
         manual = track["manual"] = rule is not None and "max_window" not in rule
         if manual:
             # The user's fixed window and keep rate. Nothing adapts or is learned.
@@ -222,15 +267,20 @@ def apply(ctx, config):
                     limit = min(limit, ceiling(known, floor, rate or 1.0))
             native = getattr(sess, "trim_keep_rate", 0.6)
             valid = type(native) in (int, float) and 0 < native <= 1
-            best = plan(floor, limit, native if valid else 0.6, track["hits"],
-                        rule.get("cache_price") if rule else READ_PRICE_CLAUDE if claude else None)
+            best = plan(floor, limit, native if valid else 0.6, track["hits"], price)
             window, reason = best.window, best.reason
             keep = best.keep if valid else None  # GA deals with its own invalid rate.
         changed, track["window"] = track["window"] != window, window
-        # Native history cost uses three units per window unit, not raw tokens.
+
+        @cache
+        def expired():
+            """Whether the cache is gone. May ask the host, once, so check it last."""
+            return idle(since) > cache_life(model)
+
         cap, share = window, keep
-        if (not manual and keep is not None and cost <= 3 * window and cut_cold(best, cost)
-                and idle(since) > cache_life(model)):
+        # Native history cost uses three units per window unit, not raw tokens.
+        if (not manual and keep is not None and cost <= 3 * window
+                and cut_cold(best, cost) and expired()):
             # The cache is gone, so everything sent now costs full price. GA cuts only
             # above its cap: set that just below the history and keep the same target.
             cap = (cost - 1) // 3
@@ -248,9 +298,17 @@ def apply(ctx, config):
                 })
             except Exception:
                 pass  # An unavailable UI channel must not change the native trim.
-        # Periodic compression rewrites cached history. Hold it back until the cap is near.
-        defer = (config.get("cache_first", True) is True and reason != "idle"
-                 and cost * 100 < window * 3 * 85)
+        defer = False
+        if config.get("cache_first", True) is True and reason != "idle":
+            # Periodic compression rewrites cached history. Hold it back unless it pays.
+            try:
+                if compression_due(core, sess):
+                    saved, redo = compression_effect(core, history, cost)
+                    defer = not compress_pays(window, keep or best.keep,
+                                              discount(track["hits"], price),
+                                              cost, saved, 0 if expired() else redo)
+            except Exception:
+                pass  # An unknown GA version keeps its own schedule.
         return cap, share, track, defer
 
     def install(core):

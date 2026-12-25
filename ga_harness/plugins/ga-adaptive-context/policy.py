@@ -121,7 +121,42 @@ def ceiling(capacity, original, rate):
 
 
 GROWTH = 11_000  # Cost units one call adds, fitted on recorded sessions.
-READ_PRICE = 10  # Cached input price in percent when a rule does not set one.
+READ_PRICE = 10  # Cached input price in percent, for models not listed below.
+# Cached input price in percent of uncached input, or of a cache write where one is billed.
+# From LiteLLM and models.dev, 2026-12-25. The first match wins.
+PRICES = tuple((re.compile(pattern), price) for pattern, price in (
+    (r"claude-fable-5[-.][1-9](?!\d)", 2),
+    (r"claude-(opus|sonnet)-5[-.][5-9](?!\d)", 4),
+    (r"claude", 8),
+    (r"gpt-[\d.]+-pro", 100),  # Bills cached input in full.
+    (r"gpt-6\.\d", 4),
+    (r"gpt-(5\.6|6)", 8),
+    (r"gpt-4\.1", 25),
+    (r"gpt-4o", 50),
+    (r"gemini-(4|helium)", 5),
+    (r"grok-4\.[67]", 25),
+    (r"grok-4", 16),
+    (r"deepseek-(v4[.\d]*-)?pro", 3),
+    (r"deepseek-(v4|flash)", 2),
+    (r"kimi-k3\.1-pro-(highspeed|prime)", 5),
+    (r"kimi-k2", 18),
+    (r"glm", 20),
+    (r"minimax-m4", 6),
+    (r"minimax-m3(?!\.)", 20),
+    (r"minimax-m2\.7", 16),
+    (r"minimax-m2", 8),
+    (r"qwen-?4", 4),
+    (r"qwen3\.[568]", 9),
+    (r"qwen", 16),
+))
+# Token capacity to assume for families that hosts commonly serve with at least 200K. The
+# first match wins. Haiku 5.5 costs 5x above 100K tokens and Grok 4 fast 2x above 128K. A
+# window fills at most three quarters of its capacity, so these two stay below that step.
+CAPACITIES = tuple((re.compile(pattern), tokens) for pattern, tokens in (
+    (r"claude-(haiku-(5[-.]5|latest)|5[-.]5-haiku)", 133_000),
+    (r"grok-4[.\d]*-fast", 170_000),
+    (r"claude|gpt-(4\.1|[56])|gemini|grok-4|deepseek-(v4|flash)", 200_000),
+))
 
 
 class Plan(NamedTuple):
@@ -130,20 +165,43 @@ class Plan(NamedTuple):
     reason: str
 
 
-def plan(floor, limit, share, hits=(), price=None):
+def lookup(table, model, default):
+    """Value of the first pattern in ``table`` that occurs in a model name."""
+    name = str(model or "").lower()
+    return next((value for pattern, value in table if pattern.search(name)), default)
+
+
+def read_price(model):
+    """Cached input price of a model, in percent of uncached input."""
+    return lookup(PRICES, model, READ_PRICE)
+
+
+def usual_capacity(model):
+    """Tokens to assume for a listed model family, or None."""
+    return lookup(CAPACITIES, model, None)
+
+
+def discount(hits, price):
+    """Share of the uncached price saved on history that is already cached.
+
+    ``hits`` are the shares of earlier requests read back from cache. Fewer than
+    three readings count as full hits.
+    """
+    hit = sum(hits) / len(hits) if len(hits) > 2 else 1
+    return min(0.99, hit * (1 - price / 100))
+
+
+def plan(floor, limit, share, hits=(), price=READ_PRICE):
     """The window that spends least on input over many calls.
 
     A cut keeps ``share`` of the floor window and reads it uncached once.
     Headroom above that postpones the next cut, but each call then pays the
     cached price for the extra history. The square root is where the two costs
-    meet. ``hits`` are the shares of earlier requests read back from cache:
-    poor hits make history expensive and pull the window to the floor. Fewer
-    than three readings count as full hits.
+    meet. A low hit rate makes history expensive and pulls the window to the floor.
     """
     low, high = 3 * min(floor, limit), 3 * limit
     kept = share * low
-    hit = sum(hits) / len(hits) if len(hits) > 2 else 1
-    saved = min(0.99, hit * (1 - (READ_PRICE if price is None else price) / 100))
+    saved = discount(hits, price)
     best = kept + math.sqrt(2 * kept * GROWTH * saved / (1 - saved))
     window = int(min(high, max(low, best))) // 3
     reason = ("capacity" if limit < floor else "floor" if best <= low
@@ -157,3 +215,16 @@ def cut_cold(plan, cost):
     Everything is read uncached anyway, so a cut costs no extra replay.
     """
     return cost > 3 * plan.window * (1 + plan.keep) / 2
+
+
+def compress_pays(window, keep, off, cost, saved, redo):
+    """Whether GA's periodic compression costs less than it saves.
+
+    It rewrites old messages, so ``redo`` units that sat in the cache are read
+    uncached again. In return every call until the next cut reads ``saved`` units
+    less, and that cut, which rereads all it keeps, comes later. ``off`` is the
+    discount on cached history.
+    """
+    cap, kept = 3 * window, 3 * window * keep
+    calls = max(0, cap - cost) / GROWTH
+    return saved * (calls * (1 - off) + off * kept / max(1, cap - kept)) > redo * off

@@ -233,7 +233,7 @@
             problem.price || (rule.economy
               ? t('缓存读取价占输入原价的百分比。越低，窗口越大。',
                   'Cached input price as a share of the full price. Lower means a larger window.')
-              : t('关闭时按原价的 10% 估算。', 'Assumes 10% of the full price when off.')))));
+              : t('关闭时自动取在线或内置价格。', 'When off, uses the online or built-in price.')))));
     };
 
     return r(SettingsPanel, {
