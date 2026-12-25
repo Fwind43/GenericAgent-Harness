@@ -1,9 +1,9 @@
 name = "ga-adaptive-context"
-version = "0.8.0"
+version = "0.9.0"
 category = "extension"
 entry = "main:apply"
-description = "Beta: pick the history window and trim target with the lowest estimated input cost, from model prices, measured token usage and cache hits, and show estimates in chat."
-description_zh = "内测：按模型价格、实测 token 比值和缓存命中率，选择估算输入花费最低的历史窗口与裁剪保留比例，在聊天框显示预算和估算占用。价格和容量每天在线更新，查不到时用内置数据；容量未知的模型按 80K。"
+description = "Beta: keep input short enough to limit mistakes, then pick the history window and trim target with the lowest estimated input cost, from model prices, measured token usage and cache hits, and show estimates in chat."
+description_zh = "内测：先限制输入长度以减少出错，再按模型价格、实测 token 比值和缓存命中率，选择估算输入花费最低的历史窗口与裁剪保留比例，在聊天框显示预算和估算占用。价格和容量每天在线更新，查不到时用内置数据；容量未知的模型按 80K。"
 inject = ["ga.hooks"]
 provides = []
 
@@ -30,6 +30,16 @@ label = "Look up model prices online"
 label_zh = "在线获取模型价格"
 description = "Download the public price table from models.dev once a day to look up each model's cache discount and context capacity. The request contains no session data. Offline, the last download stays in use, or the built-in values if there is none. When off, only the built-in values are used."
 description_zh = "每天从 models.dev 下载一次公开价格表，用来查各模型的缓存折扣和上下文容量。请求不含任何会话内容。断网时沿用上次下载的数据，没有则用内置数据；关闭后只用内置数据。"
+
+[settings.focus_tokens]
+type = "integer"
+default = 64000
+min = 1000
+max = 2000000
+label = "Input length to stay under (tokens)"
+label_zh = "输入长度上限（token）"
+description = "Models make more mistakes on long input. The automatic window stops growing once a request reaches about this many input tokens (default 64000), even where a larger one would cost less. Raise it to save more, at the risk of more mistakes. The window still never drops below GA's native default (38K, DeepSeek 80K) or a smaller configured context_win. Manual rules are not affected."
+description_zh = "输入越长，模型越容易出错。一次请求的输入达到约这个长度时（默认 64000），自动窗口就不再放大，即使更大的窗口更省钱。调大更省钱，但出错可能增多。窗口仍不低于 GA 官方默认窗口（38K，DeepSeek 为 80K），模型自行配置更小的 context_win 时以其为准。手动规则不受影响。"
 
 [settings.default_capacity]
 type = "integer"

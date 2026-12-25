@@ -6,6 +6,7 @@
   const reasons = {
     cache: t('按缓存价格和命中率选定', 'Set from cache price and hit rate'),
     floor: t('缓存省得少，使用最小窗口', 'Caching saves little; using the minimum window'),
+    focus: t('输入再长更容易出错，不再放大窗口', 'Held here, as longer input brings more mistakes'),
     limit: t('已达窗口上限', 'At the window limit'),
     idle: t('缓存已过期，提前裁剪历史', 'Cache expired; history trimmed early'),
     manual: t('手动规则：固定窗口与保留比例', 'Manual rule: fixed window and keep rate'),

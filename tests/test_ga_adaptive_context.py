@@ -109,6 +109,9 @@ def store_prices(table):
     prices.save(paths.home() / (NAME + '-prices.json'), 'etag', table)
 
 
+UNCAPPED = {'focus_tokens': 2_000_000}  # Lifts the accuracy cap. Capacity still limits.
+
+
 @pytest.fixture
 def adapter(tmp_path, monkeypatch, request):
     from ga_harness.kernel import Runtime
@@ -279,7 +282,7 @@ def test_unlisted_model_grows_toward_default_capacity(adapter):
 
 
 @pytest.mark.parametrize('adapter,original,expected', [
-    ({'default_capacity': 200_000}, 1000, 100_000),
+    ({**UNCAPPED, 'default_capacity': 200_000}, 1000, 100_000),
     ({'default_capacity': 2_000}, 5000, 1_000),
     ({'default_capacity': 0}, 1000, 40_000),
     ({'default_capacity': True}, 1000, 40_000),
@@ -324,7 +327,8 @@ def test_automatic_window_never_drops_below_ga_default(adapter):
 
 
 @pytest.mark.parametrize('adapter,key,first', [
-    ({'_floor': None}, 'other', 62_500),  # 200K * .75 / .8 / 3, before anything is measured
+    ({'_floor': None}, 'other', 53_333),  # 64K / .4 / 3, before anything is measured
+    ({**UNCAPPED, '_floor': None}, 'other', 62_500),  # 200K * .75 / .8 / 3
     ({'_floor': None, 'default_capacity': 160_000}, 'other', 50_000),
     ({'_floor': None}, 'allowed', 1_250),
     ({'_floor': None, 'manual_rules': '[{"pattern":"*claude*","window":32000,"max_window":40000}]'},
@@ -339,7 +343,7 @@ def test_claude_defaults_give_way_to_user_settings(adapter, key, first):
     assert seen[-1] == first
 
 
-@pytest.mark.parametrize('adapter', [{'_floor': None}], indirect=True)
+@pytest.mark.parametrize('adapter', [{**UNCAPPED, '_floor': None}], indirect=True)
 def test_claude_plans_with_its_own_cache_price(adapter):
     rt, core, arm, seen = adapter
     sess = core.BaseSession()
@@ -354,10 +358,10 @@ def test_claude_plans_with_its_own_cache_price(adapter):
 
 
 @pytest.mark.parametrize('adapter, price, limit', [
-    ({'_prices': {'claude opus 5 6': [20, 200_000]}}, 20, 100_000),
-    ({'_prices': {'claude opus 5 6': [4, 120_000]}}, 4, 60_000),
-    ({'_prices': {'gpt 5 5': [20, 120_000]}}, 4, 100_000),  # not listed: built-in values
-    ({'_prices': {'claude opus 5 6': [20, 120_000]}, 'online_prices': False}, 4, 100_000),
+    ({**UNCAPPED, '_prices': {'claude opus 5 6': [20, 200_000]}}, 20, 100_000),
+    ({**UNCAPPED, '_prices': {'claude opus 5 6': [4, 120_000]}}, 4, 60_000),
+    ({**UNCAPPED, '_prices': {'gpt 5 5': [20, 120_000]}}, 4, 100_000),  # not listed: built-in values
+    ({**UNCAPPED, '_prices': {'claude opus 5 6': [20, 120_000]}, 'online_prices': False}, 4, 100_000),
 ], indirect=['adapter'])
 def test_online_prices_come_before_the_built_in_ones(adapter, price, limit):
     rt, core, arm, seen = adapter
@@ -369,6 +373,38 @@ def test_online_prices_come_before_the_built_in_ones(adapter, price, limit):
         report(rt, core, sess, 500)  # 0.5 tokens per unit -> limit = half the capacity
     assert rt.ctx.get('run.host').events[-1][1]['limit'] == limit
     assert seen[-1] == plan(600, limit, 0.6, (), price).window  # the fixture's floor is 600
+
+
+@pytest.mark.parametrize('adapter, tokens, window', [
+    ({'_floor': None}, 500, 42_666),  # 64K / .5 / 3, although a larger window would cost less
+    ({'_floor': None}, 620, 38_000),  # never below GA's default
+    ({'_floor': None, 'focus_tokens': 72_000}, 500, 48_000),
+    ({'_floor': None, 'focus_tokens': True}, 500, 42_666),
+], indirect=['adapter'])
+def test_automatic_window_stops_where_input_gets_long(adapter, tokens, window):
+    rt, core, arm, seen = adapter
+    sess = core.BaseSession()
+    sess.context_win, sess.model = 38_000, 'claude-opus-5-6'
+    for _ in range(2):
+        arm(sess, 'other')
+        core.trim_messages_history(['x' * 1000], sess)
+        report(rt, core, sess, tokens)
+    event = rt.ctx.get('run.host').events[-1][1]
+    assert (seen[-1], event['limit'], event['reason']) == (window, window, 'focus')
+
+
+@pytest.mark.parametrize('adapter', [
+    {'_floor': None, 'manual_rules': '[{"pattern":"*claude*","window":38000,"max_window":90000}]'},
+], indirect=True)
+def test_manual_range_may_go_past_the_accuracy_cap(adapter):
+    rt, core, arm, seen = adapter
+    sess = core.BaseSession()
+    sess.context_win, sess.model = 38_000, 'claude-opus-5-6'
+    for _ in range(2):
+        arm(sess, 'other')
+        core.trim_messages_history(['x' * 1000], sess)
+        report(rt, core, sess, 500)
+    assert seen[-1] == plan(38_000, 90_000, 0.6, (), 4).window > 42_666
 
 
 def test_foreign_or_stale_usage_is_ignored(adapter):
@@ -614,7 +650,7 @@ def test_builtin_is_opt_in(tmp_path):
         rt.ctx.provide('plugin.catalog', {'preferences': prefs, 'tree': tree})
         mount(rt, [entry('plugin-manager')], ms)
         manager = rt.ctx.get('plugin.manager')
-        assert ms[NAME].path.resolve() == ROOT and ms[NAME].version == '0.8.0'
+        assert ms[NAME].path.resolve() == ROOT and ms[NAME].version == '0.9.0'
         item = next(i for i in manager.catalog()['items'] if i['name'] == NAME)
         assert item['fields']['default_capacity']['default'] == 80000
         assert item['config']['default_capacity'] == 80000

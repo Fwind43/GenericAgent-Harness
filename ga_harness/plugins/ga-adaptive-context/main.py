@@ -19,6 +19,11 @@ CAPACITY = 80_000  # Default token capacity assumed for models that no table lis
 # Tokens per GA cost unit assumed for listed models until measured. Long prompts peak at
 # 0.9 in recorded sessions, which the quarter that ceiling() leaves free absorbs.
 RATE = 0.8
+# Input tokens per request to stay under. Recorded sessions had more mistakes beyond it.
+FOCUS = 64_000
+# Tokens per cost unit assumed for that cap until measured. Guessing high would shrink the
+# window, and so cut the history, at the start of every run.
+FOCUS_RATE = 0.4
 CAPACITY_RANGE = (1_000, 2_000_000)
 GA_DEFAULT_WINDOW = 38_000           # llmcore.BaseSession default context_win
 GA_DEFAULT_WINDOW_DEEPSEEK = 80_000  # llmcore default for deepseek models
@@ -43,7 +48,7 @@ EVENT = "plugin." + NAME + ".budget"
 
 def reading(data):
     if not isinstance(data, dict) or data.get("reason") not in (
-            "cache", "floor", "limit", "idle", "manual", "capacity"):
+            "cache", "floor", "focus", "limit", "idle", "manual", "capacity"):
         return None
     keys = ("original", "window", "limit", "cost")
     if any(type(data.get(k)) is not int or data[k] < 0 for k in keys):
@@ -200,9 +205,14 @@ def apply(ctx, config):
     table = load(price_file())[1] if online else {}
     limits = parse_limits(config.get("model_limits", "{}"))
     rules = parse_rules(config.get("manual_rules", "[]"))
-    default_capacity = config.get("default_capacity", CAPACITY)
-    if type(default_capacity) is not int or not CAPACITY_RANGE[0] <= default_capacity <= CAPACITY_RANGE[1]:
-        default_capacity = CAPACITY
+
+    def token_setting(name, default):
+        value = config.get(name, default)
+        valid = type(value) is int and CAPACITY_RANGE[0] <= value <= CAPACITY_RANGE[1]
+        return value if valid else default
+
+    default_capacity = token_setting("default_capacity", CAPACITY)
+    focus_tokens = token_setting("focus_tokens", FOCUS)
     debug = config.get("debug") is True
     local = threading.local()
     installed = None
@@ -258,6 +268,7 @@ def apply(ctx, config):
         else:
             # The floor decides what a cut keeps. The plan only adds headroom above it.
             floor = rule["window"] if rule else min(minimum, limit)
+            focused = False
             if rule:
                 known = limits.get(model) if isinstance(model, str) and model in limits else limits.get(key)
                 # Every run is a new process. Waiting for a measured rate would drop to the
@@ -265,10 +276,16 @@ def apply(ctx, config):
                 limit = rule["max_window"]
                 if known is not None:
                     limit = min(limit, ceiling(known, floor, rate or 1.0))
+            else:
+                # Longer input is less accurate, however little the cached part costs.
+                focus = max(minimum, int(focus_tokens / (rate or FOCUS_RATE)) // 3)
+                focused, limit = focus < limit, min(focus, limit)
             native = getattr(sess, "trim_keep_rate", 0.6)
             valid = type(native) in (int, float) and 0 < native <= 1
             best = plan(floor, limit, native if valid else 0.6, track["hits"], price)
             window, reason = best.window, best.reason
+            if focused and reason == "limit":
+                reason = "focus"
             keep = best.keep if valid else None  # GA deals with its own invalid rate.
         changed, track["window"] = track["window"] != window, window
 
