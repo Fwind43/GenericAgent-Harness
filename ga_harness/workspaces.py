@@ -29,7 +29,7 @@ class Workspaces:
         self.active = None
         sessions.root_scope = self.root_scope
         with sessions.lock:
-            sessions.current()
+            sessions.current(light=True)    # only sets up the tables; the messages are not needed
             with sessions._db() as db:
                 db.execute("""CREATE TABLE IF NOT EXISTS projects (
                     id TEXT PRIMARY KEY, name TEXT NOT NULL, workspace TEXT NOT NULL,
@@ -39,7 +39,10 @@ class Workspaces:
                     db.execute("ALTER TABLE projects ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
                 # Folders under projects_root whose project was deleted here; not re-listed.
                 db.execute("CREATE TABLE IF NOT EXISTS project_ignored (name TEXT PRIMARY KEY COLLATE NOCASE)")
-                db.execute("UPDATE sessions SET workspace=? WHERE workspace=''",
+                # `workspace` is stored behind the large `state`, so reading it from every row took 5 s of a
+                # start when the file was not cached. The subquery finds the rows in an index instead.
+                db.execute("UPDATE sessions SET workspace=? WHERE id IN "
+                           "(SELECT id FROM sessions WHERE workspace='')",
                            (self.default_workspace,))
 
     @staticmethod

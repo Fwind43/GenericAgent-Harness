@@ -51,6 +51,7 @@ import time
 import webbrowser
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from socketserver import TCPServer
 from urllib.parse import quote, urlsplit
 
 from ga_harness import model_keys, paths, presets, uploads
@@ -664,6 +665,12 @@ class _Server(ThreadingHTTPServer):
     # On Windows SO_REUSEADDR lets a second socket bind a port another server is already
     # listening on, so reusing the remembered port could silently share it; keep it off there.
     allow_reuse_address = os.name != "nt"
+
+    def server_bind(self):
+        # HTTPServer would also look up the full name of the host: 0.5 s of a start on Windows,
+        # for a name that nothing here uses.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 def _port_file():
@@ -2017,6 +2024,7 @@ class WebFrontend:
             self.log(f"[GenericAgent-Harness web] {url}  (Ctrl+C to stop)")
             progress("ready", url)
             self._write_ready()
+            self.ctx.emit("frontend.ready", {"url": url})
             if self.exit_on_stdin_eof:
                 self._watch_stdin()
             if task:

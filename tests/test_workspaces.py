@@ -1,5 +1,6 @@
 import os
 import time
+from contextlib import contextmanager
 from types import SimpleNamespace as NS
 
 import pytest
@@ -17,6 +18,30 @@ def setup(tmp_path):
 
 def project(ws, path, name="alpha", **fields):
     return ws.change(dict(action="create", name=name, workspace=str(path), **fields))
+
+
+def test_start_finds_chats_without_a_folder_in_an_index(tmp_path, monkeypatch):
+    _, sessions, _ = setup(tmp_path)
+    sid = sessions.current()["id"]
+    with sessions._db() as db:
+        db.execute("UPDATE sessions SET workspace='' WHERE id=?", (sid,))
+    statements, connect = [], sessions._db
+
+    @contextmanager
+    def traced(*args, **kwargs):
+        with connect(*args, **kwargs) as db:
+            db.set_trace_callback(statements.append)
+            yield db
+            db.set_trace_callback(None)
+
+    monkeypatch.setattr(sessions, "_db", traced)
+    ws = Workspaces(sessions, tmp_path)
+    with connect() as db:
+        assert db.execute("SELECT workspace FROM sessions WHERE id=?", (sid,)).fetchone()[0] == ws.default_workspace
+        plans = [r[3] for sql in statements if sql.startswith("UPDATE sessions SET workspace=")
+                 for r in db.execute("EXPLAIN QUERY PLAN " + sql)]
+    # Reading `workspace` from every row means reading all chats: 5 s of a start with real data.
+    assert plans and all("INDEX" in p for p in plans if p.startswith("SCAN"))
 
 
 def test_project_pin_persists_without_changing_scope_or_order(tmp_path):

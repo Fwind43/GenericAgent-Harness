@@ -8,6 +8,8 @@ import os
 import threading
 from pathlib import Path
 
+import pytest
+
 
 def _load_feishu():
     path = Path(__file__).resolve().parents[1] / "ga_harness" / "plugins" / "feishu" / "main.py"
@@ -288,3 +290,85 @@ def test_feishu_unknown_bot_id_treats_any_mention_as_addressed():
                     "content": json.dumps({"text": "@_user_1 ping"}), "chat_type": "group",
                     "mentions": ["ou_x"]})
     assert got == ["ping"] and adapter.bot_id == ""
+
+
+def _event(message_id, kind="im.message.receive_v1", **fields):
+    """What Feishu sends for a message in a group."""
+    message = {"message_id": message_id, "chat_id": "oc_1", "chat_type": "group", "message_type": "text",
+               "content": json.dumps({"text": "@_user_1 hi"}), **fields}
+    return json.dumps({"schema": "2.0", "header": {"event_id": message_id, "event_type": kind},
+                       "event": {"sender": {"sender_id": {"open_id": "ou_1"}}, "message": message}}).encode()
+
+
+def test_feishu_worker_reads_events_without_larks_models(monkeypatch):
+    worker = _load_ws_worker()
+    lines = []
+    monkeypatch.setattr(worker, "emit", lines.append)
+    take = worker._Handler().do_without_validation
+
+    take(_event("om_1", mentions=[{"key": "@_user_1", "id": {"open_id": "ou_bot"}, "name": "gah"}]))
+    take(_event("om_2", root_id="om_1", thread_id="omt_1"))
+    assert [m["message_id"] for m in lines] == ["om_1", "om_2"]
+    assert lines[0]["mentions"] == ["ou_bot"] and lines[0]["user"] == "ou_1" and not lines[0]["thread_id"]
+    assert lines[1]["mentions"] == [] and lines[1]["thread_id"] == "omt_1"
+
+    with pytest.raises(ValueError):  # lark's client then answers with an error, as with its own dispatcher
+        take(_event("om_3", "im.message.message_read_v1"))
+    assert len(lines) == 2
+
+
+LOAD = """
+import importlib.util, json, sys
+sys.path[:0] = sys.argv[2:]
+spec = importlib.util.spec_from_file_location("gah_feishu_ws_worker", sys.argv[1])
+worker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(worker)
+client, handler, _ = worker._load()
+print(json.dumps({"client": client.__module__, "handler": type(handler).__module__,
+                  "modules": sum(name.split(".")[0] == "lark_oapi" for name in sys.modules)}))
+"""
+
+
+def _load_in_new_process(*folders):
+    """The lines the worker writes while it loads lark, then one about what it got."""
+    import subprocess
+    import sys
+    r = subprocess.run([sys.executable, "-c", LOAD, _load_ws_worker().__file__, *map(str, folders)],
+                       capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert r.returncode == 0, r.stderr
+    return [json.loads(line) for line in r.stdout.splitlines()]
+
+
+@pytest.mark.skipif(importlib.util.find_spec("lark_oapi") is None, reason="lark-oapi is not installed")
+def test_feishu_worker_loads_only_larks_connection():
+    """All of lark is about 10,000 modules; importing them took 8 to 19 s per channel."""
+    (loaded,) = _load_in_new_process()  # no line about having loaded all of it
+    assert loaded["client"] == "lark_oapi.ws.client" and loaded["handler"] == "gah_feishu_ws_worker"
+    assert loaded["modules"] < 200
+
+
+def test_feishu_worker_falls_back_to_all_of_lark(tmp_path):
+    """A version whose client hands over events in another way still has to work."""
+    package = {
+        "__init__.py": "from .core.enum import LogLevel\n"
+                       "from .event.dispatcher_handler import EventDispatcherHandler\n"
+                       "from . import ws\n",
+        "core/__init__.py": "",
+        "core/enum.py": "import enum\n\n\nclass LogLevel(enum.Enum):\n    INFO = 20\n",
+        "event/__init__.py": "",
+        "event/dispatcher_handler.py": "class EventDispatcherHandler:\n"
+                                       "    builder = classmethod(lambda cls, *_: cls())\n"
+                                       "    register_p2_im_message_receive_v1 = lambda self, _: self\n"
+                                       "    build = lambda self: self\n",
+        "ws/__init__.py": "from .client import Client\n",
+        "ws/client.py": "class Client:\n"
+                        "    def received(self, handler, payload):\n"
+                        "        handler.dispatch(payload)\n",
+    }
+    for name, text in package.items():
+        path = tmp_path / "lark_oapi" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    log, loaded = _load_in_new_process(tmp_path)
+    assert "all of lark-oapi" in log["text"]
+    assert loaded["handler"] == "lark_oapi.event.dispatcher_handler"

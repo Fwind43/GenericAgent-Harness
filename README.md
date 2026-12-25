@@ -252,7 +252,8 @@ def apply(ctx, config):
 3. 前端对象实现 `main(task=None, timeout=None) -> int`：
    - `ctx.get("agent").run(task, timeout=...)` 发送任务，可以多轮调用；
    - `ctx.get("agent").abort()` 中止当前任务；
-   - 订阅 `ga-events` 的结构化事件来显示（见下节）。
+   - 订阅 `ga-events` 的结构化事件来显示（见下节）；
+   - 界面能接收消息时调用 `ctx.emit("frontend.ready", {"url": url})`（没有地址就传 `{}`）。`run-store` 收到后预备第一个 run 进程；不调用也能用，只是第一条消息多等约一秒。
 4. 用 `gah run --ui xxx` 启动（自动选 `ui-xxx`）。
 
 ### 输出事件规范

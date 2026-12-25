@@ -467,9 +467,15 @@ class Sessions:
             return [tuple(r) for r in db.execute(query("length"), args)]
 
     _COMPACT_MIN = 256 << 20   # free bytes worth a one-time VACUUM
+    _COMPACT_MAX = 64 << 20    # bytes left to copy, about 4 s; a start must not wait longer
 
     def _compact(self):
-        """Reclaim the space a finished migration or compression freed: one VACUUM on the next start."""
+        """Reclaim the space a finished migration or compression freed: one VACUUM on the next start.
+
+        The start waits for it, and it takes longer the more data is left: 222 s with 1.4 GB, while the
+        desktop app gives up after 120 s without progress. So only small databases shrink; in larger ones
+        the free pages are used for new data.
+        """
         with self._db() as db:
             if not db.execute("SELECT 1 FROM meta WHERE key='compact'").fetchone():
                 return
@@ -477,7 +483,7 @@ class Sessions:
             size = db.execute("PRAGMA page_size").fetchone()[0]
             free = db.execute("PRAGMA freelist_count").fetchone()[0] * size
             total = db.execute("PRAGMA page_count").fetchone()[0] * size
-        if free < self._COMPACT_MIN or free * 4 < total:
+        if free < self._COMPACT_MIN or free * 4 < total or total - free > self._COMPACT_MAX:
             return
         startup.progress("sessions", "compact")
         db = self._connect()
