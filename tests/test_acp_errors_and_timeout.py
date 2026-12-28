@@ -142,6 +142,52 @@ def test_unfinished_tool_call_silence_is_bounded(acp, monkeypatch):
     assert time.monotonic() - started >= 0.2
 
 
+SUBAGENT_TOOL_ID = "95fb8d21-0000-4000-8000-000000000001:call_1"
+
+
+def _named_tool_update(kind, status, tid, title=None):
+    update = {"sessionUpdate": kind, "toolCallId": tid, "status": status}
+    if title is not None:
+        update["title"] = title
+    return {"method": "session/update", "params": {"sessionId": "sess-1", "update": update}}
+
+
+@pytest.mark.parametrize("tid,title", [
+    ("call_1", "Run invoke_subagent"),
+    ("call_1", "invoke_subagent"),
+    (SUBAGENT_TOOL_ID, "Run read_file"),
+])
+def test_silent_subagent_keeps_the_prompt_alive(acp, tid, title):
+    client = _bare_client(acp, timeout=0.15)
+    client.inbox.put(_named_tool_update("tool_call", "in_progress", tid, title))
+    client.inbox.put(_named_tool_update("tool_call_update", "completed", tid))
+    threading.Timer(0.6, lambda: client.inbox.put({"id": 1, "result": {"stopReason": "end_turn"}})).start()
+    assert client.request("session/prompt", {}) == {"stopReason": "end_turn"}
+    assert not any(m.get("method") == "session/cancel" for m in client.sent)
+
+
+@pytest.mark.parametrize("title,status", [
+    ("Run invoke_subagent", "failed"),
+    ("grep invoke_subagent main.py", "completed"),
+])
+def test_calls_without_a_live_subagent_keep_the_inactivity_timeout(acp, title, status):
+    client = _bare_client(acp, timeout=0.05)
+    client.inbox.put(_named_tool_update("tool_call", "in_progress", "call_1", title))
+    client.inbox.put(_named_tool_update("tool_call_update", status, "call_1"))
+    with pytest.raises(acp.AcpError, match="without progress"):
+        client.request("session/prompt", {})
+
+
+def test_subagent_silence_is_bounded(acp, monkeypatch):
+    monkeypatch.setattr(acp, "TOOL_SILENCE_LIMIT", 0.4)
+    client = _bare_client(acp, timeout=0.05)
+    client.inbox.put(_named_tool_update("tool_call", "completed", "call_1", "Run invoke_subagent"))
+    started = time.monotonic()
+    with pytest.raises(acp.AcpError, match="without progress"):
+        client.request("session/prompt", {})
+    assert time.monotonic() - started >= 0.4
+
+
 def test_direct_request_surfaces_worker_user_error_without_polluting_reply(acp, monkeypatch, tmp_path):
     events = []
 

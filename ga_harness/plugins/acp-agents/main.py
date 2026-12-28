@@ -368,6 +368,10 @@ def _sanitize_user_detail(text, limit=240):
 # Longest silence tolerated while a tool call is unfinished, so a lost final status
 # cannot hold a turn forever.
 TOOL_SILENCE_LIMIT = 6 * 3600
+# Antigravity's subagent launcher completes at once while the subagent keeps working, and
+# the subagent's own tool calls arrive as "<conversation uuid>:<call id>" (#41).
+SUBAGENT_LAUNCH = re.compile(r'(?:Run\s+)?invoke_subagent', re.I)
+SUBAGENT_CALL = re.compile(r'([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}):.+', re.I | re.S)
 
 
 class AcpError(RuntimeError):
@@ -454,6 +458,9 @@ class Acp:
         # Tool calls without a terminal status: an agent waiting on its own background
         # command sends nothing until that command ends (#39).
         running, heard = set(), time.monotonic()
+        # Subagents started during this prompt. Their thinking is not forwarded and nothing
+        # reports their end, so they count as pending until the prompt returns (#41).
+        subagents = set()
         while True:
             if self.stopped() and not cancelled:
                 cancelled = True
@@ -464,7 +471,7 @@ class Acp:
                     raise AcpError('canceled', user_message='canceled')
             if not cancelled and deadline is not None and (
                     (self.is_busy and self.is_busy())
-                    or (running and time.monotonic() - heard < TOOL_SILENCE_LIMIT)):
+                    or ((running or subagents) and time.monotonic() - heard < TOOL_SILENCE_LIMIT)):
                 deadline = time.monotonic() + limit
             if deadline is not None and time.monotonic() >= deadline:
                 if cancelled:
@@ -513,6 +520,13 @@ class Acp:
                         running.discard(tid)
                     elif status or update['sessionUpdate'] == 'tool_call':
                         running.add(tid)
+                    child = SUBAGENT_CALL.fullmatch(str(tid or ''))
+                    if child:
+                        subagents.add(child.group(1))
+                    elif status == 'failed':
+                        subagents.discard(tid)
+                    elif SUBAGENT_LAUNCH.fullmatch(str(update.get('title') or '').strip()):
+                        subagents.add(tid)
                 if not self.mute and self.on_update and body.get('sessionId') == self.session:
                     self.on_update(body.get('update') or {})
             elif op == 'session/request_permission' and 'id' in msg:
