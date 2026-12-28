@@ -33,6 +33,14 @@ max = 14400
 label = "ACP inactivity timeout in seconds (0 = unlimited, 1–14400)"
 label_zh = "ACP 无进展超时秒数（0 表示不限，1–14400）"
 
+[settings.idle_ttl]
+type = "integer"
+default = 600
+min = 0
+max = 86400
+label = "Keep an idle agent process for follow-up messages, in seconds (0 = stop after every message)"
+label_zh = "Agent 进程空闲保留秒数，供后续消息直接复用（0 表示每条消息后退出）"
+
 [settings.ga_memory]
 type = "boolean"
 default = true

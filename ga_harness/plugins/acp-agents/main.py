@@ -23,6 +23,7 @@ from types import SimpleNamespace
 from ga_harness.worker import RpcError, WorkerUserError
 
 DIRECT_RPC = 'acp-agents.direct'
+POOL_RPC = 'acp-agents.pool'
 # The host answers the binding lookup on a busy shared lock (big transcripts, many
 # concurrent runs); a slow answer must degrade to a plain GA turn, never fail the run.
 DIRECT_RPC_TIMEOUT = 30
@@ -384,9 +385,9 @@ class Acp:
     """Minimal ACP client: one agent process, synchronous requests, callbacks for updates."""
 
     def __init__(self, spec, cwd, timeout=1800, stopped=lambda: False, on_update=None,
-                 permission='allow', is_busy=None):
-        argv = resolve(spec)
-        if not argv:
+                 permission='allow', is_busy=None, leased=None):
+        argv = resolve(spec) if leased is None else None
+        if leased is None and not argv:
             missing = (f'找不到 {spec["command"][0]}：请安装 {spec["name"]} 并登录，'
                        '或在 ACP 插件设置 custom_agents 中指定命令绝对路径。')
             raise AcpError(missing, user_message=missing)
@@ -402,9 +403,13 @@ class Acp:
         self.serial = 0
         self.stderr = []
         self.caps = {}
-        self.proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, start_new_session=os.name != 'nt',
-                                     creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+        self.leased = leased  # a pool.PooledProcess: the host owns the process (see pool.py)
+        if leased is not None:
+            self.proc, self.stderr = leased, leased.log
+        else:
+            self.proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE, start_new_session=os.name != 'nt',
+                                         creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
         from queue import Queue
         self.inbox = Queue()
         threading.Thread(target=self._read, daemon=True, name='acp-read').start()
@@ -581,6 +586,9 @@ class Acp:
         return result, False
 
     def close(self):
+        if self.leased is not None:
+            self.leased.close()  # without a release before it, the host stops the process
+            return
         try:
             self.proc.stdin.close()
         except (OSError, ValueError):
@@ -731,7 +739,25 @@ def _preset_brief(sessions, sid):
     return {'id': info['id'], 'name': info['name'], 'disable_tools': info['disable_tools']}
 
 
-def direct_store(runs, sessions, config):
+def idle_ttl(config):
+    """Seconds an idle agent process is kept for the next message; 0 = one process per message."""
+    raw = config.get('idle_ttl')
+    return 600 if raw in (None, '') else max(0, min(int(raw), 86400))
+
+
+def pool_module():
+    """The sibling pool.py (plugins are loaded by path, not as packages)."""
+    import importlib.util
+    name = 'gah_acp_agents_pool'
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parent / 'pool.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.modules[name] = module
+    return sys.modules[name]
+
+
+def direct_store(runs, sessions, config, on_agent=None):
     import sqlite3
     from contextlib import closing
 
@@ -994,6 +1020,8 @@ def direct_store(runs, sessions, config):
                 for key in ('model', 'effort'):
                     if key in changes:
                         db.execute(f'UPDATE direct SET {key}=? WHERE sid=?', (changes[key] or None, sid))
+        if on_agent is not None and 'agent' in changes:
+            on_agent(sid, changes['agent'])
         return read(sid)
 
     return rpc, route, bind, read
@@ -1001,7 +1029,15 @@ def direct_store(runs, sessions, config):
 
 def mount_web(ctx, config):
     runs, sessions = ctx.get('runs'), ctx.get('sessions')
-    direct_rpc, route, bind, read = direct_store(runs, sessions, config)
+    ttl, pool = idle_ttl(config), None
+    if ttl:
+        pool = pool_module().AgentPool(stop_tree, ttl=ttl, exists=sessions.exists)
+        ctx.scope.add(pool.close)
+        ctx.scope.add(runs.register_rpc(POOL_RPC, lambda body, call: pool.lease(
+            call.session_id, body['agent'], fingerprint=body['fingerprint'], argv=body['argv'], cwd=body['cwd'],
+            env=body.get('env'), session=body.get('session'), choice=body.get('choice'),
+            bridge=body.get('bridge'))))
+    direct_rpc, route, bind, read = direct_store(runs, sessions, config, on_agent=pool.retain if pool else None)
     ctx.scope.add(runs.register_rpc(DIRECT_RPC, direct_rpc))
     # Other plugins (the conductor) bind sessions to agents through this service:
     # list() -> [{key, name, ...}], bind(sid, agent=, model=, effort=), binding(sid).
@@ -1131,7 +1167,13 @@ class Turn:
 
     def start(self):
         self.emit('turn.start')
+        self.llm_started()
         self.emit('assistant.text', summary='', reply='')
+
+    def llm_started(self):
+        """Let the UI count this step's time live, including an agent cold start (#42)."""
+        waited = 0.0 if self.llm_phase_start is None else max(0.0, time.monotonic() - self.llm_phase_start)
+        self.emit('llm.start', started=round(time.time() - waited, 3))
 
     @staticmethod
     def summary(thinking):
@@ -1162,6 +1204,7 @@ class Turn:
         self.turn_ttft = None
         self.turn_ttft_known = ttft_known
         self.emit('turn.start')
+        self.llm_started()
 
     def mark(self):
         now = time.monotonic()
@@ -1745,6 +1788,27 @@ def _direct_call(bridge, body):
         return None
 
 
+def lease_agent(bridge, config, key, spec, cwd, *, session, choice, server, tools_key):
+    """Borrow this session's agent process from the host. None: start one for this run only."""
+    if not idle_ttl(config):
+        return None
+    try:
+        argv = resolve(spec)
+        if not argv:
+            return None  # Acp reports the missing command
+        env = dict(spec.get('env') or {})
+        # Anything fixed when the process or its MCP server starts; a change needs a new process.
+        fixed = json.dumps([argv, env, cwd, tools_key], sort_keys=True, ensure_ascii=False, default=str)
+        lease = bridge.call(POOL_RPC, {
+            'agent': key, 'fingerprint': hashlib.sha256(fixed.encode('utf-8')).hexdigest(),
+            'argv': argv, 'cwd': cwd, 'env': env, 'session': session, 'choice': choice,
+            'bridge': {'port': server.port, 'token': server.token} if server else None}, timeout=60)
+    except Exception as exc:
+        logging.getLogger('gah.acp').info('no pooled %s process: %s', key, exc)
+        return None
+    return lease if isinstance(lease, dict) and lease.get('port') and lease.get('mcp_token') else None
+
+
 def direct_request(ctx, config, request, nxt):
     bridge = ctx.get('run.host')
     query = request.get('query') if isinstance(request.get('query'), str) else ''
@@ -1854,7 +1918,7 @@ def direct_request(ctx, config, request, nxt):
             server = ConductorBridge(conductor, on_tool_result=lambda: consume_steers(mid_tool=True))
             bridged_plugin_names = []
         else:
-            bridged_plugin_names = []
+            bridged_plugin_names, bridged_schemas = [], []
             if ga_tools is not None or swarm is not None:
                 adapter = (SwarmToolsAdapter(ctx, ga_tools, swarm, disabled_tools) if swarm is not None
                            else WorkerToolsAdapter(ctx, ga_tools, disabled=disabled_tools))
@@ -1862,14 +1926,50 @@ def direct_request(ctx, config, request, nxt):
                 if bridged_schemas:
                     server = ConductorBridge(adapter, on_tool_result=lambda: consume_steers(mid_tool=True))
                     bridged_plugin_names = _schema_tool_names(bridged_schemas)
-        client = Acp(spec, cwd, timeout=timeout, stopped=bridge.cancelled.is_set,
-                     on_update=turn.update, permission=config.get('permission') or 'allow',
-                     is_busy=lambda: bool(server and server.active > 0))
-        client.initialize()
         root = ga_root()
         ga_on = bool(config.get('ga_tools', True) and root is not None and (root / 'ga.py').is_file())
-        tools = ga_tools_server(root if ga_on else None, cwd, server, disable_tools=disabled_tools)
-        result, resumed = client.open(cwd, binding.get('acp_session'), [tools] if tools else [])
+        choice = {'model': model, 'effort': effort}
+        tools_key = [str(root) if ga_on else None, sorted(disabled_tools),
+                     conductor.tools() if conductor is not None else bridged_schemas]
+        while True:
+            lease = lease_agent(bridge, config, key, spec, cwd, session=binding.get('acp_session'),
+                                choice=choice, server=server, tools_key=tools_key)
+            hot, found, leased = bool(lease and lease.get('hot')), None, None
+            try:
+                if lease:
+                    leased = pool_module().PooledProcess(lease)
+                client = Acp(spec, cwd, timeout=timeout, stopped=bridge.cancelled.is_set,
+                             on_update=turn.update, permission=config.get('permission') or 'allow',
+                             is_busy=lambda: bool(server and server.active > 0),
+                             **({'leased': leased} if leased else {}))
+                if hot:
+                    # Initialized, session open, MCP server running: go straight to the prompt.
+                    state = lease['state']
+                    client.caps, client.session, client.serial = state['caps'], state['session'], state['serial']
+                    result, resumed = state['result'], True
+                    found = options_of(result)
+                    for name, value in (state.get('choice') or {}).items():
+                        if value and found.get(name):
+                            found[name]['current'] = value  # set by an earlier run, after `result`
+                    apply_choice(client, found, 'model', model)
+                    apply_choice(client, found, 'effort', effort)
+                    if leased.poll() is not None:
+                        raise AcpError('the idle agent process has exited')
+                else:
+                    client.initialize()
+                    # The host's port outlives this run, so a pooled agent's MCP server can too.
+                    link = (SimpleNamespace(port=lease['port'], token=lease['mcp_token'])
+                            if lease and server else server)
+                    tools = ga_tools_server(root if ga_on else None, cwd, link, disable_tools=disabled_tools)
+                    result, resumed = client.open(cwd, binding.get('acp_session'), [tools] if tools else [])
+                break
+            except (OSError, AcpError):
+                if not hot or bridge.cancelled.is_set():
+                    raise
+                # Nothing was sent to the model yet: drop the idle process and start a new one.
+                if leased:
+                    leased.close()
+                client = None
         resume_failed = bool(binding.get('acp_session') and not resumed)
         after_ask = {**ask, 'handoff': {'agent': key, 'acp_session': client.session,
                                         'resumed': resumed, 'resume_failed': resume_failed}}
@@ -1878,9 +1978,10 @@ def direct_request(ctx, config, request, nxt):
         after = _direct_call(bridge, after_ask)
         handoff = after.get('handoff') if isinstance(after, dict) else None
         preset_ctx = after.get('preset') if isinstance(after, dict) else None
-        found = options_of(result)
-        apply_choice(client, found, 'model', model)
-        apply_choice(client, found, 'effort', effort)
+        if found is None:
+            found = options_of(result)
+            apply_choice(client, found, 'model', model)
+            apply_choice(client, found, 'effort', effort)
         # Nothing picked: record the level the agent reports it is using.
         shown = effort_label(found, effort or (found.get('effort') or {}).get('current'))
         if shown and shown != effort:
@@ -1937,6 +2038,12 @@ def direct_request(ctx, config, request, nxt):
             try:
                 bridge.call(DIRECT_RPC, ack_body, timeout=10)
             except Exception:
+                pass
+        if leased and stop_reason != 'cancelled' and not bridge.cancelled.is_set():
+            try:  # hand the agent back for the next message; otherwise the host stops it
+                leased.release({'session': client.session, 'caps': client.caps, 'serial': client.serial,
+                                'choice': choice, 'result': result})
+            except OSError:
                 pass
     except (OSError, ValueError, AcpError) as exc:
         error = str(exc)
