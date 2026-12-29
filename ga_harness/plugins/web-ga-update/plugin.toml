@@ -1,0 +1,6 @@
+name = "web-ga-update"
+category = "ui"
+entry = "main:apply"
+description = "Check for and install upstream GenericAgent updates from the web UI. Fast-forward only; uncommitted local edits are merged and backed up, and a conflict changes nothing."
+description_zh = "在网页界面检查并安装 GenericAgent 上游更新。只做快进更新；未提交的本地修改会合并保留并备份，有冲突时不改动任何文件。"
+inject = ["web.host", "runs?"]

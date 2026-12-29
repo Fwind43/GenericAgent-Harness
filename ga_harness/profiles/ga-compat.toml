@@ -112,6 +112,10 @@ name = "web-sidebar"
 [[plugins]]
 name = "web-usage"
 
+# Settings page that checks for and installs upstream GenericAgent updates
+[[plugins]]
+name = "web-ga-update"
+
 # Settings page that imports GA Admin chats as continuable sessions (Admin files are only read)
 [[plugins]]
 name = "admin-import"

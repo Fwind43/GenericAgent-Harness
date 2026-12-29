@@ -66,7 +66,7 @@ def _tree(args, manifests=None):
                 tree.insert(index, {"name": "run-store", "config": {}, "disabled": False})
     if args.ga_root:
         for e in tree:
-            if e["name"].startswith("ga-") or e["name"] == "session-store":
+            if e["name"].startswith("ga-") or e["name"] in ("session-store", "web-ga-update"):
                 e["config"].setdefault("ga_root", args.ga_root)
     return tree
 

@@ -1,0 +1,34 @@
+/* GenericAgent update panel, themed by the host palette. */
+.gah-dialog.gu-dialog{width:min(640px,calc(100vw - 32px));max-width:none;border-radius:16px}
+.gu-dialog .gu-head{padding:22px 24px}
+.gu-dialog .gu-head h2{font-size:19px;line-height:1.4}
+.gu-dialog .gu-head p{margin:4px 0 0;color:var(--muted);font-size:12px;line-height:1.5}
+.gu-dialog .gu-body{padding:16px 24px 24px;font-size:13px;line-height:1.5}
+.gu-dialog .gu-body p{margin:12px 0 0}
+.gu-dialog .gu-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.gu-dialog .gu-spacer{flex:1}
+.gu-dialog .gu-git{flex-wrap:nowrap;gap:14px;margin-top:14px;padding:8px 10px;border-radius:8px;background:var(--surface-muted)}
+.gu-dialog .gu-git span{flex:1;min-width:0}
+.gu-dialog .btn{min-height:34px;padding:6px 12px;border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--text);font:inherit;white-space:nowrap;cursor:pointer}
+.gu-dialog .btn:hover:not(:disabled){background:var(--surface-muted)}
+.gu-dialog .btn:disabled{opacity:.5;cursor:default}
+.gu-dialog .btn.primary,.gu-dialog .btn.primary:hover:not(:disabled){background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+.gu-dialog .btn.primary:hover:not(:disabled){opacity:.88}
+.gu-dialog .gu-source{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;margin:14px 0 0}
+.gu-dialog .gu-source span,.gu-dialog .gu-source small{color:var(--muted)}
+.gu-dialog .gu-source small{flex-basis:100%}
+.gu-dialog .gu-source select{min-height:34px;padding:6px 10px;border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--text);font:inherit}
+.gu-dialog .gu-meta{display:grid;grid-template-columns:max-content 1fr;gap:6px 14px;margin:14px 0 0}
+.gu-dialog .gu-meta dt{color:var(--muted)}
+.gu-dialog .gu-meta dd{margin:0;word-break:break-all}
+.gu-dialog .gu-mirror{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;margin:10px 0 0}
+.gu-dialog .gu-mirror input{flex:1;min-width:0;min-height:34px;padding:6px 10px;border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--text);font:inherit}
+.gu-dialog .gu-mirror small{flex-basis:100%;color:var(--muted)}
+.gu-dialog .gu-error{color:#c0392b}
+.gu-dialog .gu-note{padding:8px 10px;border-radius:8px;background:var(--surface-muted)}
+.gu-dialog code{font-family:var(--mono,ui-monospace,Consolas,monospace);font-size:12px;word-break:break-all}
+.gu-dialog .gu-files{margin:6px 0 0;padding-left:18px}
+.gu-dialog .gu-commits{margin:16px 0 0;padding:12px 0 0;border-top:1px solid var(--border);list-style:none}
+.gu-dialog .gu-commits li{display:flex;gap:10px;padding:4px 0}
+.gu-dialog .gu-commits span{flex:1;min-width:0;overflow-wrap:anywhere}
+.gu-dialog .gu-commits code,.gu-dialog .gu-commits time{flex:none;color:var(--muted)}
