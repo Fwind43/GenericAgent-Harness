@@ -141,6 +141,10 @@ name = "scheduler"
 [[plugins]]
 name = "session-title"
 
+# next-message suggestions as grey text in the empty input box (off until enabled in Settings)
+[[plugins]]
+name = "web-suggest"
+
 # conductor event reflections (watcher scripts that wake a conductor session); required by conductor
 [[plugins]]
 name = "conductor-reflect"

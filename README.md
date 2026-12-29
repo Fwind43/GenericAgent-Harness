@@ -74,6 +74,7 @@ CLI 默认把配置、插件设置、上传文件和聊天记录放在 `~/.ga-ha
 | `web-sidebar` | 右侧工作台：顶栏按钮开合、可拖拽调宽；懒加载文件树（Git 状态着色、文件名搜索）、代码/Markdown/图片查看与文本编辑保存，以及 Git 变更列表与只读 diff；读写限定在会话工作区内 |
 | `worldline` | 消息编辑、重新生成、分支切换与在新对话中分支 |
 | `run-queue` | 运行中发送的消息进入队列，可编辑、取消，或“引导”在下一轮非打断注入当前任务（worker 侧由 `ga-steer` 实现） |
+| `web-suggest` | 默认关闭：回复完成后用会话当前模型额外请求一次（消耗 token），预测你可能要发的下一句，以灰字显示在空输入框中；Tab 填入但不发送，Esc 关闭。需要 GenericAgent 自带 `frontends/suggest.py` |
 | `plugin-control` | 新增 `plugin_control` 工具：Agent 列出、启用、停用或重新扫描插件，即时生效；仅由需要它的模式（如创造模式）启用 |
 | `vlm-tool` | 新增 `vision_ask` 工具：自带视觉请求（Claude `/messages`、OpenAI `chat/completions`/`responses`），模型可选“跟随当前模型”（故障转移组依次尝试）或 mykey.py 中任一模型 |
 | `ui-cli` | 单次任务：流式输出后退出（默认前端） |
