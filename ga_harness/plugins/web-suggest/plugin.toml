@@ -1,11 +1,11 @@
 name = "web-suggest"
 version = "0.1.0"
-category = "extension"
+category = "ui"
 entry = "main:apply"
 inject = ["ga.hooks"]
 provides = []
-description = "Next-message suggestions: after a reply, predict what you may send next and show it as grey text in the empty input box. Tab fills it in without sending, Esc dismisses it."
-description_zh = "下一句建议：回复结束后预测你可能要发的下一条消息，以灰字显示在空输入框中。按 Tab 填入（不会发送），按 Esc 关闭。"
+description = "Next-message suggestions: after a reply, predict what you may send next and show it as grey text in the empty input box. Tab fills it in without sending, Esc dismisses it. Loop, in the \"+\" menu, writes and sends the next message by itself for up to 10 rounds."
+description_zh = "下一句建议：回复结束后预测你可能要发的下一条消息，以灰字显示在空输入框中。按 Tab 填入（不会发送），按 Esc 关闭。输入框“+”菜单中的 Loop 会自动写出并发送下一条消息，最多 10 轮。"
 
 [settings.auto]
 type = "boolean"

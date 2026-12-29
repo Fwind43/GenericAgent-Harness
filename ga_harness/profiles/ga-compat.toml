@@ -141,7 +141,8 @@ name = "scheduler"
 [[plugins]]
 name = "session-title"
 
-# next-message suggestions as grey text in the empty input box (off until enabled in Settings)
+# next-message suggestions as grey text in the empty input box (off until enabled in Settings);
+# also Loop in the "+" menu, which writes and sends the next message by itself (started per chat)
 [[plugins]]
 name = "web-suggest"
 

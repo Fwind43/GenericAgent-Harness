@@ -1,0 +1,6 @@
+.gah-loop-bar{display:flex;align-items:center;gap:8px;min-width:0;padding:4px 10px;font-size:12px;color:var(--muted)}
+.gah-loop-bar b{flex:none;color:var(--accent);font-weight:600}
+.gah-loop-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.gah-loop-bar input{flex:1;min-width:0;height:26px;padding:0 8px;border:1px solid var(--border);border-radius:6px;background:transparent;color:var(--text);font:inherit}
+.gah-loop-bar button{flex:none;height:26px;padding:0 8px;border:0;border-radius:6px;background:var(--surface-muted);color:var(--text);font:inherit;cursor:pointer}
+.gah-loop-bar button:disabled{opacity:.5;cursor:default}
