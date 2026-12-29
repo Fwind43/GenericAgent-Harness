@@ -49,7 +49,7 @@ def rejected_limit(err: str, sent: int):
 def make_raw_ask(orig, floor: int, escalate: bool):
     learned = {}
 
-    def raw_ask(self, messages):
+    def raw_ask(self, messages, *args, **kwargs):  # newer GA also passes a stats dict
         saved = self.max_tokens
         base = saved or GA_DEFAULT
         key = (self.api_base, self.model)
@@ -59,7 +59,7 @@ def make_raw_ask(orig, floor: int, escalate: bool):
         try:
             while True:
                 sent = self.max_tokens = tries.pop(0)
-                gen, first, again = orig(self, messages), True, False
+                gen, first, again = orig(self, messages, *args, **kwargs), True, False
                 try:
                     while True:
                         chunk = next(gen)

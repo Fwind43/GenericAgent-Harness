@@ -96,6 +96,26 @@ def test_floor(url, env, model, cfg, want):
     assert ask(s)[0] == "hi" and Srv.seen == [want] and s.max_tokens == cfg.get("max_tokens")
 
 
+def test_ask_with_session_stats(url, env):
+    """Newer GA calls raw_ask(messages, stats); ask() is the path every direct Claude session uses."""
+    s = sess(url)
+    g = s.ask({"role": "user", "content": [{"type": "text", "text": "q"}]})
+    assert "hi" in "".join(c for c in g if isinstance(c, str)) and Srv.seen == [32000]
+
+
+def test_wrapper_forwards_extra_args():
+    got = []
+    def orig(self, messages, stats=None):
+        got.append(stats)
+        yield "hi"
+        return [{"type": "text", "text": "hi"}]
+    s = types.SimpleNamespace(max_tokens=None, api_base="u", model="claude-sonnet-4-5")
+    wrapped, stats = co.make_raw_ask(orig, 32000, True), {}
+    assert list(wrapped(s, [], stats)) == ["hi"] and list(wrapped(s, [], stats=stats)) == ["hi"]
+    assert list(wrapped(s, [])) == ["hi"]
+    assert got[0] is stats and got[1] is stats and got[2] is None
+
+
 def test_escalate_then_back(url, env):
     s = sess(url); Srv.script[:] = ["cut", "ok", "ok"]
     for _ in range(3): ask(s)
