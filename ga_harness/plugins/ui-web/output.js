@@ -25,9 +25,15 @@
           /([、。，．；：！？…—）］｝〉》」』】〕〗〙〛’”]\*\*(?!\*))([^\s\p{P}\p{S}])/gu,
           (_, closing, next) => closing + ' '.repeat(next.length)
         );
-        if (relaxed === mask) return false;
+        // Mirror case for the opening side: 把**「标题」**写 — a letter before
+        // ** and CJK opening punctuation after it. Marked reads the opening
+        // from src, so relax via prevChar (only consulted for flanking checks).
+        const opening = /^\*\*(?!\*)[（［｛〈《「『【〔〖〘〚‘“]/u.test(src)
+          && /^[\p{L}\p{N}]$/u.test(prevChar || '');
+        if (relaxed === mask && !opening) return false;
         // Keep Marked's delimiter balancing, nesting and original source slices.
-        return window.marked.Tokenizer.prototype.emStrong.call(this, src, relaxed, prevChar) || false;
+        return window.marked.Tokenizer.prototype.emStrong.call(
+          this, src, relaxed, opening ? ' ' : prevChar) || false;
       }
     }
   });
