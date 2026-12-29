@@ -166,6 +166,9 @@ export function App() {
   // A draft must land somewhere visible: leave a view that hides the composer.
   useEffect(() => host.on('draft', value => { if (!showsComposer(views.getSnapshot())) views.select(CHAT_VIEW); setDraft(String(value)); requestAnimationFrame(() => input.current?.focus()); }), []);
   useEffect(() => { host.emit('composer-draft', draft); }, [draft]);
+  // Plugins may replace the empty composer's placeholder; an empty value restores the default.
+  const [composerHint, setComposerHint] = useState('');
+  useEffect(() => host.on('composer-hint', value => setComposerHint(typeof value === 'string' ? value : '')), []);
   // Paste files anywhere on the page (e.g. an empty new chat before the composer has
   // focus); text pastes and pastes into other editable fields are left alone.
   const addFilesRef = useRef(addFiles); addFilesRef.current = addFiles;
@@ -408,7 +411,7 @@ export function App() {
         onDrop={event => { if (!event.dataTransfer.files.length) return; event.preventDefault(); setDragging(false); addFiles(event.dataTransfer.files); input.current?.focus(); }}>
         <Slot name="composer-top" />
         <PendingStrip items={files} onRemove={removeFile} />
-        <textarea id="input" ref={input} rows={1} autoFocus value={draft} placeholder={T('给 GenericAgent 发消息…', 'Message GenericAgent…')} aria-label={T('消息', 'Message')} onChange={event => setDraft(event.target.value)} onPaste={event => { if (event.clipboardData.files.length) { event.preventDefault(); addFiles(event.clipboardData.files); } }} onFocus={() => host.emit('composer-focus', true)} onBlur={() => host.emit('composer-focus', false)} onKeyDown={event => {
+        <textarea id="input" ref={input} rows={1} autoFocus value={draft} placeholder={composerHint || T('给 GenericAgent 发消息…', 'Message GenericAgent…')} aria-label={T('消息', 'Message')} onChange={event => setDraft(event.target.value)} onPaste={event => { if (event.clipboardData.files.length) { event.preventDefault(); addFiles(event.clipboardData.files); } }} onFocus={() => host.emit('composer-focus', true)} onBlur={() => host.emit('composer-focus', false)} onKeyDown={event => {
           host.emit('composer-key', event);
           if (event.defaultPrevented) return;
           if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); }
