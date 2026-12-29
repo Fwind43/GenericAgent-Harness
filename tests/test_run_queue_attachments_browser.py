@@ -7,6 +7,7 @@ import importlib.util
 import struct
 import threading
 import zlib
+from types import SimpleNamespace
 
 import pytest
 
@@ -166,11 +167,8 @@ def test_running_task_queues_message_with_image(queue_app):
 
 
 def test_live_composer_steers_current_run(queue_app, monkeypatch):
-    """Use the real Live menu and queue, but no recorder, model or worker."""
-    from tests.test_ga_live_plugin import load
-
+    """A live-input plugin (`ga-live.mode`) is on for the chat; the real queue steers plain text."""
     fe, agent, base, qctx, _ = queue_app
-    live = load()
     runs = qctx.get("runs")
     pushed = []
     first_pending, acknowledge = threading.Event(), threading.Event()
@@ -182,7 +180,7 @@ def test_live_composer_steers_current_run(queue_app, monkeypatch):
             return acknowledge.wait(10)
         return data["text"] != "这条发送失败"
 
-    # Exercise the parallel host contract: an idle Live toggle is followed by
+    # Exercise the parallel host contract: a snapshot with live input on is followed by
     # a run.started delta, not a new snapshot with plugin-specific fields.
     def start(task, *, session_id, **kwargs):
         assert not agent.busy.is_set()
@@ -201,9 +199,7 @@ def test_live_composer_steers_current_run(queue_app, monkeypatch):
     monkeypatch.setattr(runs, "live_snapshot", lambda *a, **kw: None, raising=False)
     monkeypatch.setattr(runs, "push", push)
     monkeypatch.setattr(runs, "register_rpc", lambda name, fn: lambda: None, raising=False)
-    monkeypatch.setattr(live, "_model_choices", lambda: [])
-    live.mount_web(qctx, {"demo": True})
-    qctx.extra["ga-live.mode"] = qctx.provided["ga-live.mode"]
+    qctx.extra["ga-live.mode"] = SimpleNamespace(enabled=lambda sid: True)
     with pw.sync_playwright() as p:
         browser = _launch_browser(p)
         try:
@@ -211,13 +207,6 @@ def test_live_composer_steers_current_run(queue_app, monkeypatch):
             page.add_init_script("localStorage.setItem('gah-lang', 'zh');")
             page.set_default_timeout(8000)
             page.goto(base)
-            page.locator(".gah-attach-btn").click()
-            page.get_by_role("menuitemcheckbox").filter(has_text="GA Live").click()
-            dialog = page.locator(".ga-live-picker")
-            pw.expect(dialog).to_contain_text("发送纯文字即可引导当前任务")
-            dialog.locator('button[type="submit"]').click()
-            pw.expect(dialog).not_to_be_visible()
-
             composer, send = page.locator("#input"), page.locator("#send")
             composer.fill("hold")
             send.click()

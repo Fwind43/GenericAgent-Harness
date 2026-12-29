@@ -144,7 +144,7 @@ def apply(ctx, config):
         return sid
 
     def _live_enabled(sid):
-        mode = ctx.get("ga-live.mode")
+        mode = ctx.get("ga-live.mode")  # provided by live-input plugins such as skydive (not bundled)
         return bool(mode and runs is not None and mode.enabled(sid))
 
     def snapshot(data, nxt=None):
@@ -211,7 +211,7 @@ def apply(ctx, config):
             item["attachments"] = files
         with lock:
             _items(sid).append(item)
-        # Long-lived chats (Swarm / Conductor / Manager; text-only for GA Live) auto-steer
+        # Long-lived chats (Swarm / Conductor / Manager; text-only for live input) auto-steer
         # directly into the running turn so messages (including images/files) never stall in queue.
         if _auto_steer(sid, has_files=bool(files)):
             # Deliver at the next turn boundary without interrupting a running tool.
