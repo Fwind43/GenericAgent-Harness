@@ -694,7 +694,7 @@ const MessageView = memo(function MessageView({ message: m, last, foldKey, foldC
       {m.reasoning_effort?.trim() && <span className="reasoning-effort" title={T('本条回复的思考强度：', 'Reasoning effort for this reply: ') + m.reasoning_effort.trim()}>{m.reasoning_effort.trim()}</span>}
       <MessageTime message={m} />
     </div>}
-    {m.role === 'user' ? <>{m.source === 'conductor' && <div className="msg-source conductor">{T('来自指挥家', 'From Conductor')}</div>}<MessageAttachments items={m.attachments} />{m.text ? <div className="body">{m.text}</div> : null}<MessageTime message={m} /></> : body ? <TalkBody items={body} /> : m.role === 'assistant' && turns.length ? <StepsBody m={m} turns={turns} running={running} awaiting={awaiting} finalQuestion={finalQuestion} /> : text || running ? <Markdown text={text} stream={running} className={'body' + (running ? ' cursor' : '')} /> : null}
+    {m.role === 'user' ? <>{m.source === 'conductor' && <div className="msg-source conductor">{T('来自指挥家', 'From Conductor')}</div>}{m.source === 'loop' && <div className="msg-source loop">{T('来自 Loop', 'From Loop')}</div>}<MessageAttachments items={m.attachments} />{m.text ? <div className="body">{m.text}</div> : null}<MessageTime message={m} /></> : body ? <TalkBody items={body} /> : m.role === 'assistant' && turns.length ? <StepsBody m={m} turns={turns} running={running} awaiting={awaiting} finalQuestion={finalQuestion} /> : text || running ? <Markdown text={text} stream={running} className={'body' + (running ? ' cursor' : '')} /> : null}
     {m.role === 'assistant' && <div className="message-actions">
       {!quietChat && <MessageStats m={m} turns={turns} />}
       {reply && !running && <CopyButton text={reply} label={T('复制回复', 'Copy reply')} />}

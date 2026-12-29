@@ -43,8 +43,8 @@ def _norm_say(text):
 PROGRESS_EVENTS = frozenset({"turn.start", "assistant.text", "tool.call", "tool.result", "turn.end"})
 # Runs not started from a chat whose replies still belong to the chats bound to their
 # session: the conductor wakes its session when delegated tasks finish, and autopilot
-# continues an active session across turns.
-FOLLOW_SOURCES = frozenset({"conductor", "autopilot"})
+# and Loop (web-suggest) continue an active session across turns.
+FOLLOW_SOURCES = frozenset({"conductor", "autopilot", "loop"})
 ALL_CHANNELS = "*"
 # A discussion thread inside a chat is its own chat key, so it binds its own session:
 # the thread is the work item, and follow-ups posted in it go straight to that session.

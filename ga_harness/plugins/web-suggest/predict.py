@@ -44,10 +44,20 @@ def predict(payload):
         if payload.get(name) is not None:
             setattr(backend, name, payload[name])
 
-    from frontends.suggest import suggest
-    result = suggest(agent)
-    text = result[0] if isinstance(result, (list, tuple)) and result else result
-    return {"text": text.strip() if isinstance(text, str) else ""}
+    from frontends import suggest as official
+    goal = payload.get("loop")
+    if goal is None:
+        result = official.suggest(agent)
+    else:
+        prompt = getattr(official, "_LOOP", None)
+        if not isinstance(prompt, str):  # GenericAgent predates Loop
+            return {"error": "unsupported"}
+        result = official.suggest(agent, instruction=prompt.format(goal))
+    pair = isinstance(result, (list, tuple)) and result
+    text = result[0] if pair else result
+    delay = result[1] if pair and len(result) > 1 else 0
+    return {"text": text.strip() if isinstance(text, str) else "",
+            "delay": delay if type(delay) is int and delay > 0 else 0}
 
 
 if __name__ == "__main__":
