@@ -1,9 +1,10 @@
 """ga-usage: token usage per LLM call and per run, as structured events.
 
 GA records usage in ``llmcore._record_usage(usage, api_mode)`` (called by its global name)
-and keeps the last call in ``llmcore.STATS``; it only *prints* the numbers. This plugin
+and keeps the last call in ``client.backend.stats`` (older GA: the global ``llmcore.STATS``);
+it only *prints* the numbers. This plugin
 wraps ``_record_usage`` in place (restored on unmount) to see the raw usage dict, and
-reads ``STATS['out']`` after the call, because the streaming ``messages`` protocol sets
+reads the stats' ``out`` after the call, because the streaming ``messages`` protocol sets
 the output count later than ``_record_usage``.
 
 Counting follows GA: ``input`` includes cached tokens (messages: input + creation + read).
@@ -91,7 +92,9 @@ def apply(ctx, config):
     def on_llm_after(g, nxt):
         rec, state["last"] = state["last"], None
         if rec is not None:
-            stats = getattr(state["mod"], "STATS", None)
+            stats = getattr(getattr(g.get("client"), "backend", None), "stats", None)
+            if not isinstance(stats, dict):
+                stats = getattr(state["mod"], "STATS", None)
             out = stats.get("out") if isinstance(stats, dict) else None
             if _i(out) > rec["output"]:
                 rec["output"] = _i(out)

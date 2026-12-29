@@ -125,16 +125,19 @@ class _Split:
             out.append((self.part, text))
 
 
-def _core_ttft(w0):
+def _core_ttft(w0, client=None):
     """TTFT as GA's llmcore measured it for the last attempt of this call.
 
-    ``llmcore.STATS`` is process-global: ``t_start`` is reset before every
+    Newer GA keeps the numbers in ``client.backend.stats``, a new dict per request;
+    older GA only has the process-global ``llmcore.STATS``. ``t_start`` is reset before every
     attempt (so retries/backoff are excluded) and ``t_ttft`` is stamped on the
     first SSE line. Our own timer runs from llm_before to the first *visible*
     chunk, so it also counts request building, retries and hidden reasoning.
     None when missing, not streamed (t_ttft == t_start) or older than ``w0``.
     """
-    stats = getattr(sys.modules.get("llmcore"), "STATS", None)
+    stats = getattr(getattr(client, "backend", None), "stats", None)
+    if not isinstance(stats, dict):
+        stats = getattr(sys.modules.get("llmcore"), "STATS", None)
     if w0 is None or not isinstance(stats, dict):
         return None
     start, first = stats.get("t_start"), stats.get("t_ttft")
@@ -268,7 +271,7 @@ def apply(ctx, config):
             asks.pop(id(backend), None)
 
     # t0/first: our own timer (llm_before -> first visible chunk); w0: wall-clock
-    # start, used to tell whether llmcore.STATS belongs to this call.
+    # start, used to tell whether GA's stats belong to this call.
     llm = {"t0": None, "w0": None, "first": None}
 
     def on_llm_before(g, nxt):
@@ -320,7 +323,7 @@ def apply(ctx, config):
         llm.update(t0=None, w0=None, first=None)
         if t0 is not None:
             now = time.monotonic()
-            ttft = _core_ttft(w0)
+            ttft = _core_ttft(w0, g.get("client"))
             if ttft is not None and first is not None and ttft > first - t0 + 0.05:
                 ttft = None  # impossible for this call: STATS was overwritten by another call
             if ttft is None and first is not None:

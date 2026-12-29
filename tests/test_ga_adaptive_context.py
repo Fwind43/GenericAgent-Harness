@@ -955,3 +955,18 @@ def test_default_profile_ships_it_disabled():
     profile = Path(ga_harness.__file__).parent / 'profiles' / 'ga-compat.toml'
     entries = [p for p in tomllib.loads(profile.read_text(encoding='utf-8'))['plugins'] if p['name'] == NAME]
     assert entries == [{'name': NAME, 'disabled': True}]
+
+
+def test_learns_from_session_stats(adapter):
+    """Newer GA has no global STATS: the numbers live on the session."""
+    rt, core, arm, seen = adapter
+    del core.STATS
+    sess = core.BaseSession()
+    sess.stats = {}
+    arm(sess)
+    core.trim_messages_history(['x' * 1000], sess)
+    sess.stats = {'session': sess.name, 'inp': 500, 't_start': 1}
+    rt.ctx.waterfall('ga.llm_after', {'client': SimpleNamespace(backend=sess)})
+    arm(sess)
+    core.trim_messages_history(['x' * 5000], sess)
+    assert seen == [1000, 2000]

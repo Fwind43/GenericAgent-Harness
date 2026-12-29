@@ -328,6 +328,11 @@ def apply(ctx, config):
                 pass  # An unknown GA version keeps its own schedule.
         return cap, share, track, defer
 
+    def live_stats(core, sess):
+        """Newer GA keeps stats on the session; older GA only has the global STATS."""
+        own = getattr(sess, "stats", None)
+        return own if isinstance(own, dict) else getattr(core, "STATS", None)
+
     def install(core):
         nonlocal installed
         if installed is not None:
@@ -386,7 +391,7 @@ def apply(ctx, config):
                 # Only a request that extends the previous one shows the steady hit rate.
                 track["steady"] = track["sent"] is not None and sent >= track["cost"]
                 track["sent"] = sent
-                track["mark"] = getattr(core, "STATS", {}).get("t_start")
+                track["mark"] = (live_stats(core, sess) or {}).get("t_start")
                 track["fresh"] = not track.get("manual")
             except Exception:
                 track["sent"], track["fresh"] = None, False
@@ -414,8 +419,8 @@ def apply(ctx, config):
             track["fresh"] = False
             try:
                 sess = track["sess"]
-                stats = getattr(installed[0], "STATS", None)
-                # STATS is process-wide: accept only a request this session just made.
+                stats = live_stats(installed[0], sess)
+                # The old STATS is process-wide: accept only a request this session just made.
                 if (getattr(g.get("client"), "backend", None) is sess
                         and isinstance(stats, dict)
                         and stats.get("session") == getattr(sess, "name", None)

@@ -156,3 +156,21 @@ def test_llm_stream_emits_deltas_and_unwraps():
     assert "chat" not in c.__dict__
     rt.remove("ga-events")
     rt.remove("ga-hooks")
+
+
+def test_ttft_from_session_stats(monkeypatch):
+    """Newer GA has no global STATS: the numbers live on client.backend.stats."""
+    import sys
+    import time
+    monkeypatch.setitem(sys.modules, "llmcore", SimpleNamespace())
+    rt, hooks, _ = _mount()
+    timed = []
+    rt.ctx.events.on("llm.timed", timed.append)
+    backend = SimpleNamespace(stats={})
+    data = {"turn": 1, "client": SimpleNamespace(backend=backend),
+            "response": SimpleNamespace(content="", tool_calls=[])}
+    hooks.trigger("llm_before", data)
+    start = time.time() + 1
+    backend.stats = {"t_start": start, "t_ttft": start + 2.5}
+    hooks.trigger("llm_after", data)
+    assert [e["ttft"] for e in timed] == [2.5]

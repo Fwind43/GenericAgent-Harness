@@ -101,3 +101,18 @@ def test_bad_usage_never_breaks_ga(fake_llmcore):
     assert [p for n, p in seen] == [{"turn": 1, "input": 0, "cache_read": 0, "cache_write": 0, "output": 0}]
     rt.remove("ga-usage")
     rt.remove("ga-hooks")
+
+
+def test_late_output_from_session_stats(fake_llmcore):
+    """Newer GA has no global STATS: the numbers live on client.backend.stats."""
+    del fake_llmcore.STATS
+    fake_llmcore._record_usage = lambda usage, mode: {}
+    rt, hooks, seen = _mount()
+    backend = types.SimpleNamespace(stats={})
+    data = {"turn": 1, "client": types.SimpleNamespace(backend=backend)}
+    hooks.trigger("agent_before", {})
+    hooks.trigger("llm_before", data)
+    fake_llmcore._record_usage({"input_tokens": 10, "output_tokens": 1}, "messages")
+    backend.stats = {"out": 42}  # GA replaces the dict on every request
+    hooks.trigger("llm_after", data)
+    assert [p["output"] for n, p in seen if n == "usage"] == [42]
