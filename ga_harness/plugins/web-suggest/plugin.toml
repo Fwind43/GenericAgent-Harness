@@ -1,0 +1,16 @@
+name = "web-suggest"
+version = "0.1.0"
+category = "extension"
+entry = "main:apply"
+inject = ["ga.hooks"]
+provides = []
+description = "Next-message suggestions: after a reply, predict what you may send next and show it as grey text in the empty input box. Tab fills it in without sending, Esc dismisses it."
+description_zh = "下一句建议：回复结束后预测你可能要发的下一条消息，以灰字显示在空输入框中。按 Tab 填入（不会发送），按 Esc 关闭。"
+
+[settings.auto]
+type = "boolean"
+default = false
+label = "Suggest after each reply"
+label_zh = "回复后自动建议"
+description = "Makes one extra request with the session's current model after each completed reply, which uses tokens. Needs a GenericAgent version that includes frontends/suggest.py."
+description_zh = "每次回复完成后，用会话当前模型额外请求一次，会消耗 token。需要 GenericAgent 自带 frontends/suggest.py 的版本。"
