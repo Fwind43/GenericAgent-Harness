@@ -25,6 +25,7 @@
 .gu-dialog .gu-mirror input{flex:1;min-width:0;min-height:34px;padding:6px 10px;border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--text);font:inherit}
 .gu-dialog .gu-mirror small{flex-basis:100%;color:var(--muted)}
 .gu-dialog .gu-error{color:#c0392b}
+.gu-dialog .gu-error .btn{margin-top:8px}
 .gu-dialog .gu-note{padding:8px 10px;border-radius:8px;background:var(--surface-muted)}
 .gu-dialog code{font-family:var(--mono,ui-monospace,Consolas,monospace);font-size:12px;word-break:break-all}
 .gu-dialog .gu-files{margin:6px 0 0;padding-left:18px}

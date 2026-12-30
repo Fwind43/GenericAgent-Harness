@@ -3,7 +3,11 @@ var GAHPlugin_web_ga_update = (function(exports, jsxRuntime, react, sdk) {
   GAH.useHostMeta ?? (GAH.useHostMeta = GAH.useHost);
   GAH.useHostSelector ?? (GAH.useHostSelector = (select) => select(GAH.useHost()));
   const reason = (b) => ({
-    busy: sdk.T("有任务正在运行，请等它结束后再更新。", "A task is running. Update after it finishes."),
+    busy: sdk.T(
+      "有任务正在运行，尚未更新。更新不会停止任务，但它之后可能读到新版文件。",
+      "A task is running, so nothing was updated yet. Updating will not stop it, but it may then read files from the new version."
+    ),
+    changed: sdk.T("更新期间这些文件被改动，未更新任何文件，请重试：", "These files changed during the update, so nothing was updated. Try again:"),
     no_git: sdk.T("找不到 git，请先安装。", "git was not found. Install it first."),
     conflict: sdk.T("这些本地文件与上游冲突，未做任何改动：", "These local files conflict with upstream; nothing was changed:"),
     syntax: sdk.T("合并后这些文件有语法错误：", "These files would have syntax errors after merging:"),
@@ -27,9 +31,9 @@ var GAHPlugin_web_ga_update = (function(exports, jsxRuntime, react, sdk) {
       setDraft(null);
       setData(await api.get(""));
     }, setError, true);
-    const act = (action, source, mirror) => run(async () => {
+    const act = (action, source, mirror, force) => run(async () => {
       setError("");
-      setData(await api.post("", { action, source, mirror }));
+      setData(await api.post("", { action, source, mirror, force }));
       setDraft(null);
     }, setError, true);
     const check = data == null ? void 0 : data.check, result = data == null ? void 0 : data.result, blocked = data == null ? void 0 : data.blocked;
@@ -100,9 +104,10 @@ var GAHPlugin_web_ga_update = (function(exports, jsxRuntime, react, sdk) {
         error && /* @__PURE__ */ jsxRuntime.jsx("p", { className: "gu-error", children: error }),
         blocked && /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gu-error", children: [
           /* @__PURE__ */ jsxRuntime.jsx("p", { children: reason(blocked) }),
-          /* @__PURE__ */ jsxRuntime.jsx(Files, { names: blocked.files })
+          /* @__PURE__ */ jsxRuntime.jsx(Files, { names: blocked.files }),
+          blocked.code === "busy" && /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "btn", disabled: busy || unsaved, onClick: () => void act("update", void 0, void 0, true), children: sdk.T("仍然更新", "Update anyway") })
         ] }),
-        (data == null ? void 0 : data.restart_required) && /* @__PURE__ */ jsxRuntime.jsx("p", { className: "gu-note", children: sdk.T("更新已写入，重启 GA Harness 后生效。", "Update installed. Restart GA Harness to use it.") }),
+        (data == null ? void 0 : data.restart_required) && /* @__PURE__ */ jsxRuntime.jsx("p", { className: "gu-note", children: sdk.T("更新已写入，重启 GA Harness 后生效。如有任务在运行，请等它结束再重启。", "Update installed. Restart GA Harness to use it, after any running task finishes.") }),
         result && /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gu-result", children: [
           /* @__PURE__ */ jsxRuntime.jsx("p", { children: sdk.T(`更新了 ${result.files} 个文件。`, `${result.files} files changed upstream.`) }),
           result.kept.length > 0 && /* @__PURE__ */ jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [

@@ -223,12 +223,14 @@ def merge3(local, base, new):
     return r.stdout.replace(b"\n", b"\r\n") if b"\r\n" in local else r.stdout
 
 
-def plan(root, changes):
-    """Split {path: (base, new)} into (take, keep): upstream content vs. locally edited results."""
+def plan(before, changes):
+    """Split {path: (base, new)} into (take, keep): upstream content vs. locally edited results.
+
+    ``before`` is the local content from ``_snapshot``.
+    """
     take, keep, conflicts = {}, {}, []
     for rel, (base, new) in changes.items():
-        path = root / rel
-        local = path.read_bytes() if path.is_file() else None
+        local = before[rel]
         if _lf(local) == _lf(base):
             take[rel] = new
         elif _lf(local) == _lf(new):
@@ -266,6 +268,13 @@ def _write(root, rel, data):
 
 def _snapshot(root, rels):
     return {rel: (root / rel).read_bytes() if (root / rel).is_file() else None for rel in rels}
+
+
+def _unchanged(root, before):
+    """Last check before writing: a running task may have edited these files since the snapshot."""
+    now = _snapshot(root, before)
+    if now != before:
+        raise Blocked("changed", sorted(rel for rel in before if now[rel] != before[rel]))
 
 
 def _backup(root, files):
@@ -361,10 +370,11 @@ class GitCopy:
         names = self.names(head, latest)
         base, new = self.blobs(head, names), self.blobs(latest, names)
         changes = {n: (base.get(n), new.get(n)) for n in names}
-        take, keep = plan(self.root, changes)
         before = _snapshot(self.root, names)
+        take, keep = plan(before, changes)
         backup = _backup(self.root, _edited(changes, keep, before))
         dirty = sorted((set(self.names(head)) & set(names)) | set(keep))
+        _unchanged(self.root, before)
         try:
             # Make the touched paths clean so git can fast-forward, then put the merged edits back.
             self._paths(("reset", "-q", head), dirty)
@@ -468,9 +478,10 @@ class BundleCopy:
 
     def update(self, latest):
         changes = _changed(self.tree(self.current()), self.tree(latest))
-        take, keep = plan(self.root, changes)
         before = _snapshot(self.root, [*changes, REF_FILE])
+        take, keep = plan(before, changes)
         backup = _backup(self.root, _edited(changes, keep, before))
+        _unchanged(self.root, before)
         try:
             for rel, data in {**take, **keep}.items():
                 _write(self.root, rel, data)
@@ -525,8 +536,9 @@ class Updater:
                 "result": self.result, "restart_required": bool(self.started) and current != self.started,
                 "git": bool(shutil.which("git")), "git_installable": bool(_mingit())}
 
-    def _update(self):
-        if self.busy():
+    def _update(self, force=False):
+        """``force``: the user chose to update although tasks are running. They are not stopped."""
+        if not force and self.busy():
             raise Blocked("busy")
         self.copy.guard()
         self.checked = self.copy.check()
@@ -534,7 +546,7 @@ class Updater:
             return
         if self.checked["ahead"]:
             raise Blocked("diverged")
-        if self.busy():  # a run may have started during the download
+        if not force and self.busy():  # a run may have started during the download
             raise Blocked("busy")
         latest = self.checked["latest"]
         self.result = self.copy.update(latest)
@@ -555,7 +567,7 @@ class Updater:
                 install_git()
                 self.started = self.started or self._current()  # unreadable until git was there
             else:
-                self._update()
+                self._update(force=req["body"].get("force") is True)
         except Blocked as e:
             return {**self.status(), "blocked": {"code": e.code, "files": e.files, "detail": e.detail}}
         except (RuntimeError, OSError, ValueError, KeyError, tarfile.TarError, subprocess.SubprocessError) as e:

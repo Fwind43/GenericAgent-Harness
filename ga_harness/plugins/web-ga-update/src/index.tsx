@@ -13,7 +13,9 @@ type Status = {
 };
 
 const reason = (b: Blocked) => ({
-  busy: T('有任务正在运行，请等它结束后再更新。', 'A task is running. Update after it finishes.'),
+  busy: T('有任务正在运行，尚未更新。更新不会停止任务，但它之后可能读到新版文件。',
+    'A task is running, so nothing was updated yet. Updating will not stop it, but it may then read files from the new version.'),
+  changed: T('更新期间这些文件被改动，未更新任何文件，请重试：', 'These files changed during the update, so nothing was updated. Try again:'),
   no_git: T('找不到 git，请先安装。', 'git was not found. Install it first.'),
   conflict: T('这些本地文件与上游冲突，未做任何改动：', 'These local files conflict with upstream; nothing was changed:'),
   syntax: T('合并后这些文件有语法错误：', 'These files would have syntax errors after merging:'),
@@ -35,8 +37,8 @@ export function GaUpdatePanel({ api }: { api: PluginAPI }) {
   const busy = working || changing;
   const unsaved = draft !== null && !(data?.source === 'custom' && draft === data.mirror);
   const load = () => run(async () => { setError(''); setDraft(null); setData(await api.get<Status>('')); }, setError, true);
-  const act = (action: 'check' | 'update' | 'install_git' | 'set_source', source?: string, mirror?: string) =>
-    run(async () => { setError(''); setData(await api.post<Status>('', { action, source, mirror })); setDraft(null); }, setError, true);
+  const act = (action: 'check' | 'update' | 'install_git' | 'set_source', source?: string, mirror?: string, force?: boolean) =>
+    run(async () => { setError(''); setData(await api.post<Status>('', { action, source, mirror, force })); setDraft(null); }, setError, true);
   const check = data?.check, result = data?.result, blocked = data?.blocked;
   const state = !check ? T('尚未检查更新', 'Not checked yet')
     : check.behind ? T(`有 ${check.behind} 个新提交`, `${check.behind} new commits`)
@@ -82,8 +84,10 @@ export function GaUpdatePanel({ api }: { api: PluginAPI }) {
         {data.git_installable && <button type="button" className="btn" disabled={busy} onClick={() => void act('install_git')}>{T('安装 Git', 'Install Git')}</button>}
       </div>}
       {error && <p className="gu-error">{error}</p>}
-      {blocked && <div className="gu-error"><p>{reason(blocked)}</p><Files names={blocked.files} /></div>}
-      {data?.restart_required && <p className="gu-note">{T('更新已写入，重启 GA Harness 后生效。', 'Update installed. Restart GA Harness to use it.')}</p>}
+      {blocked && <div className="gu-error"><p>{reason(blocked)}</p><Files names={blocked.files} />
+        {blocked.code === 'busy' && <button type="button" className="btn" disabled={busy || unsaved} onClick={() => void act('update', undefined, undefined, true)}>{T('仍然更新', 'Update anyway')}</button>}
+      </div>}
+      {data?.restart_required && <p className="gu-note">{T('更新已写入，重启 GA Harness 后生效。如有任务在运行，请等它结束再重启。', 'Update installed. Restart GA Harness to use it, after any running task finishes.')}</p>}
       {result && <div className="gu-result">
         <p>{T(`更新了 ${result.files} 个文件。`, `${result.files} files changed upstream.`)}</p>
         {result.kept.length > 0 && <><p>{T('保留了本地修改：', 'Local edits kept:')}</p><Files names={result.kept} /></>}

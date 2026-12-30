@@ -119,6 +119,45 @@ def test_git_blocked_update_changes_nothing(mod, repos, case):
     assert (git(ga, "rev-parse", "HEAD"), git(ga, "status", "--porcelain"), read(ga / "agentmain.py")) == (head, status, text)
 
 
+def test_update_while_a_task_runs_needs_force(mod, repos):
+    up, ga = repos
+    head = commit(up, {"agentmain.py": BODY + "new = 1\n"})
+    u = mod.Updater(ga, SimpleNamespace(busy=True))
+    assert post(u, "check")["check"]["behind"] == 1
+    assert post(u, "update", force="yes")["blocked"]["code"] == "busy"
+    s = post(u, "update", force=True)
+    assert "blocked" not in s and s["current"] == head and s["restart_required"]
+
+
+@pytest.mark.parametrize("kind", ["git", "bundle"])
+def test_file_edited_during_update_is_not_overwritten(mod, repos, tmp_path, monkeypatch, kind):
+    up, root = repos
+    new = commit(up, {"agentmain.py": BODY + "new = 1\n", "old.py": "x = 2\n"})
+    if kind == "bundle":
+        old, root = "a" * 40, tmp_path / "bundle"
+        root.mkdir()
+        trees = {old: {"agentmain.py": BODY.encode(), "old.py": b"x = 1\n"},
+                 new: {"agentmain.py": (BODY + "new = 1\n").encode(), "old.py": b"x = 2\n"}}
+        for rel, data in trees[old].items():
+            (root / rel).write_bytes(data)
+        (root / ".gah-ga-ref").write_text(old + "\n")
+        monkeypatch.setattr(mod.BundleCopy, "tree", lambda self, ref: trees[ref])
+        monkeypatch.setattr(mod.BundleCopy, "check", lambda self: {"latest": new, "behind": 1, "ahead": 0, "commits": []})
+    backup = mod._backup
+
+    def task_writes(*args):
+        (root / "agentmain.py").write_bytes(b"task = 1\n")
+        return backup(*args)
+
+    monkeypatch.setattr(mod, "_backup", task_writes)
+    u = mod.Updater(root, SimpleNamespace(busy=True))
+    before = u.status()["current"]
+    s = post(u, "update", force=True)
+    assert s["blocked"]["code"] == "changed" and s["blocked"]["files"] == ["agentmain.py"]
+    assert s["current"] == before and s["result"] is None
+    assert read(root / "agentmain.py") == "task = 1\n" and read(root / "old.py") == "x = 1\n"
+
+
 def test_git_failed_merge_restores_local_edits(mod, repos, monkeypatch):
     up, ga = repos
     local = BODY.replace("line0 = 0", "line0 = 'mine'")
