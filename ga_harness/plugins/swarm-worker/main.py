@@ -71,7 +71,7 @@ SHARED_TOOLS = {
                 "message": {"type": "string", "description": "Concrete handoff, request, feedback, or result (include file paths/evidence)."},
                 "thread": {"type": "string", "description": "Optional task-board thread id (e.g. '0614-live'). Employees usually omit this to stay on the active thread they were woken for, or specify it when replying to a particular thread."},
                 "thread_title": {"type": "string", "description": "Optional short human-readable title when starting a new task thread."},
-                "fyi": {"type": "boolean", "description": "Only for messages to 'boss' that need no decision or action (progress, receipts, routine status). They are delivered with the boss's next wake instead of waking it now. Never set it for final results, blockers, questions, or anything urgent."},
+                "fyi": {"type": "boolean", "description": "Only for messages to 'boss' that need no decision or action (progress, receipts, routine status). They are delivered with the boss's next wake instead of waking it now, or after about 10 minutes if nothing else wakes it. Never set it for final results, blockers, questions, or anything urgent."},
             },
             ["to", "message"],
         ),
@@ -178,12 +178,14 @@ BOSS_TOOLS = {
     "swarm_schedule": (
         _tool(
             "swarm_schedule",
-            "Manage your own self-driving recurring schedules (e.g. periodic check-ins or daily retrospectives). "
+            "Manage recurring schedules that wake you or a chosen employee (e.g. periodic check-ins or daily retrospectives). "
             "For waiting on external conditions, files, streams, or status changes without burning tokens on empty ticks, prefer swarm_reflect.",
             {
                 "action": {"type": "string", "enum": ["list", "add", "remove", "toggle"]},
                 "id": {"type": "string", "description": "Schedule ID (for remove/toggle)."},
                 "title": {"type": "string", "description": "Short schedule title (for add)."},
+                "to": {"type": "string", "description": "Who each tick wakes: an employee name, or 'boss' (default) (for add)."},
+                "thread": {"type": "string", "description": "Task thread each tick is delivered on (default 'main', for add)."},
                 "prompt": {"type": "string", "description": "Instruction delivered to you when the schedule fires (for add)."},
                 "interval_minutes": {"type": "number", "description": "Repeat interval in minutes (for add)."},
                 "interval_seconds": {"type": "integer", "description": "Repeat interval in seconds (min 10, for add)."},
