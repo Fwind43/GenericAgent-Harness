@@ -1648,3 +1648,45 @@ def test_mobile_step_rows_use_two_lines(output_app, browser, width):
             page.screenshot(path=str(Path(target) / f"step-rows-{width}-end.png"))
     finally:
         page.close()
+
+
+def _live_message(status, *replies):
+    return [
+        {"role": "user", "status": "done", "text": "question"},
+        {"role": "assistant", "status": status, "text": "", "turns": [
+            {"turn": i, "summary": "", "status": "done", "reply": reply, "tools": []}
+            for i, reply in enumerate(replies, 1)]},
+    ]
+
+
+@pytest.mark.parametrize("status", ["done", "running"])
+def test_live_standby_keeps_last_answer_open(output_app, browser, status):
+    fe, _, base = output_app
+    answer = "First line of the full answer.\n\nSecond line of the full answer."
+    fe.messages = _live_message(status, "An older answer, long enough.", answer, "我在听。", "继续观察。", "Standing by.")
+    page = browser.new_page()
+    try:
+        page.goto(base)
+        kept = page.locator("details.kept-reply")
+        pw.expect(kept).to_have_count(1)
+        pw.expect(kept.get_by_text("Second line of the full answer.")).to_be_visible()
+        kept.locator("summary").click()
+        pw.expect(kept.get_by_text("Second line of the full answer.")).to_be_hidden()
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("replies", [
+    ("The previous answer, long enough.", "A new answer replaces the previous one."),
+    ("我在听。", "继续观察。"),
+])
+def test_live_keeps_nothing_without_a_hidden_answer(output_app, browser, replies):
+    fe, _, base = output_app
+    fe.messages = _live_message("done", *replies)
+    page = browser.new_page()
+    try:
+        page.goto(base)
+        pw.expect(page.locator(".final-step-label")).to_be_visible()
+        pw.expect(page.locator("details.kept-reply")).to_have_count(0)
+    finally:
+        page.close()
