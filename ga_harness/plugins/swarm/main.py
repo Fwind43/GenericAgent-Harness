@@ -42,6 +42,7 @@ MAX_TEXT = 20000
 # How much of each team file reaches a wake prompt; SOP writes are capped to match.
 RULES_LIMIT = 6000
 SOP_LIMIT = 8000
+SOP_TARGET = 1500  # the SOP is resent on every wake; past this, details belong in <team>/docs
 SOP_HEADER_ROOM = 200  # the '# name (role)' heading written above the SOP
 NOTES_LIMIT = 4000
 MAX_THREAD_NOTE = 500
@@ -403,6 +404,25 @@ def apply(ctx, config):
         if len(value) > limit:
             raise ValueError(f"{key} is too long (max {limit} characters)")
         return value
+
+    def _sop_text(body):
+        """The validated SOP; an oversized one is rejected with directions for splitting it."""
+        try:
+            return _text(body, "sop", required=True, limit=SOP_LIMIT)
+        except ValueError as e:
+            if "too long" not in str(e):
+                raise
+            raise ValueError(f"{e}. Keep duties, red lines and handoffs in the SOP, move procedures, templates "
+                             "and examples to files under the team's docs/ directory, and list each file in the "
+                             "SOP with when to read it") from None
+
+    def _sop_hint(team, sop):
+        if len(sop) <= SOP_TARGET:
+            return {}
+        return {"hint": f"SOP saved, but it is {len(sop)} characters and is resent on every wake (aim for "
+                        f"{SOP_TARGET}). Move procedures, templates and examples to files under "
+                        f"{_team_dir(team) / 'docs'}, keep duties, red lines and handoffs in the SOP, and list "
+                        "each file there with when to read it."}
 
     def _validate_name(raw):
         name = _text({"n": raw}, "n", required=True, limit=MAX_NAME)
@@ -1777,7 +1797,7 @@ def apply(ctx, config):
         team, _, _, _ = _require_team(sid, boss_only=True)
         name = _validate_name(body.get("name"))
         role = _text(body, "role", required=True, limit=120)
-        sop = _text(body, "sop", required=True, limit=SOP_LIMIT)
+        sop = _sop_text(body)
         summary = _text(body, "summary", required=False, limit=300) or role
         model_info = _resolve_model(body.get("model")) if body.get("model") else {"model": None, "model_key": None}
         effort = _resolve_effort(body.get("effort")) if body.get("effort") else None
@@ -1815,7 +1835,7 @@ def apply(ctx, config):
             )
         _publish()
         return {"ok": True, "name": name, "role": role, "model": model_info["model"], "effort": effort,
-                "sop_file": str(sop_path), "notes_file": str(notes_path)}
+                "sop_file": str(sop_path), "notes_file": str(notes_path), **_sop_hint(team, sop)}
 
     def _reset_member_session_locked(team, member):
         old_slot = _member_slot(member)
@@ -1860,6 +1880,7 @@ def apply(ctx, config):
             if member is None:
                 raise ValueError(f"unknown employee {body.get('name')!r}")
             changed = []
+            hint = {}
             if body.get("role") is not None:
                 member["role"] = _text(body, "role", required=True, limit=120)
                 changed.append("role")
@@ -1867,7 +1888,8 @@ def apply(ctx, config):
                 member["summary"] = _text(body, "summary", required=True, limit=300)
                 changed.append("summary")
             if body.get("sop") is not None:
-                sop = _text(body, "sop", required=True, limit=SOP_LIMIT)
+                sop = _sop_text(body)
+                hint = _sop_hint(team, sop)
                 root = _ensure_team_files(team)
                 sop_path = root / "roles" / f"{_safe_slug(member['name'])}.md"
                 _write_text(sop_path, f"# {member['name']} ({member['role']})\n\n{sop}\n")
@@ -1903,7 +1925,7 @@ def apply(ctx, config):
             wake.set()
         return {"ok": True, "name": member["name"], "updated": changed,
                 "model": member.get("model"), "effort": member.get("effort"),
-                "session": new_sid}
+                "session": new_sid, **hint}
 
     def reset_session(body):
         sid = _sid(body)

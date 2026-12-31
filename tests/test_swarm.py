@@ -1540,3 +1540,19 @@ def test_waiting_task_records_who_and_when_until_it_moves_on(env):
 
     env.rpc({"op": "send", "session_id": boss_id, "to": "ann", "message": "resolved, go on", "thread": "fix-dns"})
     assert (card()["status"], card()["waiting_on"], card()["resume_when"]) == ("in_progress", "", "")
+
+
+def test_long_sop_is_saved_with_a_hint_to_move_details_out(env):
+    boss_id = env.boss_id
+    env.ctx.get("swarm.mode").toggle(boss_id, True)
+    hire = {"op": "hire", "session_id": boss_id, "role": "Worker"}
+    assert "hint" not in env.rpc({**hire, "name": "ann", "sop": "x" * 1500})
+    hired = env.rpc({**hire, "name": "bob", "sop": "x" * 1501})
+    assert "1501 characters" in hired["hint"] and "docs" in hired["hint"]
+
+    update = {"op": "update_member", "session_id": boss_id, "name": "ann"}
+    assert "docs" in env.rpc({**update, "sop": "y" * 2000})["hint"]
+    assert "hint" not in env.rpc({**update, "summary": "short"})
+    assert "hint" not in env.rpc({**update, "sop": "short"})
+    with pytest.raises(Exception, match="sop is too long.*docs/"):
+        env.rpc({**update, "sop": "x" * 8001})
