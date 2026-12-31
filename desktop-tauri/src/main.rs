@@ -99,6 +99,19 @@ fn show_main(app: &tauri::AppHandle) {
     }
 }
 
+/// Open the running backend in the default browser, already signed in (issue #46). Falls back to
+/// the main window, which shows the progress or the error, while there is no usable backend.
+fn open_in_browser(app: &tauri::AppHandle) {
+    let state = app.state::<Arc<Runtime>>();
+    let error = state.status.lock().unwrap().error.clone();
+    let base = state.backend_url.lock().unwrap().clone();
+    let token = state.backend_token.lock().unwrap().clone();
+    match resume_target(error.as_deref(), base.as_ref(), token.as_deref()) {
+        Some(url) => open_external(&url),
+        None => show_main(app),
+    }
+}
+
 fn tray_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let english = app
         .state::<install::Paths>()
@@ -118,6 +131,17 @@ fn tray_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         true,
         None::<&str>,
     )?;
+    let browser = MenuItem::with_id(
+        app,
+        "browser",
+        if english {
+            "Open in browser"
+        } else {
+            "在浏览器中打开"
+        },
+        true,
+        None::<&str>,
+    )?;
     let update = MenuItem::with_id(
         app,
         "updates",
@@ -132,7 +156,7 @@ fn tray_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         true,
         None::<&str>,
     )?;
-    let menu = Menu::with_items(app, &[&show, &update])?;
+    let menu = Menu::with_items(app, &[&show, &browser, &update])?;
     for (key, label) in windows::tray_entries(app) {
         menu.append(&MenuItem::with_id(
             app,
@@ -198,6 +222,7 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => show_main(app),
+            "browser" => open_in_browser(app),
             "quit" => {
                 let app = app.clone();
                 tauri::async_runtime::spawn_blocking(move || guarded_quit(app));

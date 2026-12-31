@@ -75,6 +75,16 @@ function ComposerMenu({ onAttach }: { onAttach: () => void }) {
   </div>;
 }
 
+// Whether the composer may take focus by itself: never pop up a touch keyboard, and never pull focus
+// away from a dialog, a text selection or another field the user is editing.
+function mayFocusComposer(): boolean {
+  if (window.matchMedia('(pointer: coarse)').matches) return false;
+  if (document.querySelector('dialog[open], [role="dialog"], [aria-modal="true"]')) return false;
+  if (window.getSelection()?.isCollapsed === false) return false;
+  const active = document.activeElement as HTMLElement | null;
+  return !active || !(active.isContentEditable || /^(INPUT|TEXTAREA|SELECT|IFRAME)$/.test(active.tagName));
+}
+
 export function App() {
   const { state, connected, changing, notice, noticeAction, switchingSession } = useHost();
   const switching = !!switchingSession;
@@ -249,6 +259,13 @@ export function App() {
     const node = scroll.current;
     if (node && !switching && stick.current) node.scrollTop = node.scrollHeight;
   }, [state.messages, state.session_id, switching]);
+  // The footer is inert while a session loads, which drops the composer's focus; give it back afterwards.
+  const wasSwitching = useRef(false);
+  useEffect(() => {
+    const finished = wasSwitching.current && !switching;
+    wasSwitching.current = switching;
+    if (finished && !page && composer && mayFocusComposer()) input.current?.focus({ preventScroll: true });
+  }, [switching, page, composer]);
   function toggleSide(open: boolean) { if (narrow()) setSidebar(open); else setCollapsed(!open); }
   function startResize(event: ReactPointerEvent<HTMLDivElement>) {
     if (event.button !== 0) return;
