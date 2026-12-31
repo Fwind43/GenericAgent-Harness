@@ -11,6 +11,7 @@ import { MessageAttachments } from './Attachments';
 import { FileChanges, filesData } from './FileChanges';
 import { Slot } from '../slots';
 import { echoesError, shownTurns } from '../failures';
+import { lastAnswer } from '../standby';
 
 // DOM and class names intentionally mirror the legacy ui-web renderer so output.css applies unchanged.
 const compact = (n = 0) => n < 1000 ? String(n) : n < 1e6 ? `${Number((n / 1000).toFixed(n < 10000 ? 1 : 0))}k` : `${Number((n / 1e6).toFixed(1))}M`;
@@ -598,6 +599,8 @@ function StepsBody({ m, turns, running, awaiting, finalQuestion }: { m: Message;
   const finalTurn = fin && ((!fin.tools.length && fin.reply) || finalQuestion
     || (!running && (fin.reply || fin.tools.length || fin.thinking))) ? fin : null;
   const steps = finalTurn ? turns.slice(0, -1) : turns;
+  // Live keeps observing after it answers: the answer stays readable until the next one arrives.
+  const kept = lastAnswer(turns, running);
   // A note records the last turn started when it was delivered, so it belongs after
   // that turn. Steps are split into separate collapsible groups around notes.
   const notes = (m.notes ?? []).map((note, i) => ({ note, i, at: typeof note.turn === 'number' ? note.turn : Infinity }));
@@ -625,6 +628,10 @@ function StepsBody({ m, turns, running, awaiting, finalQuestion }: { m: Message;
         {group.notes.map(n => <Note key={n.i} note={n.note} />)}
       </Fragment>;
     })}
+    {kept && <Disclosure key={`kept-${kept.turn}`} className="step kept-reply" initial title={<>
+      <span className="no">{T('最近答复 · 步骤 ', 'Latest answer · Step ')}{kept.turn}</span>
+      {titleOf(kept) && <span className="ttl" title={titleOf(kept)}>{titleOf(kept)}</span>}
+    </>}><div className="step-body"><Markdown text={kept.reply!} className="body" /></div></Disclosure>}
     {finalTurn ? <><div className="final-step-label"><span className="no">{T('步骤 ', 'Step ')}{finalTurn.turn ?? turns.length}</span>
       {titleOf(finalTurn) && <span className="ttl" title={titleOf(finalTurn)}>{titleOf(finalTurn)}</span>}<Tokens usage={finalTurn.usage} /></div>
       <Thinking text={finalTurn.thinking} stream={running} /><Summary text={summaryOf(finalTurn)} />
