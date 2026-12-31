@@ -1408,7 +1408,7 @@ def test_fyi_waits_while_team_works_and_rides_with_next_real_message(env):
     assert text.count("(FYI)") == 1
 
 
-def test_fyi_is_delivered_once_the_whole_team_is_idle(env):
+def test_fyi_does_not_wake_the_boss_of_an_idle_team_until_the_hold_limit(env, monkeypatch):
     runs, boss_runs = _fyi_team(env)
     _tell_boss(env, runs["ann"], "note one", fyi=True)
     _tell_boss(env, runs["ben"], "note two", fyi=True)
@@ -1417,6 +1417,11 @@ def test_fyi_is_delivered_once_the_whole_team_is_idle(env):
     assert boss_runs() == []  # ben is still working
 
     env.runs.finish(env.ctx, runs["ben"]["id"])
+    time.sleep(0.6)
+    assert boss_runs() == []  # everyone is idle, still nothing to act on
+
+    real_time = time.time
+    monkeypatch.setattr(time, "time", lambda: real_time() + 601)
     assert _wait_until(lambda: len(boss_runs()) == 1, timeout=5.0)
     assert "note one" in boss_runs()[0]["text"] and "note two" in boss_runs()[0]["text"]
 
@@ -1478,3 +1483,76 @@ def test_late_finish_of_previous_run_does_not_cancel_the_next_wake(env, monkeypa
     assert "second job" in second["text"]
     assert env.runs.cancelled == []
     assert env.runs.get(second["id"])["status"] == "running"
+
+
+def test_oversized_sop_is_rejected_and_truncated_files_say_so(env):
+    boss_id = env.boss_id
+    env.ctx.get("swarm.mode").toggle(boss_id, True)
+    hire = {"op": "hire", "session_id": boss_id, "name": "ann", "role": "Worker"}
+    with pytest.raises(Exception, match="sop is too long"):
+        env.rpc({**hire, "sop": "x" * 8001})
+    env.rpc({**hire, "sop": "x" * 8000})
+    sid = env.rpc({"op": "send", "session_id": boss_id, "to": "ann", "message": "go"})["to_session"]
+    info = env.rpc({"op": "role", "session_id": sid})
+    assert info["sop"].endswith("x" * 8000)
+
+    with open(info["rules_path"], "w", encoding="utf-8") as f:
+        f.write("r" * 6123)
+    assert "the last 123 characters are NOT in effect" in env.rpc({"op": "role", "session_id": boss_id})["rules"]
+
+
+def test_schedule_wakes_the_chosen_employee_and_falls_back_to_boss(env, monkeypatch):
+    boss_id = env.boss_id
+    env.ctx.get("swarm.mode").toggle(boss_id, True)
+    env.rpc({"op": "hire", "session_id": boss_id, "name": "ann", "role": "Worker", "sop": "Work"})
+    add = {"op": "schedule", "session_id": boss_id, "action": "add", "title": "recheck", "prompt": "look again",
+           "interval_seconds": 3600}
+    with pytest.raises(Exception, match="unknown employee"):
+        env.rpc({**add, "to": "nobody"})
+    item = env.rpc({**add, "to": "ann", "thread": "patrol"})["schedules"][0]
+    assert (item["target"], item["thread"]) == ("ann", "patrol")
+
+    real_time = time.time
+    monkeypatch.setattr(time, "time", lambda: real_time() + 3601)
+    assert _wait_until(lambda: any("look again" in r["text"] for r in env.runs.started), timeout=8.0)
+    assert not [r for r in env.runs.started if r["session_id"] == boss_id]
+
+    env.rpc({"op": "fire", "session_id": boss_id, "name": "ann"})
+    listed = env.rpc({"op": "schedule", "session_id": boss_id, "action": "list"})["schedules"]
+    assert listed[0]["target"] == "boss"
+
+
+def test_waiting_task_records_who_and_when_until_it_moves_on(env):
+    boss_id = env.boss_id
+    env.ctx.get("swarm.mode").toggle(boss_id, True)
+    env.rpc({"op": "hire", "session_id": boss_id, "name": "ann", "role": "Worker", "sop": "Work"})
+    wait = {"op": "thread", "session_id": boss_id, "action": "update", "thread": "fix-dns", "status": "waiting",
+            "waiting_on": "the ISP", "resume_when": "DNS resolves"}
+
+    def card():
+        threads = env.rpc({"op": "thread", "session_id": boss_id, "action": "list"})["threads"]
+        return next(t for t in threads if t["id"] == "fix-dns")
+
+    env.rpc(wait)
+    assert (card()["status"], card()["waiting_on"], card()["resume_when"]) == ("waiting", "the ISP", "DNS resolves")
+    board = env.rpc({"op": "role", "session_id": boss_id})["threads"]
+    assert next(t for t in board if t["id"] == "fix-dns")["resume_when"] == "DNS resolves"
+
+    env.rpc({"op": "send", "session_id": boss_id, "to": "ann", "message": "resolved, go on", "thread": "fix-dns"})
+    assert (card()["status"], card()["waiting_on"], card()["resume_when"]) == ("in_progress", "", "")
+
+
+def test_long_sop_is_saved_with_a_hint_to_move_details_out(env):
+    boss_id = env.boss_id
+    env.ctx.get("swarm.mode").toggle(boss_id, True)
+    hire = {"op": "hire", "session_id": boss_id, "role": "Worker"}
+    assert "hint" not in env.rpc({**hire, "name": "ann", "sop": "x" * 1500})
+    hired = env.rpc({**hire, "name": "bob", "sop": "x" * 1501})
+    assert "1501 characters" in hired["hint"] and "docs" in hired["hint"]
+
+    update = {"op": "update_member", "session_id": boss_id, "name": "ann"}
+    assert "docs" in env.rpc({**update, "sop": "y" * 2000})["hint"]
+    assert "hint" not in env.rpc({**update, "summary": "short"})
+    assert "hint" not in env.rpc({**update, "sop": "short"})
+    with pytest.raises(Exception, match="sop is too long.*docs/"):
+        env.rpc({**update, "sop": "x" * 8001})

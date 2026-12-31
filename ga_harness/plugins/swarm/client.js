@@ -220,14 +220,19 @@
   const THREAD_STATUS_META = [
     { key: "todo", label: () => sdk.T("待处理", "To Do"), tone: "todo" },
     { key: "in_progress", label: () => sdk.T("进行中", "In Progress"), tone: "progress" },
+    { key: "waiting", label: () => sdk.T("等外部", "Waiting"), tone: "waiting" },
     { key: "blocked", label: () => sdk.T("待确认 / 异常", "Blocked"), tone: "blocked" },
     { key: "done", label: () => sdk.T("已完成", "Done"), tone: "done" }
   ];
   const threadStatusOf = (t) => {
-    if (t.status === "todo" || t.status === "in_progress" || t.status === "blocked" || t.status === "done") return t.status;
+    if (t.status === "todo" || t.status === "in_progress" || t.status === "waiting" || t.status === "blocked" || t.status === "done") return t.status;
     if (t.escalated || (t.error_count || 0) > 0) return "blocked";
     return "in_progress";
   };
+  const waitingText = (t) => [
+    t.waiting_on ? sdk.T(`在等：${t.waiting_on}`, `Waiting on: ${t.waiting_on}`) : "",
+    t.resume_when ? sdk.T(`唤起条件：${t.resume_when}`, `Resume when: ${t.resume_when}`) : ""
+  ].filter(Boolean).join(" · ");
   const isBoardThread = (t) => {
     var _a;
     return t.id !== "main" || Boolean((_a = t.members) == null ? void 0 : _a.length) || Boolean(t.explicit_status);
@@ -794,6 +799,7 @@ ${line}`;
   const TASK_GROUP_ORDER = [
     { key: "blocked", label: () => sdk.T("需关注", "Needs Attention"), tone: "blocked" },
     { key: "in_progress", label: () => sdk.T("进行中", "In Progress"), tone: "progress" },
+    { key: "waiting", label: () => sdk.T("等外部", "Waiting"), tone: "waiting" },
     { key: "todo", label: () => sdk.T("待处理", "To Do"), tone: "todo" },
     { key: "done", label: () => sdk.T("已完成", "Done"), tone: "done" }
   ];
@@ -1075,7 +1081,8 @@ ${line}`;
             running ? /* @__PURE__ */ jsxRuntime.jsxs("span", { className: "gah-sw-kcard-live", children: [
               /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-dot running" }),
               sdk.T(`${thread.running_count} 运行中`, `${thread.running_count} active`)
-            ] }) : status === "blocked" ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-kcard-alert", children: sdk.T("需关注", "Needs attention") }) : null
+            ] }) : status === "blocked" ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-kcard-alert", children: sdk.T("需关注", "Needs attention") }) : null,
+            status === "waiting" && waitingText(thread) ? /* @__PURE__ */ jsxRuntime.jsx("small", { children: waitingText(thread) }) : null
           ] }),
           /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-detail-actions", children: [
             /* @__PURE__ */ jsxRuntime.jsx(
@@ -1135,7 +1142,7 @@ ${line}`;
                 className: "gah-sw-kcard-act",
                 disabled: busy,
                 onClick: () => void post("thread", { action: "update", thread: thread.id, status: "in_progress" }),
-                children: sdk.T("重开", "Reopen")
+                children: status === "waiting" ? sdk.T("恢复推进", "Resume") : sdk.T("重开", "Reopen")
               }
             ),
             /* @__PURE__ */ jsxRuntime.jsxs(
@@ -1296,7 +1303,7 @@ ${line}`;
       setOptimistic({});
     }, [view.threads]);
     const grouped = react.useMemo(() => {
-      const map = { blocked: [], in_progress: [], todo: [], done: [] };
+      const map = { blocked: [], in_progress: [], waiting: [], todo: [], done: [] };
       for (const t of boardThreads) {
         const st = optimistic[t.id] || threadStatusOf(t);
         map[st].push(t);
@@ -1305,7 +1312,7 @@ ${line}`;
       return map;
     }, [boardThreads, optimistic]);
     const defaultSelected = react.useMemo(() => {
-      const first = grouped.blocked[0] || grouped.in_progress[0] || grouped.todo[0] || grouped.done[0];
+      const first = grouped.blocked[0] || grouped.in_progress[0] || grouped.waiting[0] || grouped.todo[0] || grouped.done[0];
       return first ? first.id : "all";
     }, [grouped]);
     const [selectedId, setSelectedId] = react.useState(() => defaultSelected);
@@ -1514,6 +1521,7 @@ ${line}`;
                             sdk.T("运行中", "Live")
                           ] }) : errored && col.key !== "done" ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-kcard-alert", children: sdk.T("需处理", "Alert") }) : null
                         ] }),
+                        col.key === "waiting" && waitingText(t) ? /* @__PURE__ */ jsxRuntime.jsx("p", { className: "gah-sw-kcard-summary", title: waitingText(t), children: waitingText(t) }) : null,
                         bodyText ? /* @__PURE__ */ jsxRuntime.jsx("p", { className: "gah-sw-kcard-summary", title: bodyText, children: bodyText }) : null,
                         checklist.length > 0 ? /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-kcard-prog", children: [
                           /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-kcard-prog-track", children: /* @__PURE__ */ jsxRuntime.jsx("div", { className: `gah-sw-kcard-prog-fill${checkDone === checklist.length ? " full" : ""}`, style: { width: `${checkPct}%` } }) }),
@@ -1598,7 +1606,7 @@ ${line}`;
                                 e.stopPropagation();
                                 void moveThread(t.id, "in_progress");
                               },
-                              children: sdk.T("重开", "Reopen")
+                              children: col.key === "waiting" ? sdk.T("恢复推进", "Resume") : sdk.T("重开", "Reopen")
                             }
                           ) })
                         ] })
@@ -2055,6 +2063,10 @@ ${line}`;
             /* @__PURE__ */ jsxRuntime.jsx("div", { className: "gah-sw-card-title", children: /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-card-name", children: [
               /* @__PURE__ */ jsxRuntime.jsx("strong", { children: s.title }),
               /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-badge info", children: sdk.T(`每 ${fmtInterval(s.interval_seconds)}`, `Every ${fmtInterval(s.interval_seconds)}`) }),
+              /* @__PURE__ */ jsxRuntime.jsxs("span", { className: "gah-sw-badge", children: [
+                "→ ",
+                !s.target || s.target === "boss" ? sdk.T("老板", "Boss") : s.target
+              ] }),
               /* @__PURE__ */ jsxRuntime.jsx("span", { className: "gah-sw-runs", children: sdk.T(`已触发 ${s.runs} 次`, `${s.runs} run(s)`) })
             ] }) }),
             /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "gah-sw-card-actions", children: [

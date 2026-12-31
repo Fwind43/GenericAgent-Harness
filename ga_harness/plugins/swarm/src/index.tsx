@@ -41,7 +41,7 @@ function memberSession(m: Member): { session: string; title: string; thread: str
     error: picked.error || '',
   };
 }
-type ThreadStatus = 'todo' | 'in_progress' | 'blocked' | 'done';
+type ThreadStatus = 'todo' | 'in_progress' | 'waiting' | 'blocked' | 'done';
 type ChecklistItem = { id: string; text: string; done: boolean };
 type ThreadMember = {
   name: string; role: string; status: string; session: string;
@@ -52,7 +52,7 @@ type ThreadLastMessage = {
 };
 type ThreadInfo = {
   id: string; title: string; created: number; updated: number; peer_hops: number; escalated?: boolean;
-  status?: ThreadStatus; note?: string; checklist?: ChecklistItem[]; completed_at?: number | null; explicit_status?: boolean;
+  status?: ThreadStatus; waiting_on?: string; resume_when?: string; note?: string; checklist?: ChecklistItem[]; completed_at?: number | null; explicit_status?: boolean;
   members?: ThreadMember[]; pipeline?: string[]; current_owner?: string | null;
   running_count?: number; error_count?: number;
   message_count?: number; last_message?: ThreadLastMessage | null;
@@ -67,6 +67,7 @@ type Question = {
   answer?: string | null; created: number; answered_at?: number | null;
 };
 type Schedule = {
+  target?: string; thread?: string;
   id: string; title: string; prompt: string; interval_seconds: number;
   enabled: boolean; created: number; next_run?: number | null; last_run?: number | null; runs: number;
 };
@@ -342,14 +343,19 @@ const fmtShortTime = (t?: number | null) => {
 const THREAD_STATUS_META: { key: ThreadStatus; label: () => string; tone: string }[] = [
   { key: 'todo', label: () => T('待处理', 'To Do'), tone: 'todo' },
   { key: 'in_progress', label: () => T('进行中', 'In Progress'), tone: 'progress' },
+  { key: 'waiting', label: () => T('等外部', 'Waiting'), tone: 'waiting' },
   { key: 'blocked', label: () => T('待确认 / 异常', 'Blocked'), tone: 'blocked' },
   { key: 'done', label: () => T('已完成', 'Done'), tone: 'done' },
 ];
 const threadStatusOf = (t: ThreadInfo): ThreadStatus => {
-  if (t.status === 'todo' || t.status === 'in_progress' || t.status === 'blocked' || t.status === 'done') return t.status;
+  if (t.status === 'todo' || t.status === 'in_progress' || t.status === 'waiting' || t.status === 'blocked' || t.status === 'done') return t.status;
   if (t.escalated || (t.error_count || 0) > 0) return 'blocked';
   return 'in_progress';
 };
+const waitingText = (t: ThreadInfo) => [
+  t.waiting_on ? T(`在等：${t.waiting_on}`, `Waiting on: ${t.waiting_on}`) : '',
+  t.resume_when ? T(`唤起条件：${t.resume_when}`, `Resume when: ${t.resume_when}`) : '',
+].filter(Boolean).join(' · ');
 const isBoardThread = (t: ThreadInfo) => t.id !== 'main' || Boolean(t.members?.length) || Boolean(t.explicit_status);
 
 function renderSystemText(text: string) {
@@ -988,6 +994,7 @@ function BossProcessLog({ sid, messages, position }: {
 const TASK_GROUP_ORDER: { key: ThreadStatus; label: () => string; tone: string }[] = [
   { key: 'blocked', label: () => T('需关注', 'Needs Attention'), tone: 'blocked' },
   { key: 'in_progress', label: () => T('进行中', 'In Progress'), tone: 'progress' },
+  { key: 'waiting', label: () => T('等外部', 'Waiting'), tone: 'waiting' },
   { key: 'todo', label: () => T('待处理', 'To Do'), tone: 'todo' },
   { key: 'done', label: () => T('已完成', 'Done'), tone: 'done' },
 ];
@@ -1296,6 +1303,7 @@ function TaskDetailPane({
             ) : status === 'blocked' ? (
               <span className="gah-sw-kcard-alert">{T('需关注', 'Needs attention')}</span>
             ) : null}
+            {status === 'waiting' && waitingText(thread) ? <small>{waitingText(thread)}</small> : null}
           </div>
           <div className="gah-sw-detail-actions">
             <select
@@ -1353,7 +1361,7 @@ function TaskDetailPane({
                 disabled={busy}
                 onClick={() => void post('thread', { action: 'update', thread: thread.id, status: 'in_progress' })}
               >
-                {T('重开', 'Reopen')}
+                {status === 'waiting' ? T('恢复推进', 'Resume') : T('重开', 'Reopen')}
               </button>
             )}
             <button
@@ -1516,7 +1524,7 @@ function TasksWorkspace({
   useEffect(() => { setOptimistic({}); }, [view.threads]);
 
   const grouped = useMemo(() => {
-    const map: Record<ThreadStatus, ThreadInfo[]> = { blocked: [], in_progress: [], todo: [], done: [] };
+    const map: Record<ThreadStatus, ThreadInfo[]> = { blocked: [], in_progress: [], waiting: [], todo: [], done: [] };
     for (const t of boardThreads) {
       const st = optimistic[t.id] || threadStatusOf(t);
       map[st].push(t);
@@ -1526,7 +1534,7 @@ function TasksWorkspace({
   }, [boardThreads, optimistic]);
 
   const defaultSelected = useMemo(() => {
-    const first = grouped.blocked[0] || grouped.in_progress[0] || grouped.todo[0] || grouped.done[0];
+    const first = grouped.blocked[0] || grouped.in_progress[0] || grouped.waiting[0] || grouped.todo[0] || grouped.done[0];
     return first ? first.id : 'all';
   }, [grouped]);
 
@@ -1744,6 +1752,7 @@ function TasksWorkspace({
                               <span className="gah-sw-kcard-alert">{T('需处理', 'Alert')}</span>
                             ) : null}
                           </div>
+                          {col.key === 'waiting' && waitingText(t) ? <p className="gah-sw-kcard-summary" title={waitingText(t)}>{waitingText(t)}</p> : null}
                           {bodyText ? <p className="gah-sw-kcard-summary" title={bodyText}>{bodyText}</p> : null}
                           {checklist.length > 0 ? (
                             <div className="gah-sw-kcard-prog">
@@ -1831,7 +1840,7 @@ function TasksWorkspace({
                                     void moveThread(t.id, 'in_progress');
                                   }}
                                 >
-                                  {T('重开', 'Reopen')}
+                                  {col.key === 'waiting' ? T('恢复推进', 'Resume') : T('重开', 'Reopen')}
                                 </button>
                               )}
                             </div>
@@ -2364,6 +2373,7 @@ function SchedulesPanel({ view, busy, post }: {
                     <div className="gah-sw-card-name">
                       <strong>{s.title}</strong>
                       <span className="gah-sw-badge info">{T(`每 ${fmtInterval(s.interval_seconds)}`, `Every ${fmtInterval(s.interval_seconds)}`)}</span>
+                      <span className="gah-sw-badge">→ {!s.target || s.target === 'boss' ? T('老板', 'Boss') : s.target}</span>
                       <span className="gah-sw-runs">{T(`已触发 ${s.runs} 次`, `${s.runs} run(s)`)}</span>
                     </div>
                   </div>

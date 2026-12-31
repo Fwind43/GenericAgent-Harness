@@ -39,16 +39,22 @@ FORBIDDEN_NAME = re.compile(r'[\s/\\:*?"<>|@]')
 QUESTION_REF = re.compile(r"(?i)(?:^|[^a-z0-9_])#?(q\d+)\b")
 MAX_NAME = 32
 MAX_TEXT = 20000
+# How much of each team file reaches a wake prompt; SOP writes are capped to match.
+RULES_LIMIT = 6000
+SOP_LIMIT = 8000
+SOP_TARGET = 1500  # the SOP is resent on every wake; past this, details belong in <team>/docs
+SOP_HEADER_ROOM = 200  # the '# name (role)' heading written above the SOP
+NOTES_LIMIT = 4000
 MAX_THREAD_NOTE = 500
 MAX_CHECKLIST = 30
 MAX_MESSAGES = 1000
 MAX_DELIVERED_IDS = 500
 INBOX_BATCH = 10
 SEND_BATCH_SECONDS = 0.002
-FYI_HOLD_SECONDS = 600  # longest an FYI-only boss inbox waits while the team works
+FYI_HOLD_SECONDS = 600  # longest an FYI-only boss inbox waits for a real wake
 SNAPSHOT_INTERVAL = 0.3
 SNAPSHOT_MESSAGES = 120
-THREAD_STATUSES = ("todo", "in_progress", "blocked", "done")
+THREAD_STATUSES = ("todo", "in_progress", "waiting", "blocked", "done")
 RECOVERY_DELAYS = (5, 15, 60)
 WORKER_CRASH_ERRORS = frozenset({
     "Worker could not start", "Worker monitor could not start", "Worker exited before completion",
@@ -102,7 +108,10 @@ def _read_text(path, limit=12000):
         data = Path(path).read_text(encoding="utf-8").strip()
     except OSError:
         return ""
-    return data[:limit] + ("\n...(truncated)" if len(data) > limit else "")
+    if len(data) <= limit:
+        return data
+    return data[:limit] + (f"\n...(truncated: the last {len(data) - limit} characters are NOT in effect; "
+                           f"shorten this file to {limit} characters)")
 
 
 def _write_text(path, text):
@@ -395,6 +404,25 @@ def apply(ctx, config):
         if len(value) > limit:
             raise ValueError(f"{key} is too long (max {limit} characters)")
         return value
+
+    def _sop_text(body):
+        """The validated SOP; an oversized one is rejected with directions for splitting it."""
+        try:
+            return _text(body, "sop", required=True, limit=SOP_LIMIT)
+        except ValueError as e:
+            if "too long" not in str(e):
+                raise
+            raise ValueError(f"{e}. Keep duties, red lines and handoffs in the SOP, move procedures, templates "
+                             "and examples to files under the team's docs/ directory, and list each file in the "
+                             "SOP with when to read it") from None
+
+    def _sop_hint(team, sop):
+        if len(sop) <= SOP_TARGET:
+            return {}
+        return {"hint": f"SOP saved, but it is {len(sop)} characters and is resent on every wake (aim for "
+                        f"{SOP_TARGET}). Move procedures, templates and examples to files under "
+                        f"{_team_dir(team) / 'docs'}, keep duties, red lines and handoffs in the SOP, and list "
+                        "each file there with when to read it."}
 
     def _validate_name(raw):
         name = _text({"n": raw}, "n", required=True, limit=MAX_NAME)
@@ -832,6 +860,7 @@ def apply(ctx, config):
         if t is None or t.get("status") == "done":
             return
         t["status"] = "blocked"
+        t["waiting_on"] = t["resume_when"] = ""
         t["updated"] = time.time()
         clean = str(reason or "").strip()
         if clean and (not t.get("note") or t.get("auto_note")):
@@ -1077,10 +1106,10 @@ def apply(ctx, config):
                 _enqueue_inbox(team["boss"], note["id"])
 
     def _boss_can_wait(team):
-        """True while the boss inbox holds only fresh FYIs and a teammate is still working.
+        """True while the boss inbox holds only fresh FYIs, whether or not the team is idle.
 
-        Any other message, an idle team, or the hold limit releases the whole inbox,
-        so FYIs ride along with the next real wake and can never strand the team.
+        Any other message or the hold limit releases the whole inbox, so FYIs ride along
+        with the next real wake and a result mislabelled as FYI cannot strand the team.
         """
         slot = team["boss"]
         inbox = set(slot.get("pending_inbox") or ())
@@ -1091,14 +1120,7 @@ def apply(ctx, config):
         queued += [m for key, m in overflow.items() if int(key) in inbox]
         if not queued or not all(m.get("fyi") for m in queued):
             return False
-        if time.time() - min(m["created"] for m in queued) >= FYI_HOLD_SECONDS:
-            return False
-        for member in team["members"].values():
-            mslot = None if member.get("removed") else _member_slot(member)
-            if mslot and (mslot.get("status") in ("running", "starting", "recovering")
-                          or mslot.get("pending_inbox") or mslot.get("assignment")):
-                return True
-        return False
+        return time.time() - min(m["created"] for m in queued) < FYI_HOLD_SECONDS
 
     def _reserve(team, actor, thread_id, slot):
         job = slot.get("assignment")
@@ -1330,7 +1352,7 @@ def apply(ctx, config):
             for team in teams.values():
                 if not team.get("enabled") or team.get("paused"):
                     continue
-                # 1. Due boss schedules
+                # 1. Due schedules
                 for sch in team.get("schedules") or []:
                     if not sch.get("enabled"):
                         continue
@@ -1339,12 +1361,19 @@ def apply(ctx, config):
                         sch["last_run"] = now
                         sch["next_run"] = now + interval
                         sch["runs"] = (sch.get("runs") or 0) + 1
+                        sch_tid = sch.get("thread") or "main"
+                        target, target_slot = BOSS, team["boss"]
+                        member = team["members"].get(sch.get("target") or BOSS)
+                        if member is not None and not member.get("removed"):
+                            _ensure_thread(team, sch_tid)
+                            target_slot = _ensure_employee_slot(team, member, sch_tid)
+                            target = member["name"]
                         note = _add_message(
-                            team, "system", BOSS,
+                            team, "system", target,
                             f"[{sch['title']}] {sch['prompt']}",
-                            thread="main", kind="schedule", to_session=team["id"],
+                            thread=sch_tid, kind="schedule", to_session=target_slot["session"],
                         )
-                        _enqueue_inbox(team["boss"], note["id"])
+                        _enqueue_inbox(target_slot, note["id"])
                         dirty = True
                 # 2. Genuine stalls (based on real run activity, not message posts)
                 for m in team["members"].values():
@@ -1629,6 +1658,8 @@ def apply(ctx, config):
                 "created": t.get("created") or 0,
                 "updated": t.get("updated") or 0,
                 "completed_at": t.get("completed_at"),
+                "waiting_on": t.get("waiting_on") or "",
+                "resume_when": t.get("resume_when") or "",
                 "peer_hops": t.get("peer_hops") or 0,
                 "escalated": bool(t.get("escalated")),
                 "explicit_status": raw_status in THREAD_STATUSES,
@@ -1702,7 +1733,7 @@ def apply(ctx, config):
                 return {"role": None}
             root = _ensure_team_files(team)
             rules_path = root / "RULES.md"
-            rules_text = _read_text(rules_path, limit=6000)
+            rules_text = _read_text(rules_path, limit=RULES_LIMIT)
             roster = [
                 {"name": m["name"], "role": m.get("role", ""), "summary": m.get("summary", ""),
                  "model": m.get("model"),
@@ -1723,6 +1754,7 @@ def apply(ctx, config):
                         "id": t["id"],
                         "title": t.get("title") or t["id"],
                         "status": t.get("status") if t.get("status") in THREAD_STATUSES else ("blocked" if t.get("escalated") else "in_progress"),
+                        **{k: t[k] for k in ("waiting_on", "resume_when") if t.get(k)},
                         **({"note": t["note"][:160]} if t.get("note") else {}),
                     }
                     for t in sorted(team["threads"].values(), key=lambda x: x.get("updated", 0), reverse=True)[:16]
@@ -1731,6 +1763,7 @@ def apply(ctx, config):
             if actor == BOSS:
                 base["schedules"] = [
                     {"id": s["id"], "title": s["title"], "interval_seconds": s["interval_seconds"],
+                     "target": s.get("target") or BOSS, "thread": s.get("thread") or "main",
                      "enabled": s.get("enabled", True)}
                     for s in team.get("schedules") or []
                 ]
@@ -1753,9 +1786,9 @@ def apply(ctx, config):
                     member_role=member.get("role") or "",
                     summary=member.get("summary") or "",
                     sop_path=str(sop_path),
-                    sop=_read_text(sop_path, limit=8000),
+                    sop=_read_text(sop_path, limit=SOP_LIMIT + SOP_HEADER_ROOM),
                     notes_path=str(notes_path),
-                    notes=_read_text(notes_path, limit=4000),
+                    notes=_read_text(notes_path, limit=NOTES_LIMIT),
                 )
             return base
 
@@ -1764,7 +1797,7 @@ def apply(ctx, config):
         team, _, _, _ = _require_team(sid, boss_only=True)
         name = _validate_name(body.get("name"))
         role = _text(body, "role", required=True, limit=120)
-        sop = _text(body, "sop", required=True, limit=MAX_TEXT)
+        sop = _sop_text(body)
         summary = _text(body, "summary", required=False, limit=300) or role
         model_info = _resolve_model(body.get("model")) if body.get("model") else {"model": None, "model_key": None}
         effort = _resolve_effort(body.get("effort")) if body.get("effort") else None
@@ -1802,7 +1835,7 @@ def apply(ctx, config):
             )
         _publish()
         return {"ok": True, "name": name, "role": role, "model": model_info["model"], "effort": effort,
-                "sop_file": str(sop_path), "notes_file": str(notes_path)}
+                "sop_file": str(sop_path), "notes_file": str(notes_path), **_sop_hint(team, sop)}
 
     def _reset_member_session_locked(team, member):
         old_slot = _member_slot(member)
@@ -1847,6 +1880,7 @@ def apply(ctx, config):
             if member is None:
                 raise ValueError(f"unknown employee {body.get('name')!r}")
             changed = []
+            hint = {}
             if body.get("role") is not None:
                 member["role"] = _text(body, "role", required=True, limit=120)
                 changed.append("role")
@@ -1854,7 +1888,8 @@ def apply(ctx, config):
                 member["summary"] = _text(body, "summary", required=True, limit=300)
                 changed.append("summary")
             if body.get("sop") is not None:
-                sop = _text(body, "sop", required=True, limit=MAX_TEXT)
+                sop = _sop_text(body)
+                hint = _sop_hint(team, sop)
                 root = _ensure_team_files(team)
                 sop_path = root / "roles" / f"{_safe_slug(member['name'])}.md"
                 _write_text(sop_path, f"# {member['name']} ({member['role']})\n\n{sop}\n")
@@ -1890,7 +1925,7 @@ def apply(ctx, config):
             wake.set()
         return {"ok": True, "name": member["name"], "updated": changed,
                 "model": member.get("model"), "effort": member.get("effort"),
-                "session": new_sid}
+                "session": new_sid, **hint}
 
     def reset_session(body):
         sid = _sid(body)
@@ -1954,6 +1989,9 @@ def apply(ctx, config):
                 for item in reflections.records.values():
                     if item.get("parent") == team["id"] and item.get("target") == member["name"]:
                         item["target"] = BOSS
+            for sch in team.get("schedules") or []:
+                if sch.get("target") == member["name"]:
+                    sch["target"] = BOSS
             _add_message(team, BOSS, "system", f"Removed employee {member['name']}",
                          thread="main", kind="system", from_session=team["id"])
         for rid in to_cancel:
@@ -1983,8 +2021,9 @@ def apply(ctx, config):
             tinfo = _ensure_thread(team, tid, title=thread_title)
             if sender != BOSS:
                 _record_thread_member(team, tid, sender)
-            if tinfo.get("status") in (None, "todo", "done") or (sender == BOSS and tinfo.get("status") == "blocked"):
+            if tinfo.get("status") in (None, "todo", "done") or (sender == BOSS and tinfo.get("status") in ("blocked", "waiting")):
                 tinfo["status"] = "in_progress"
+                tinfo["waiting_on"] = tinfo["resume_when"] = ""
                 tinfo["completed_at"] = None
                 if tinfo.get("auto_note"):
                     tinfo["note"] = ""
@@ -2273,11 +2312,23 @@ def apply(ctx, config):
                     raise ValueError("interval_minutes or interval_seconds is required") from None
                 if secs < 10:
                     raise ValueError("interval must be at least 10 seconds")
+                raw_to = str(body.get("to") or "").strip()
+                target = BOSS
+                if raw_to and raw_to.lower() not in (BOSS, "coordinator"):
+                    member = _resolve_member(team, raw_to)
+                    if member is None:
+                        raise ValueError(f"unknown employee {raw_to!r}")
+                    target = member["name"]
+                raw_thread = body.get("thread")
+                sch_tid = _clean_thread(raw_thread) if str(raw_thread or "").strip() else "main"
+                _ensure_thread(team, sch_tid)
                 team["sched_seq"] = team.get("sched_seq", 0) + 1
                 item = {
                     "id": f"s{team['sched_seq']}",
                     "title": title,
                     "prompt": prompt,
+                    "target": target,
+                    "thread": sch_tid,
                     "interval_seconds": secs,
                     "enabled": True,
                     "created": time.time(),
@@ -2286,7 +2337,7 @@ def apply(ctx, config):
                     "runs": 0,
                 }
                 schedules.append(item)
-                _add_message(team, BOSS, "system", f"Added schedule {item['id']}: {title} (every {secs}s)",
+                _add_message(team, BOSS, "system", f"Added schedule {item['id']}: {title} (every {secs}s → {target})",
                              thread="main", kind="system", from_session=team["id"])
             elif action == "remove":
                 sch_id = _text(body, "id", required=True, limit=40)
@@ -2572,6 +2623,12 @@ def apply(ctx, config):
                 if status == "in_progress" and tinfo.get("auto_note") and not has_note:
                     tinfo["note"] = ""
                     tinfo["auto_note"] = False
+            if tinfo.get("status") == "waiting":
+                for key in ("waiting_on", "resume_when"):
+                    if body.get(key) is not None:
+                        tinfo[key] = str(body[key]).strip()[:200]
+            else:
+                tinfo["waiting_on"] = tinfo["resume_when"] = ""
             if has_note:
                 tinfo["note"] = note_text
                 tinfo["auto_note"] = False
@@ -2581,10 +2638,15 @@ def apply(ctx, config):
                 status_cn = {
                     "todo": "待处理",
                     "in_progress": "进行中",
+                    "waiting": "等外部",
                     "blocked": "待确认/异常",
                     "done": "已完成",
                 }.get(status, status)
                 summary = f"任务「{tinfo.get('title') or tid}」状态更新为：{status_cn}"
+                if tinfo.get("waiting_on"):
+                    summary += f" · 在等：{tinfo['waiting_on']}"
+                if tinfo.get("resume_when"):
+                    summary += f" · 唤起条件：{tinfo['resume_when']}"
                 if note_text:
                     summary += f" · {note_text[:120]}"
                 _add_message(team, actor_name, "system", summary, thread=tid, kind="system")
