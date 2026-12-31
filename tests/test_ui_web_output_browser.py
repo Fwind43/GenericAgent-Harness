@@ -903,6 +903,40 @@ def test_parallel_switch_does_not_wait_for_stale_selection(output_app, browser):
         page.close()
 
 
+def test_composer_regains_focus_after_session_switch(output_app, browser):
+    """#46: the footer is inert while a session loads, which drops the composer's focus."""
+    fe, _, base = output_app
+    for name in ("one", "two"):
+        messages = [{"role": "user", "status": "done", "text": name + " question"}]
+        assert fe.sessions.insert(name, title="Open " + name, messages=messages, state={}, updated=time.time())
+    page = browser.new_page(viewport={"width": 1280, "height": 800})
+    page.set_default_timeout(5000)
+
+    def pick(name):
+        page.locator(".gah-sess-open").filter(has_text="Open " + name).first.click()
+        page.locator("#scroll:visible").get_by_text(name + " question", exact=True).last.wait_for()
+        page.wait_for_function("!document.querySelector('.gah-session-loading')")
+
+    try:
+        page.goto(base)
+        pick("one")
+        page.wait_for_function("document.activeElement?.id === 'input'")
+        page.keyboard.type("typed without clicking")
+        assert page.locator("#input").input_value() == "typed without clicking"
+
+        # An open dialog keeps the focus.
+        page.evaluate("""() => {
+            const box = document.createElement('div');
+            box.id = 'x-dialog'; box.setAttribute('role', 'dialog');
+            document.body.append(box);
+        }""")
+        pick("two")
+        page.wait_for_timeout(200)
+        assert page.evaluate("document.activeElement?.id") != "input"
+    finally:
+        page.close()
+
+
 def test_history_stream_keeps_reader_position_and_live_navigation(output_app, browser):
     _, _, base = output_app
     page = browser.new_page(viewport={"width": 1100, "height": 560})
