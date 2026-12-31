@@ -1520,3 +1520,23 @@ def test_schedule_wakes_the_chosen_employee_and_falls_back_to_boss(env, monkeypa
     env.rpc({"op": "fire", "session_id": boss_id, "name": "ann"})
     listed = env.rpc({"op": "schedule", "session_id": boss_id, "action": "list"})["schedules"]
     assert listed[0]["target"] == "boss"
+
+
+def test_waiting_task_records_who_and_when_until_it_moves_on(env):
+    boss_id = env.boss_id
+    env.ctx.get("swarm.mode").toggle(boss_id, True)
+    env.rpc({"op": "hire", "session_id": boss_id, "name": "ann", "role": "Worker", "sop": "Work"})
+    wait = {"op": "thread", "session_id": boss_id, "action": "update", "thread": "fix-dns", "status": "waiting",
+            "waiting_on": "the ISP", "resume_when": "DNS resolves"}
+
+    def card():
+        threads = env.rpc({"op": "thread", "session_id": boss_id, "action": "list"})["threads"]
+        return next(t for t in threads if t["id"] == "fix-dns")
+
+    env.rpc(wait)
+    assert (card()["status"], card()["waiting_on"], card()["resume_when"]) == ("waiting", "the ISP", "DNS resolves")
+    board = env.rpc({"op": "role", "session_id": boss_id})["threads"]
+    assert next(t for t in board if t["id"] == "fix-dns")["resume_when"] == "DNS resolves"
+
+    env.rpc({"op": "send", "session_id": boss_id, "to": "ann", "message": "resolved, go on", "thread": "fix-dns"})
+    assert (card()["status"], card()["waiting_on"], card()["resume_when"]) == ("in_progress", "", "")

@@ -250,12 +250,14 @@ BOSS_TOOLS = {
     "swarm_thread": (
         _tool(
             "swarm_thread",
-            "Manage the project task board: create or update a task thread's status (todo, in_progress, blocked, done), "
+            "Manage the project task board: create or update a task thread's status (todo, in_progress, waiting, blocked, done), "
             "title, concise progress/deliverable/blocker note, and optional checklist items, or list all threads with their board status.",
             {
                 "action": {"type": "string", "enum": ["update", "list"], "description": "Default 'update'; use 'list' to inspect all task cards."},
                 "thread": {"type": "string", "description": "Task thread id (required for update, e.g. '0715-rules')."},
-                "status": {"type": "string", "enum": ["todo", "in_progress", "blocked", "done"], "description": "Kanban column status."},
+                "status": {"type": "string", "enum": ["todo", "in_progress", "waiting", "blocked", "done"], "description": "Kanban column status. Use waiting when an outside party must act first, blocked when the team needs a decision or hit an error."},
+                "waiting_on": {"type": "string", "description": "With status=waiting: who or what the task is waiting for (max 200 chars)."},
+                "resume_when": {"type": "string", "description": "With status=waiting: the condition for picking the task up again (max 200 chars). This is a record only; pair it with swarm_reflect or swarm_schedule to be woken."},
                 "title": {"type": "string", "description": "Optional human-readable task title."},
                 "note": {"type": "string", "description": "Optional concise summary of current progress, deliverable, or blocker (max 500 chars)."},
                 "checklist": {

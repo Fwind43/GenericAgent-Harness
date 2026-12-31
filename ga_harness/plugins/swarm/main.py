@@ -53,7 +53,7 @@ SEND_BATCH_SECONDS = 0.002
 FYI_HOLD_SECONDS = 600  # longest an FYI-only boss inbox waits for a real wake
 SNAPSHOT_INTERVAL = 0.3
 SNAPSHOT_MESSAGES = 120
-THREAD_STATUSES = ("todo", "in_progress", "blocked", "done")
+THREAD_STATUSES = ("todo", "in_progress", "waiting", "blocked", "done")
 RECOVERY_DELAYS = (5, 15, 60)
 WORKER_CRASH_ERRORS = frozenset({
     "Worker could not start", "Worker monitor could not start", "Worker exited before completion",
@@ -840,6 +840,7 @@ def apply(ctx, config):
         if t is None or t.get("status") == "done":
             return
         t["status"] = "blocked"
+        t["waiting_on"] = t["resume_when"] = ""
         t["updated"] = time.time()
         clean = str(reason or "").strip()
         if clean and (not t.get("note") or t.get("auto_note")):
@@ -1637,6 +1638,8 @@ def apply(ctx, config):
                 "created": t.get("created") or 0,
                 "updated": t.get("updated") or 0,
                 "completed_at": t.get("completed_at"),
+                "waiting_on": t.get("waiting_on") or "",
+                "resume_when": t.get("resume_when") or "",
                 "peer_hops": t.get("peer_hops") or 0,
                 "escalated": bool(t.get("escalated")),
                 "explicit_status": raw_status in THREAD_STATUSES,
@@ -1731,6 +1734,7 @@ def apply(ctx, config):
                         "id": t["id"],
                         "title": t.get("title") or t["id"],
                         "status": t.get("status") if t.get("status") in THREAD_STATUSES else ("blocked" if t.get("escalated") else "in_progress"),
+                        **{k: t[k] for k in ("waiting_on", "resume_when") if t.get(k)},
                         **({"note": t["note"][:160]} if t.get("note") else {}),
                     }
                     for t in sorted(team["threads"].values(), key=lambda x: x.get("updated", 0), reverse=True)[:16]
@@ -1995,8 +1999,9 @@ def apply(ctx, config):
             tinfo = _ensure_thread(team, tid, title=thread_title)
             if sender != BOSS:
                 _record_thread_member(team, tid, sender)
-            if tinfo.get("status") in (None, "todo", "done") or (sender == BOSS and tinfo.get("status") == "blocked"):
+            if tinfo.get("status") in (None, "todo", "done") or (sender == BOSS and tinfo.get("status") in ("blocked", "waiting")):
                 tinfo["status"] = "in_progress"
+                tinfo["waiting_on"] = tinfo["resume_when"] = ""
                 tinfo["completed_at"] = None
                 if tinfo.get("auto_note"):
                     tinfo["note"] = ""
@@ -2596,6 +2601,12 @@ def apply(ctx, config):
                 if status == "in_progress" and tinfo.get("auto_note") and not has_note:
                     tinfo["note"] = ""
                     tinfo["auto_note"] = False
+            if tinfo.get("status") == "waiting":
+                for key in ("waiting_on", "resume_when"):
+                    if body.get(key) is not None:
+                        tinfo[key] = str(body[key]).strip()[:200]
+            else:
+                tinfo["waiting_on"] = tinfo["resume_when"] = ""
             if has_note:
                 tinfo["note"] = note_text
                 tinfo["auto_note"] = False
@@ -2605,10 +2616,15 @@ def apply(ctx, config):
                 status_cn = {
                     "todo": "待处理",
                     "in_progress": "进行中",
+                    "waiting": "等外部",
                     "blocked": "待确认/异常",
                     "done": "已完成",
                 }.get(status, status)
                 summary = f"任务「{tinfo.get('title') or tid}」状态更新为：{status_cn}"
+                if tinfo.get("waiting_on"):
+                    summary += f" · 在等：{tinfo['waiting_on']}"
+                if tinfo.get("resume_when"):
+                    summary += f" · 唤起条件：{tinfo['resume_when']}"
                 if note_text:
                     summary += f" · {note_text[:120]}"
                 _add_message(team, actor_name, "system", summary, thread=tid, kind="system")

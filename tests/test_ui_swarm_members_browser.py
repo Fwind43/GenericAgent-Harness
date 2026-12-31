@@ -1,4 +1,6 @@
 """Real-browser regression for the Boss + Direct Employee Collaboration Swarm UI."""
+import os
+
 import pytest
 
 pw = pytest.importorskip("playwright.sync_api")
@@ -114,6 +116,7 @@ def _mock_swarm_snapshot(sid: str) -> dict:
                 {
                     "id": "s1", "title": "每2小时巡检", "prompt": "检查新直播",
                     "interval_seconds": 7200, "enabled": True, "created": 1700000000, "runs": 2,
+                    "target": "剪辑师", "thread": "0614-live",
                 }
             ],
             "reflections": [
@@ -289,6 +292,7 @@ def test_boss_chat_hides_bg_wakes_and_team_activity_shows_peer_feed(output_app, 
 
         page.get_by_role("tab", name="定时与监听").click()
         sched_text = page.locator(".gah-sw-schedules").inner_text()
+        assert "→ 剪辑师" in sched_text
         assert "每2小时巡检" in sched_text
         assert "盯新直播开播" in sched_text and "下载员" in sched_text
         page.locator(".gah-sw-card[data-reflect='ref-123456'] button", has_text="停止").click()
@@ -988,5 +992,46 @@ def test_boss_chat_follows_the_recorded_audience(output_app, browser):
         for hidden in ("MID-PROCESS", "CLOSE-PROCESS", "WAKE-CLOSE"):
             pw.expect(thread).not_to_contain_text(hidden)
         assert not errors, errors
+    finally:
+        page.close()
+
+
+def test_board_shows_waiting_tasks_with_reason_and_resumes_them(output_app, browser, tmp_path):
+    fe, _, base = output_app
+    swarm_dir = PLUGINS / "swarm"
+    sid = fe.sessions.current(light=True)["id"]
+    thread_ops = []
+    fe.web.register(
+        "swarm", script=swarm_dir / "client.js", style=swarm_dir / "client.css", order=37,
+        routes={
+            ("POST", "thread"): lambda req: (thread_ops.append(req.get("body") or {}), (200, {"ok": True}))[1],
+            ("POST", "thread_messages"): lambda req: (200, {"thread": "", "total": 0, "messages": []}),
+        },
+    )
+
+    def snapshot(data, nxt):
+        snap = _mock_swarm_snapshot(sid)
+        task = next(t for t in snap["view"]["threads"] if t["id"] == "0615-plan")
+        task.update(status="waiting", waiting_on="运营", resume_when="复盘数据发来")
+        data["swarm"] = snap
+        return nxt(data)
+
+    fe.ctx.on("web.snapshot", snapshot)
+    page = browser.new_page(locale="zh-CN", viewport={"width": 1280, "height": 860})
+    errors = []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    try:
+        page.goto(base)
+        page.locator("header .gah-sw-chip").click()
+        page.locator(".gah-sw-pop button", has_text="团队动态").click()
+        page.wait_for_selector(".gah-sw-split")
+        page.locator(".gah-sw-collapse-btn").click()
+        card = page.locator(".gah-sw-col[data-column='waiting'] .gah-sw-kcard[data-thread='0615-plan']")
+        pw.expect(card).to_contain_text("在等：运营 · 唤起条件：复盘数据发来")
+        page.screenshot(path=os.environ.get("SWARM_BOARD_SHOT") or str(tmp_path / "board.png"))
+        card.get_by_text("恢复推进").click()
+        page.wait_for_timeout(300)
+        assert any(op.get("thread") == "0615-plan" and op.get("status") == "in_progress" for op in thread_ops)
+        assert not errors
     finally:
         page.close()
