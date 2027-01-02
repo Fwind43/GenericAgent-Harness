@@ -93,10 +93,14 @@ def _exited(proc, errors):
 
 TERMINAL = {"stopped", "done", "error", "interrupted"}
 SOURCE = "conductor-reflect"
-PER_SESSION, GLOBAL_LIMIT, HISTORY = 4, 16, 48
+# Default limits; the plugin settings override them through ``configured()``.
+PER_SESSION, GLOBAL_LIMIT, HISTORY = 16, 64, 48
 
 
 class Reflections:
+    per_session_limit = PER_SESSION
+    global_limit = GLOBAL_LIMIT
+
     def __init__(self, records, directory, lock, publish, wake):
         self.records, self.directory, self.lock = records, Path(directory), lock
         self.publish, self.wake = publish, wake
@@ -197,11 +201,11 @@ class Reflections:
                     )
                     notify_parents.add(parent)
                     continue
-                if global_count >= GLOBAL_LIMIT or per_session.get(parent, 0) >= PER_SESSION:
+                if global_count >= self.global_limit or per_session.get(parent, 0) >= self.per_session_limit:
                     self._end(
                         item, "interrupted",
                         f"Host/plugin restarted and reflect limit was reached "
-                        f"({PER_SESSION} per session, {GLOBAL_LIMIT} globally). "
+                        f"({self.per_session_limit} per session, {self.global_limit} globally). "
                         "Stop an unneeded source and register again explicitly if still needed.",
                         notify=True,
                     )
@@ -332,8 +336,10 @@ class Reflections:
                 raise RuntimeError("conductor is stopping")
             live = [r for r in self.records.values() if r["status"] not in TERMINAL]
             owned = [self.records[rid] for rid in self.workers]
-            if len(owned) >= GLOBAL_LIMIT or sum(r["parent"] == parent for r in owned) >= PER_SESSION:
-                raise RuntimeError("reflect limit reached (4 per session, 16 globally)")
+            if (len(owned) >= self.global_limit
+                    or sum(r["parent"] == parent for r in owned) >= self.per_session_limit):
+                raise RuntimeError(f"reflect limit reached ({self.per_session_limit} per session, "
+                                   f"{self.global_limit} globally)")
             if path and any(r["parent"] == parent and r["path"] == str(path) for r in live):
                 raise ValueError("this script is already registered for this session")
             self._prune()
@@ -608,3 +614,9 @@ class Reflections:
         with self.lock:
             self._prune()
         self.publish()
+
+
+def configured(per_session=PER_SESSION, global_limit=GLOBAL_LIMIT):
+    """A ``Reflections`` class bound to the given limits."""
+    return type("Reflections", (Reflections,), {
+        "per_session_limit": int(per_session), "global_limit": int(global_limit)})

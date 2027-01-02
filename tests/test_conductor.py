@@ -1906,7 +1906,7 @@ def test_reflect_resume_skips_expired_and_already_triggered_once_sources(tmp_pat
 
 
 def test_reflect_resume_respects_per_session_and_global_limits(tmp_path):
-    """Excess sources over PER_SESSION (4) or GLOBAL_LIMIT (16) are marked interrupted with pending notice."""
+    """Excess sources over the configured limits (4 per session, 16 globally) are marked interrupted with pending notice."""
     import threading
     import time
 
@@ -1916,7 +1916,7 @@ def test_reflect_resume_respects_per_session_and_global_limits(tmp_path):
     script = tmp_path / "watch.py"
     script.write_text("INTERVAL = 60\ndef check():\n    return ''\n", encoding="utf-8")
 
-    # 5 sources on s0 (1 over PER_SESSION=4), plus 4 sources each on s1..s4 (total 21 > GLOBAL_LIMIT=16).
+    # 5 sources on s0 (1 over the limit of 4), plus 4 sources each on s1..s4 (total 21 > 16).
     records = {}
     idx = 0
     for s_idx, count in ((0, 5), (1, 4), (2, 4), (3, 4), (4, 4)):
@@ -1929,10 +1929,10 @@ def test_reflect_resume_respects_per_session_and_global_limits(tmp_path):
             idx += 1
 
     woke = []
-    reflections = mod.Reflections(records, reflect_dir, threading.RLock(), lambda: None, woke.append)
+    reflections = mod.configured(4, 16)(records, reflect_dir, threading.RLock(), lambda: None, woke.append)
     try:
         resumed = reflections.resume()
-        assert len(resumed) == mod.GLOBAL_LIMIT
+        assert len(resumed) == 16
         # s0 keeps 4 (lim-00..03), lim-04 is interrupted by per-session limit; s4 (lim-17..20) interrupted by global limit.
         assert "ref-lim-04" not in resumed
         assert records["ref-lim-04"]["status"] == "interrupted"
@@ -1941,10 +1941,32 @@ def test_reflect_resume_respects_per_session_and_global_limits(tmp_path):
             assert records[over]["status"] == "interrupted"
             assert records[over]["notify_error"] == "pending"
         assert set(woke) == {"s0", "s4"}
-        assert len(reflections.listing("s0")) == mod.PER_SESSION
+        assert len(reflections.listing("s0")) == 4
         assert reflections.listing("s4") == []
     finally:
         reflections.close()
+
+
+def test_reflect_start_uses_configured_limits(tmp_path):
+    """New sources are checked against the configured limits, and the error names them."""
+    import threading
+
+    mod = _reflections_module()
+    assert (mod.Reflections.per_session_limit, mod.Reflections.global_limit) == (16, 64)
+    reflections = mod.configured(5, 6)({}, tmp_path / "reflect", threading.RLock(), lambda: None, lambda p: None)
+    reflections._spawn = lambda item: reflections.workers.__setitem__(item["id"], {"stop": threading.Event()})
+    code = "INTERVAL = 60\ndef check():\n    return ''\n"
+
+    def start(sid):
+        return reflections.operation({"action": "start", "session_id": sid, "title": "w", "code": code})
+
+    for _ in range(5):
+        start("s0")
+    with pytest.raises(RuntimeError, match=r"5 per session, 6 globally"):
+        start("s0")
+    start("s1")
+    with pytest.raises(RuntimeError, match=r"5 per session, 6 globally"):
+        start("s2")
 
 
 def test_reflect_explicit_stop_and_disallowed_session_do_not_resume(tmp_path):

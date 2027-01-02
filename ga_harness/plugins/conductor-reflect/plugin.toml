@@ -5,3 +5,19 @@ description = "Event reflections: watcher scripts that wake their session when a
 description_zh = "事件反射：监视脚本在检查触发时唤醒所属会话。普通、Autopilot、指挥家模式均可使用，由 conductor 插件驱动。"
 inject = []
 provides = ["conductor.reflect"]
+
+[settings.per_session]
+type = "integer"
+default = 16
+min = 1
+max = 64
+label = "Event monitors per session (a swarm team counts as one session)"
+label_zh = "每个会话的事件监听上限（一个蜂群团队算一个会话）"
+
+[settings.global_limit]
+type = "integer"
+default = 64
+min = 1
+max = 256
+label = "Event monitors in total (counted separately for conductor and swarm; each one keeps a Python process running)"
+label_zh = "事件监听总数上限（指挥家与蜂群分别计数；每个监听常驻一个 Python 进程）"
